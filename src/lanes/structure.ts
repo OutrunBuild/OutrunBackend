@@ -1,0 +1,773 @@
+// Structure lane: the 5-minute writer of verse identity + structural metrics.
+// Consumes the ingest layer (graph reader, watermark, dirty queue) and the
+// derive layer (sizeOf / progressOf). Single-writer discipline (spec §8.3):
+// this lane owns the identity columns (insert-if-missing; stage tracks the
+// lifecycle), the structural metric columns, local_supply (one RPC read per
+// locked transition) and the verse-level omni_* columns — sums over the
+// verse's stored sibling-chain rows, never Graph sibling-chain queries.
+// Money-path numerics are bigint in memory and strings across SQL; only
+// progress_sort (numeric(18,6)) and integer counters pass through Number.
+import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
+import type { Logger } from 'pino';
+import {
+  createPublicClient,
+  defineChain,
+  erc20Abi,
+  http,
+  type Address,
+  type PublicClient,
+} from 'viem';
+
+import type { Config } from '../config.ts';
+import type { DirtyStore, DirtyRow } from '../ingest/dirty.ts';
+import type { GraphReader, VerseRow } from '../ingest/graph.ts';
+import type { WatermarkStore } from '../ingest/watermark.ts';
+import { logger as defaultLogger } from '../logger.ts';
+import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
+
+/** Spec §8.2: each round rescans "bookmark − 10 minutes". */
+export const STRUCTURE_LOOKBACK_SECONDS = 600n;
+
+/** Spec §8.3: batches of 200–1000 rows, sorted by verse_id for lock order. */
+export const STRUCTURE_BATCH_ROWS = 500;
+
+const DIRTY_TAKE_LIMIT = 500;
+const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+// ---------------------------------------------------------------------------
+// Ports: RPC reads the lane needs (viem multicall behind injected clients)
+// ---------------------------------------------------------------------------
+
+/**
+ * Launcher views the lane needs. `getMemeverseByVerseId` declares only a
+ * prefix of the on-chain struct: viem decoding ignores tuple tail fields past
+ * the declared components, and `memecoin` (the only field read) sits inside
+ * the prefix.
+ */
+export const memeverseViewAbi = [
+  {
+    type: 'function',
+    name: 'getMemeverseByVerseId',
+    stateMutability: 'view',
+    inputs: [{ name: 'verseId', type: 'uint256' }],
+    outputs: [
+      {
+        name: 'verse',
+        type: 'tuple',
+        internalType: 'struct IMemeverseLauncher.Memeverse',
+        components: [
+          { name: 'name', type: 'string' },
+          { name: 'symbol', type: 'string' },
+          { name: 'uri', type: 'string' },
+          { name: 'desc', type: 'string' },
+          { name: 'uAsset', type: 'address' },
+          { name: 'currentStage', type: 'uint8' },
+          { name: 'flashGenesis', type: 'bool' },
+          { name: 'memecoin', type: 'address' },
+        ],
+      },
+    ],
+  },
+] as const;
+
+/** `fundMetaDatas(uAsset) -> (minTotalFund, fundBasedAmount)` on the launcher. */
+export const fundMetaAbi = [
+  {
+    type: 'function',
+    name: 'fundMetaDatas',
+    stateMutability: 'view',
+    inputs: [{ name: 'uAsset', type: 'address' }],
+    outputs: [
+      { name: '', type: 'uint256' },
+      { name: '', type: 'uint256' },
+    ],
+  },
+] as const;
+
+export type StructureLanePorts = {
+  /**
+   * uAsset (lowercase) -> minTotalFund for one chain; a null value means the
+   * combo read failed (no change conclusion may be drawn from it).
+   */
+  readThresholds(chainId: number): Promise<Map<string, bigint | null>>;
+  /**
+   * verseId (string) -> memecoin totalSupply for the chain's locked
+   * transitions; null means the read failed for that verse.
+   */
+  readTotalSupplies(
+    chainId: number,
+    verseIds: readonly bigint[],
+  ): Promise<Map<string, bigint | null>>;
+};
+
+export type ViemStructurePortsOptions = {
+  chains: ReadonlyArray<{ chainId: number; rpcUrl: string }>;
+  /** MemeverseLauncher address per chain (verse -> memecoin, fund metadata). */
+  launcher: Readonly<Record<number, Address>>;
+  /** uAsset addresses to poll per chain — the 9 (chain, uAsset) combos. */
+  uAssets: Readonly<Record<number, readonly Address[]>>;
+};
+
+/** Build the lane's RPC ports from viem public clients over per-chain HTTP RPC. */
+export function createViemStructurePorts(options: ViemStructurePortsOptions): StructureLanePorts {
+  const clients = new Map<number, PublicClient>();
+  for (const { chainId, rpcUrl } of options.chains) {
+    clients.set(
+      chainId,
+      createPublicClient({
+        chain: defineChain({
+          id: chainId,
+          name: `outrun-${chainId}`,
+          nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+          rpcUrls: { default: { http: [rpcUrl] } },
+          contracts: { multicall3: { address: CANONICAL_MULTICALL3 } },
+        }),
+        transport: http(rpcUrl),
+      }),
+    );
+  }
+  const clientFor = (chainId: number): PublicClient => {
+    const client = clients.get(chainId);
+    if (client === undefined) throw new Error(`no RPC client configured for chain ${chainId}`);
+    return client;
+  };
+  const launcherFor = (chainId: number): Address => {
+    const address = options.launcher[chainId];
+    if (address === undefined) {
+      throw new Error(`no MemeverseLauncher configured for chain ${chainId}`);
+    }
+    return address;
+  };
+
+  return {
+    async readThresholds(chainId) {
+      const assets = options.uAssets[chainId] ?? [];
+      const out = new Map<string, bigint | null>();
+      if (assets.length === 0) return out;
+      // viem's generic inference over mapped contract arrays stays wide, so the
+      // result shape is pinned structurally here (no any, exact fields).
+      const results = (await clientFor(chainId).multicall({
+        contracts: assets.map((asset) => ({
+          address: launcherFor(chainId),
+          abi: fundMetaAbi,
+          functionName: 'fundMetaDatas',
+          args: [asset],
+        })),
+        allowFailure: true,
+      })) as unknown as Array<
+        { status: 'success'; result: [bigint, bigint] } | { status: 'failure'; result: null }
+      >;
+      results.forEach((entry, index) => {
+        out.set(assets[index]!.toLowerCase(), entry.status === 'success' ? entry.result[0] : null);
+      });
+      return out;
+    },
+
+    async readTotalSupplies(chainId, verseIds) {
+      const out = new Map<string, bigint | null>();
+      if (verseIds.length === 0) return out;
+      const client = clientFor(chainId);
+      const launcher = launcherFor(chainId);
+      const verses = (await client.multicall({
+        contracts: verseIds.map((verseId) => ({
+          address: launcher,
+          abi: memeverseViewAbi,
+          functionName: 'getMemeverseByVerseId',
+          args: [verseId],
+        })),
+        allowFailure: true,
+      })) as unknown as Array<
+        | { status: 'success'; result: { memecoin: Address } }
+        | { status: 'failure'; result: null }
+      >;
+      const resolved: Array<{ verseId: bigint; memecoin: Address }> = [];
+      verses.forEach((entry, index) => {
+        if (entry.status === 'success' && entry.result.memecoin !== ZERO_ADDRESS) {
+          resolved.push({ verseId: verseIds[index]!, memecoin: entry.result.memecoin });
+        }
+      });
+      if (resolved.length === 0) return out;
+      const supplies = (await client.multicall({
+        contracts: resolved.map((row) => ({
+          address: row.memecoin,
+          abi: erc20Abi,
+          functionName: 'totalSupply',
+        })),
+        allowFailure: true,
+      })) as unknown as Array<
+        { status: 'success'; result: bigint } | { status: 'failure'; result: null }
+      >;
+      resolved.forEach((row, index) => {
+        const entry = supplies[index]!;
+        out.set(row.verseId.toString(), entry.status === 'success' ? entry.result : null);
+      });
+      return out;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Lane
+// ---------------------------------------------------------------------------
+
+export type StructureLaneDeps = {
+  pool: Pool;
+  config: Config;
+  reader: GraphReader;
+  watermark: WatermarkStore;
+  dirty: DirtyStore;
+  ports: StructureLanePorts;
+  logger?: Logger;
+  /** Rows per second cap (spec §8.2); defaults to config.writeRate. */
+  writeRate?: number;
+  /** Override the 500-row processing batch (tests). */
+  batchSize?: number;
+};
+
+export type StructureLaneResult = { scanned: number; written: number };
+
+/** Minimal readiness probe: fails when the deployed indexer lacks the field. */
+const READINESS_QUERY = `query IndexerReadiness {
+  verses(first: 1, orderBy: lastActivityAt, orderDirection: desc) { lastActivityAt }
+}`;
+
+async function probeIndexerReadiness(endpoint: string): Promise<string | null> {
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: READINESS_QUERY }),
+    });
+  } catch (cause) {
+    return `probe request failed: ${errorMessage(cause)}`;
+  }
+  let body: { data?: { verses?: { lastActivityAt?: string }[] }; errors?: { message: string }[] };
+  try {
+    body = (await response.json()) as typeof body;
+  } catch {
+    return `probe returned non-JSON (HTTP ${response.status})`;
+  }
+  if (!response.ok) return `probe answered HTTP ${response.status}`;
+  if (body.errors !== undefined && body.errors.length > 0) {
+    return `indexer lacks lastActivityAt: ${body.errors.map((e) => e.message).join('; ')}`;
+  }
+  const top = body.data?.verses?.[0];
+  if (top !== undefined) {
+    const raw = top.lastActivityAt ?? '';
+    const newest = /^[+-]?\d+$/.test(raw) ? BigInt(raw) : 0n;
+    if (newest === 0n) {
+      return 'newest verse still reports lastActivityAt = 0 (indexer backfill incomplete)';
+    }
+  }
+  return null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Spec §8.3: retry a deadlock (40P01) exactly once. */
+async function query<Row extends QueryResultRow>(
+  pool: Pool,
+  sql: string,
+  params: readonly unknown[],
+): Promise<QueryResult<Row>> {
+  try {
+    return await pool.query<Row>(sql, params as unknown[]);
+  } catch (error) {
+    if (error instanceof DatabaseError && error.code === '40P01') {
+      return await pool.query<Row>(sql, params as unknown[]);
+    }
+    throw error;
+  }
+}
+
+/** Spreads writes across the round window: `rowsPerSecond` rows per second. */
+function createPacer(rowsPerSecond: number): { pace(rows: number): Promise<void> } {
+  const startedAt = Date.now();
+  let rows = 0;
+  return {
+    async pace(count: number) {
+      rows += count;
+      if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return;
+      const remaining = (rows * 1000) / rowsPerSecond - (Date.now() - startedAt);
+      if (remaining > 1) await new Promise((resolve) => setTimeout(resolve, remaining));
+    },
+  };
+}
+
+function* chunked<T>(items: readonly T[], size: number): Generator<T[]> {
+  for (let offset = 0; offset < items.length; offset += size) {
+    yield items.slice(offset, offset + size);
+  }
+}
+
+function byVerseId(a: VerseRow, b: VerseRow): number {
+  return a.verseId < b.verseId ? -1 : a.verseId > b.verseId ? 1 : 0;
+}
+
+type ExistingVerseRow = {
+  verse_id: string;
+  stage: string;
+  local_supply: string | null;
+  omni_complete: boolean;
+};
+
+type SiblingLegRow = {
+  verse_id: string;
+  chain_id: number;
+  genesis_raised: string;
+  leverage_interest: string;
+  local_holders: number | null;
+};
+
+type RoundContext = {
+  deps: StructureLaneDeps;
+  log: Logger;
+  /** chainId -> (lowercase uAsset -> threshold | null-combo-failed) */
+  thresholds: Map<number, Map<string, bigint | null>>;
+  /** chainId -> last_activity_ts at round start (omni_as_of source). */
+  syncTs: Map<number, bigint>;
+  pacer: { pace(rows: number): Promise<void> };
+};
+
+type VerseOutcome = { verseId: bigint; error: string | null };
+
+// Local-row upsert. Insert arm carries the identity columns (first sight);
+// update arm refreshes only what this lane owns — stage tracks the lifecycle,
+// the other identity columns keep their first-seen values. progress and
+// local_supply coalesce so a missing read never clobbers the last good value,
+// which also makes replaying a row a no-op (idempotent restart mid tie group).
+const UPSERT_VERSE_SQL = `
+  INSERT INTO verse_metrics (
+    verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, created_at,
+    genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
+    size_uasset, progress_sort, ends_at, unlocks_at, updated_at)
+  VALUES (
+    $1::numeric, $2, $3, $4, $5, $6, to_timestamp($7::double precision),
+    $8::numeric, $9::numeric, $10::numeric, $11, $12::numeric,
+    $13::numeric, $14::numeric, to_timestamp($15::double precision), to_timestamp($16::double precision), now())
+  ON CONFLICT (verse_id, chain_id) DO UPDATE SET
+    stage = EXCLUDED.stage,
+    genesis_raised = EXCLUDED.genesis_raised,
+    leverage_interest = EXCLUDED.leverage_interest,
+    preorder_raised = EXCLUDED.preorder_raised,
+    local_holders = EXCLUDED.local_holders,
+    local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
+    size_uasset = EXCLUDED.size_uasset,
+    progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
+    ends_at = EXCLUDED.ends_at,
+    unlocks_at = EXCLUDED.unlocks_at,
+    updated_at = now()`;
+
+// Verse-level omni write: one statement covers every landed chain's row (the
+// value is a verse-level truth). Chain ids are uint32, so Number() is exact.
+const OMNI_COMPLETE_SQL = `
+  UPDATE verse_metrics
+  SET omni_raised = $2::numeric, omni_holders = $3, omni_complete = true,
+      omni_as_of = to_timestamp($4::double precision), updated_at = now()
+  WHERE verse_id = $1::numeric AND chain_id = ANY($5)`;
+
+// Partial coverage, never-complete rows: null, never a partial sum. Rows that
+// already hold a complete value keep it (spec §8.1: 保留旧值).
+const OMNI_NULL_SQL = `
+  UPDATE verse_metrics
+  SET omni_raised = NULL, omni_holders = NULL, omni_complete = false, omni_as_of = NULL,
+      updated_at = now()
+  WHERE verse_id = $1::numeric AND chain_id = ANY($2) AND NOT omni_complete`;
+
+// Threshold-change batch path (spec §8.1: one of the 9 combos changed ->
+// refresh progress for all rows of that (chain, asset)). The modulo form keeps
+// the integer division exact in Postgres numeric and matches derive's
+// truncation at 6 decimals: floor(g * 100 * 10^6 / t) / 10^6.
+const PROGRESS_BATCH_SQL = `
+  UPDATE verse_metrics m
+  SET progress_sort = q.progress, updated_at = now()
+  FROM (
+    SELECT verse_id,
+           CASE WHEN $3::numeric <= 0 THEN NULL
+                ELSE trunc(
+                  ((g * 100000000 - (g * 100000000) % $3::numeric) / $3::numeric) / 1000000, 6)
+           END AS progress
+    FROM (SELECT verse_id, GREATEST(genesis_raised, leverage_interest) AS g
+          FROM verse_metrics WHERE chain_id = $1 AND raise_asset = $2) legs
+  ) q
+  WHERE m.verse_id = q.verse_id AND m.chain_id = $1`;
+
+async function writeVerse(
+  ctx: RoundContext,
+  chainId: number,
+  verse: VerseRow,
+  prior: ExistingVerseRow | undefined,
+  siblingRows: readonly SiblingLegRow[] | undefined,
+  supplies: ReadonlyMap<string, bigint>,
+): Promise<void> {
+  const legs: FundraisingLegs = {
+    normal: verse.genesisRaised,
+    leverage: verse.leverageInterest,
+    preorder: verse.preorderRaised,
+  };
+  const size = sizeOf(legs);
+  const threshold = ctx.thresholds.get(chainId)?.get(verse.uAsset.toLowerCase());
+  const progress = progressOf(legs, threshold === undefined ? null : threshold);
+
+  const landed = verse.omnichainIds.map((chain) => Number(chain));
+  const landedOthers = landed.filter((chain) => chain !== chainId);
+  const siblingByChain = new Map(siblingRows?.map((row) => [row.chain_id, row]) ?? []);
+  const complete = landedOthers.every((chain) => siblingByChain.has(chain));
+
+  let omniCompleteWrite: { raised: string; holders: number; asOfSec: string | null } | null = null;
+  let omniNullWrite = false;
+  if (complete) {
+    let omniRaised = size;
+    let omniHolders = verse.participantCount;
+    for (const chain of landedOthers) {
+      const sibling = siblingByChain.get(chain)!;
+      omniRaised += BigInt(sibling.genesis_raised) + BigInt(sibling.leverage_interest);
+      omniHolders += sibling.local_holders ?? 0;
+    }
+    let asOf: bigint | null = null;
+    for (const chain of landed) {
+      const ts = ctx.syncTs.get(chain);
+      if (ts !== undefined && (asOf === null || ts < asOf)) asOf = ts;
+    }
+    omniCompleteWrite = {
+      raised: omniRaised.toString(),
+      holders: omniHolders,
+      asOfSec: asOf === null ? null : asOf.toString(),
+    };
+  } else if (prior !== undefined && prior.omni_complete) {
+    ctx.log.warn(
+      {
+        chainId,
+        verseId: verse.verseId.toString(),
+        missing: landedOthers.filter((chain) => !siblingByChain.has(chain)),
+      },
+      'omni incomplete: sibling chain rows missing, keeping last complete omni values',
+    );
+  } else {
+    omniNullWrite = true;
+  }
+
+  const supply = supplies.get(verse.verseId.toString());
+  const verseIdStr = verse.verseId.toString();
+  await query(ctx.deps.pool, UPSERT_VERSE_SQL, [
+    verseIdStr,
+    chainId,
+    verse.stage,
+    verse.uAsset.toLowerCase(),
+    verse.flashGenesis,
+    landed,
+    verse.registeredAtTimestamp.toString(),
+    verse.genesisRaised.toString(),
+    verse.leverageInterest.toString(),
+    verse.preorderRaised.toString(),
+    verse.participantCount,
+    supply === undefined ? null : supply.toString(),
+    size.toString(),
+    progress === null ? null : progress.toFixed(6),
+    verse.endTime.toString(),
+    verse.unlockTime.toString(),
+  ]);
+
+  if (omniCompleteWrite !== null) {
+    await query(ctx.deps.pool, OMNI_COMPLETE_SQL, [
+      verseIdStr,
+      omniCompleteWrite.raised,
+      omniCompleteWrite.holders,
+      omniCompleteWrite.asOfSec,
+      landed,
+    ]);
+  } else if (omniNullWrite) {
+    await query(ctx.deps.pool, OMNI_NULL_SQL, [verseIdStr, landed]);
+  }
+
+  await ctx.deps.dirty.enqueueDirty(chainId, verse.verseId, 'price');
+}
+
+async function processVerses(
+  ctx: RoundContext,
+  chainId: number,
+  verses: readonly VerseRow[],
+): Promise<VerseOutcome[]> {
+  const pool = ctx.deps.pool;
+  const ids = verses.map((verse) => verse.verseId.toString());
+
+  const existing = new Map<string, ExistingVerseRow>();
+  const siblings = new Map<string, SiblingLegRow[]>();
+  for (const chunk of chunked(ids, STRUCTURE_BATCH_ROWS)) {
+    const selfRows = await query<ExistingVerseRow>(
+      pool,
+      `SELECT verse_id, stage, local_supply, omni_complete FROM verse_metrics
+       WHERE chain_id = $1 AND verse_id = ANY($2::numeric[])`,
+      [chainId, chunk],
+    );
+    for (const row of selfRows.rows) existing.set(row.verse_id, row);
+    const legRows = await query<SiblingLegRow>(
+      pool,
+      `SELECT verse_id, chain_id, genesis_raised, leverage_interest, local_holders
+       FROM verse_metrics WHERE verse_id = ANY($1::numeric[])`,
+      [chunk],
+    );
+    for (const row of legRows.rows) {
+      const list = siblings.get(row.verse_id) ?? [];
+      list.push(row);
+      siblings.set(row.verse_id, list);
+    }
+  }
+
+  // One supply multicall per chain per call: locked transitions plus retries
+  // of rows whose supply never landed.
+  const needSupply = verses.filter((verse) => {
+    if (verse.stage !== 'locked') return false;
+    const prior = existing.get(verse.verseId.toString());
+    return prior === undefined || prior.stage !== 'locked' || prior.local_supply === null;
+  });
+  const supplies = new Map<string, bigint>();
+  if (needSupply.length > 0) {
+    try {
+      const read = await ctx.deps.ports.readTotalSupplies(
+        chainId,
+        needSupply.map((verse) => verse.verseId),
+      );
+      for (const [id, supply] of read) {
+        if (supply !== null) supplies.set(id, supply);
+      }
+    } catch (error) {
+      ctx.log.warn(
+        { chainId, error: errorMessage(error) },
+        'totalSupply multicall failed; local_supply stays null this round',
+      );
+    }
+  }
+
+  const outcomes: VerseOutcome[] = [];
+  for (const verse of verses) {
+    const verseIdStr = verse.verseId.toString();
+    try {
+      await writeVerse(
+        ctx,
+        chainId,
+        verse,
+        existing.get(verseIdStr),
+        siblings.get(verseIdStr),
+        supplies,
+      );
+      outcomes.push({ verseId: verse.verseId, error: null });
+    } catch (error) {
+      outcomes.push({ verseId: verse.verseId, error: errorMessage(error) });
+    }
+  }
+  return outcomes;
+}
+
+/** threshold_state sync: read the 9 combos, batch-refresh progress on change. */
+async function syncThresholds(ctx: RoundContext): Promise<void> {
+  const pool = ctx.deps.pool;
+  const storedRows = await query<{ chain_id: number; u_asset: string; min_total_fund: string | null }>(
+    pool,
+    'SELECT chain_id, u_asset, min_total_fund FROM threshold_state',
+    [],
+  );
+  const stored = new Map(
+    storedRows.rows.map((row) => [`${row.chain_id}:${row.u_asset}`, row.min_total_fund]),
+  );
+
+  for (const chainId of ctx.deps.config.chains) {
+    let observed: Map<string, bigint | null>;
+    try {
+      observed = await ctx.deps.ports.readThresholds(chainId);
+    } catch (error) {
+      ctx.log.warn(
+        { chainId, error: errorMessage(error) },
+        'threshold multicall failed; threshold_state untouched, verse progress keeps old values',
+      );
+      ctx.thresholds.set(chainId, new Map());
+      continue;
+    }
+    ctx.thresholds.set(chainId, observed);
+    for (const [asset, value] of observed) {
+      if (value === null) continue; // combo read failed — no change conclusion
+      if (stored.get(`${chainId}:${asset}`) === value.toString()) continue;
+      await query(
+        pool,
+        `INSERT INTO threshold_state (chain_id, u_asset, min_total_fund, observed_at)
+         VALUES ($1, $2, $3::numeric, now())
+         ON CONFLICT (chain_id, u_asset)
+         DO UPDATE SET min_total_fund = EXCLUDED.min_total_fund, observed_at = now()`,
+        [chainId, asset, value.toString()],
+      );
+      const batch = await query(pool, PROGRESS_BATCH_SQL, [chainId, asset, value.toString()]);
+      if (batch.rowCount !== null && batch.rowCount > 0) await ctx.pacer.pace(batch.rowCount);
+    }
+  }
+}
+
+/** dirty(structure) drain: reprocess by id, clear on success, report failure. */
+async function drainDirty(ctx: RoundContext): Promise<number> {
+  const rows = await ctx.deps.dirty.takeDirty('structure', DIRTY_TAKE_LIMIT);
+  if (rows.length === 0) return 0;
+  const byChain = new Map<number, DirtyRow[]>();
+  for (const row of rows) {
+    const list = byChain.get(row.chainId) ?? [];
+    list.push(row);
+    byChain.set(row.chainId, list);
+  }
+  let written = 0;
+  for (const [chainId, group] of byChain) {
+    let verses: VerseRow[];
+    try {
+      verses = (
+        await ctx.deps.reader.fetchVersesByIds(
+          chainId,
+          group.map((row) => row.verseId),
+        )
+      ).verses;
+    } catch (error) {
+      const message = errorMessage(error);
+      ctx.log.error({ chainId, error: message }, 'dirty(structure) re-read failed');
+      await ctx.deps.dirty.markDirtyFailed(group, message);
+      continue;
+    }
+    const sorted = [...verses].sort(byVerseId);
+    await ctx.pacer.pace(sorted.length);
+    const outcomes = new Map(
+      (await processVerses(ctx, chainId, sorted)).map((outcome) => [
+        outcome.verseId.toString(),
+        outcome,
+      ]),
+    );
+    for (const row of group) {
+      const outcome = outcomes.get(row.verseId.toString());
+      if (outcome === undefined) {
+        await ctx.deps.dirty.markDirtyFailed([row], 'verse missing from subgraph');
+        continue;
+      }
+      if (outcome.error === null) {
+        await ctx.deps.dirty.clearDirty([row]);
+        written += 1;
+      } else {
+        ctx.log.error(
+          { chainId, verseId: row.verseId.toString(), error: outcome.error },
+          'dirty(structure) reprocess failed',
+        );
+        await ctx.deps.dirty.markDirtyFailed([row], outcome.error);
+      }
+    }
+  }
+  return written;
+}
+
+async function scanChain(
+  ctx: RoundContext,
+  chainId: number,
+): Promise<{ scanned: number; written: number }> {
+  const watermark = await ctx.deps.watermark.readWatermark(chainId);
+  // Spec §8.2: walk rows after "bookmark − 10 minutes". The round-start cursor
+  // is the time window with an empty id component: the reader filters
+  // `lastActivityAt_gte $since AND id_gt $afterId`, so resuming from the
+  // watermark's verse id would exclude every verse at or before that id —
+  // including the bookmark verse's own next change, the lane's core
+  // change-detection case. Inside a walk the reader itself advances the
+  // (lastActivityAt, "{chainId}-{verseId}") cursor page by page, which is the
+  // format the ingest layer's id_gt semantics rely on.
+  const since =
+    watermark === null || watermark.lastActivityTs <= STRUCTURE_LOOKBACK_SECONDS
+      ? 0n
+      : watermark.lastActivityTs - STRUCTURE_LOOKBACK_SECONDS;
+
+  const rows: VerseRow[] = [];
+  let last: VerseRow | null = null;
+  let headBlock = 0n;
+  for await (const page of ctx.deps.reader.fetchChangedVerses(chainId, since, '')) {
+    if (page.verses.length === 0) continue;
+    rows.push(...page.verses);
+    headBlock = page.headBlock;
+    last = page.verses[page.verses.length - 1]!;
+  }
+  if (rows.length === 0) return { scanned: 0, written: 0 };
+
+  rows.sort(byVerseId);
+  const batchSize = ctx.deps.batchSize ?? STRUCTURE_BATCH_ROWS;
+  let written = 0;
+  const failures: VerseOutcome[] = [];
+  for (const chunk of chunked(rows, batchSize)) {
+    const outcomes = await processVerses(ctx, chainId, chunk);
+    await ctx.pacer.pace(chunk.length);
+    for (const outcome of outcomes) {
+      if (outcome.error === null) written += 1;
+      else failures.push(outcome);
+    }
+  }
+  for (const failure of failures) {
+    ctx.log.error(
+      { chainId, verseId: failure.verseId.toString(), error: failure.error },
+      'verse write failed; queued for dirty(structure) retry',
+    );
+    await ctx.deps.dirty.enqueueDirty(chainId, failure.verseId, 'structure');
+  }
+  if (last !== null) {
+    await ctx.deps.watermark.advanceWatermark(chainId, last.lastActivityAt, last.verseId);
+    await ctx.deps.watermark.advanceScanned(chainId, last.lastActivityAt, headBlock);
+  }
+  return { scanned: rows.length, written };
+}
+
+/**
+ * One structure-lane round: readiness self-check, threshold sync,
+ * dirty(structure) drain, then the per-chain change scan. When any chain's
+ * indexer is not ready the round writes nothing at all — no rows, no
+ * watermark, no threshold_state — and logs the reason for the health task.
+ */
+export async function runStructureLane(deps: StructureLaneDeps): Promise<StructureLaneResult> {
+  const log = deps.logger ?? defaultLogger;
+  for (const chainId of deps.config.chains) {
+    const endpoint = deps.config.subgraphUrls[chainId];
+    const reason =
+      endpoint === undefined
+        ? 'no subgraph endpoint configured'
+        : await probeIndexerReadiness(endpoint);
+    if (reason !== null) {
+      log.error(
+        { chainId, indexerNotReady: true, reason },
+        'indexer not ready: structure lane wrote nothing this round',
+      );
+      return { scanned: 0, written: 0 };
+    }
+  }
+
+  const ctx: RoundContext = {
+    deps,
+    log,
+    thresholds: new Map(),
+    syncTs: new Map(),
+    pacer: createPacer(deps.writeRate ?? deps.config.writeRate),
+  };
+  const syncRows = await query<{ chain_id: number; last_activity_ts: string }>(
+    deps.pool,
+    'SELECT chain_id, last_activity_ts FROM sync_state',
+    [],
+  );
+  for (const row of syncRows.rows) ctx.syncTs.set(row.chain_id, BigInt(row.last_activity_ts));
+
+  await syncThresholds(ctx);
+  let written = await drainDirty(ctx);
+  let scanned = 0;
+  for (const chainId of deps.config.chains) {
+    try {
+      const result = await scanChain(ctx, chainId);
+      scanned += result.scanned;
+      written += result.written;
+    } catch (error) {
+      // The watermark only advances after a fully processed walk, so the next
+      // round replays this chain from the same bookmark.
+      log.error(
+        { chainId, error: errorMessage(error) },
+        'structure scan failed for chain; watermark not advanced',
+      );
+    }
+  }
+  return { scanned, written };
+}
