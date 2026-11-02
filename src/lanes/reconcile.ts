@@ -96,10 +96,14 @@ export type ReconcileChainReport = {
   chainId: number;
   /** Verses the Graph returned during the missing-row walk. */
   graphRows: number;
+  /** Rows stored on this chain at round start (coverage denominator). */
+  rows: number | null;
+  /** ceil(rows / sampleSize); null when rows is unknown or sampling is off. */
+  coverageDays: number | null;
   missing: number;
   sampled: number;
   /** Examined rows whose updated_at was older than staleAfterMs. */
-  stale: number;
+  dormantCandidates: number;
   mismatched: number;
   supplyUpdated: number;
   treasuryQueued: number;
@@ -116,7 +120,8 @@ export type ReconcileMismatch = {
   chainId: number;
   verseId: string;
   fields: string[];
-  stale: boolean;
+  /** The examined row had not been touched by any lane for staleAfterMs. */
+  dormant: boolean;
 };
 
 /** Per-chain cursors persisted in the heartbeat note between rounds. */
@@ -130,12 +135,17 @@ export type ReconcileDiffReport = {
   mismatched: number;
   missing: number;
   /** Examined rows untouched by any lane for staleAfterMs. */
-  stale: number;
+  dormantCandidates: number;
   supplyUpdated: number;
   treasuryQueued: number;
   omniQueued: number;
   /** Rows compared against the Graph this round (the rotation window). */
   sampled: number;
+  /**
+   * Whole-table rotation period at this chain's sampleSize, max over chains:
+   * ceil(rows / sampleSize), null when no chain could be counted.
+   */
+  coverageDays: number | null;
   /** Swallowed failures this round; `partial` is true when any occurred. */
   errors: number;
   partial: boolean;
@@ -165,7 +175,7 @@ type CandidateRow = {
   unlocks_at_epoch: string | null;
   treasury_assets: unknown;
   treasury_usd: string | null;
-  stale: boolean;
+  dormant: boolean;
 };
 
 type ChainReportState = ReconcileChainReport & { mismatches: ReconcileMismatch[] };
@@ -247,12 +257,15 @@ const CANDIDATE_COLUMNS = `
 
 // Rotation window: the next `LIMIT` verse_ids after the persisted cursor.
 // One extra row is read to distinguish "end of chain" from "exactly filled".
-const ROTATION_SQL = `
+// ORDER BY is qualified: the output alias `verse_id` is cast to text, and an
+// unqualified ORDER BY would sort the text form (lexicographic, not numeric).
+// Exported so the plan-regression test can EXPLAIN the exact production SQL.
+export const ROTATION_SQL = `
   SELECT ${CANDIDATE_COLUMNS},
-         (updated_at < now() - ($4::bigint * interval '1 millisecond')) AS stale
+         (updated_at < now() - ($4::bigint * interval '1 millisecond')) AS dormant
   FROM verse_metrics
   WHERE chain_id = $1 AND verse_id >= $2::numeric
-  ORDER BY verse_id
+  ORDER BY verse_metrics.verse_id
   LIMIT $3`;
 
 // Omni backfill channel: rows whose verse-level sum was never written while
@@ -275,13 +288,16 @@ const OMNI_PENDING_SQL = `
   ORDER BY m.verse_id
   LIMIT $3`;
 
-const SUPPLY_PAGE_SQL = `
+// Exported for the plan-regression test: the cursor always exists (-1 starts
+// before every non-negative verse id), so the PK range is usable on page one.
+// ORDER BY is qualified for the same reason as ROTATION_SQL.
+export const SUPPLY_PAGE_SQL = `
   SELECT verse_id::text AS verse_id, local_supply::text AS local_supply
   FROM verse_metrics
   WHERE chain_id = $1
     AND stage IN ('locked', 'unlocked')
-    AND ($2::numeric IS NULL OR verse_id > $2::numeric)
-  ORDER BY verse_id
+    AND verse_id > $2::numeric
+  ORDER BY verse_metrics.verse_id
   LIMIT $3`;
 
 // The state read doubles as the self-gate: `recent` is computed by Postgres so
@@ -377,7 +393,8 @@ async function readThresholds(
   log: Logger,
   chainId: number,
   raiseAssetOf: RaiseAssetResolver,
-): Promise<Map<string, bigint | null>> {
+  state: ChainReportState,
+): Promise<{ thresholds: Map<string, bigint | null>; ok: boolean }> {
   const out = new Map<string, bigint | null>();
   try {
     const byAddress = await deps.ports.readThresholds(chainId);
@@ -385,15 +402,18 @@ async function readThresholds(
       const symbol = raiseAssetOf(chainId, address);
       if (symbol !== null) out.set(symbol, value);
     }
+    return { thresholds: out, ok: true };
   } catch (error) {
-    // A failed threshold read is not a zero: progress comparisons are skipped
-    // this round (the same way the structure lane keeps old values).
-    log.warn(
-      { chainId, error: errorMessage(error) },
-      'reconcile threshold read failed; progress comparisons skipped this round',
+    // A failed threshold read is not a zero: the whole progress comparison
+    // would be skipped, so the round is partial and the window is NOT advanced.
+    fail(
+      state,
+      log,
+      'reconcile threshold read failed; progress comparisons skipped and window not advanced',
+      error,
     );
+    return { thresholds: out, ok: false };
   }
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -636,7 +656,7 @@ async function compareCandidates(
 ): Promise<boolean> {
   if (candidates.length === 0) return true;
   state.sampled += candidates.length;
-  for (const candidate of candidates) if (candidate.stale) state.stale += 1;
+  for (const candidate of candidates) if (candidate.dormant) state.dormantCandidates += 1;
 
   let graphById: Map<string, VerseRow>;
   try {
@@ -667,7 +687,7 @@ async function compareCandidates(
         chainId,
         verseId: candidate.verse_id,
         fields,
-        stale: candidate.stale,
+        dormant: candidate.dormant,
       });
     }
   }
@@ -693,7 +713,9 @@ async function refreshSupplies(
   readPacer: Pacer,
   state: ChainReportState,
 ): Promise<void> {
-  let cursor: string | null = null;
+  // verse_id is non-negative, so -1 is a valid "before the first row" cursor
+  // and the query never needs a NULL-cursor OR branch.
+  let cursor = '-1';
   while (true) {
     const page: QueryResult<SupplyPageRow> = await query<SupplyPageRow>(
       deps.pool,
@@ -794,15 +816,15 @@ async function queueOmniPending(
 ): Promise<bigint> {
   if (limit <= 0) return cursor;
   let rows: { verse_id: string }[];
-  let hasMore = false;
   try {
+    // No +1 probe: the wrap rule is "empty window only", so an exactly-full
+    // window keeps advancing and a short window is not treated as the end.
     const page = await query<{ verse_id: string }>(deps.pool, OMNI_PENDING_SQL, [
       chainId,
       cursor.toString(),
-      limit + 1,
+      limit,
     ]);
-    rows = page.rows.slice(0, limit);
-    hasMore = page.rows.length > limit;
+    rows = page.rows;
   } catch (error) {
     fail(state, log, 'reconcile omni-incomplete scan failed; cursor not advanced', error);
     return cursor;
@@ -816,12 +838,36 @@ async function queueOmniPending(
       return cursor;
     }
   }
-  return hasMore && rows.length > 0 ? BigInt(rows[rows.length - 1]!.verse_id) + 1n : 0n;
+  // Only an empty window wraps. A short window still advances, so rows that
+  // can never settle (structure keeps failing) are not re-scanned every round
+  // from the start; the chain reaches the end, sees an empty window, wraps.
+  if (rows.length === 0) return 0n;
+  return BigInt(rows[rows.length - 1]!.verse_id) + 1n;
 }
 
 // ---------------------------------------------------------------------------
 // Round assembly
 // ---------------------------------------------------------------------------
+
+/** Stored rows on one chain; null when the count read failed (round partial). */
+async function countChainRows(
+  deps: ReconcileDeps,
+  log: Logger,
+  chainId: number,
+  state: ChainReportState,
+): Promise<number | null> {
+  try {
+    const { rows } = await query<{ count: string }>(
+      deps.pool,
+      'SELECT count(*)::text AS count FROM verse_metrics WHERE chain_id = $1',
+      [chainId],
+    );
+    return Number(rows[0]?.count ?? 0);
+  } catch (error) {
+    fail(state, log, 'reconcile row count failed; coverage unknown this round', error);
+    return null;
+  }
+}
 
 async function reconcileChain(
   deps: ReconcileDeps,
@@ -836,9 +882,11 @@ async function reconcileChain(
   const state: ChainReportState = {
     chainId,
     graphRows: 0,
+    rows: null,
+    coverageDays: null,
     missing: 0,
     sampled: 0,
-    stale: 0,
+    dormantCandidates: 0,
     mismatched: 0,
     supplyUpdated: 0,
     treasuryQueued: 0,
@@ -849,26 +897,43 @@ async function reconcileChain(
     nextOmniVerseId: cursor.omni.toString(),
     mismatches: [],
   };
-  const thresholds = await readThresholds(deps, log, chainId, raiseAssetOf);
+  const rows = await countChainRows(deps, log, chainId, state);
+  state.rows = rows;
+  if (rows !== null && sampleSize > 0) {
+    state.coverageDays = Math.ceil(rows / sampleSize);
+  }
+  const thresholdRead = await readThresholds(deps, log, chainId, raiseAssetOf, state);
   const writePacer = createPacer(deps.config.writeRate);
   const readPacer = createPacer(deps.readRate ?? deps.config.writeRate);
 
-  await repairMissingRows(deps, log, chainId, thresholds, raiseAssetOf, writePacer, state);
+  await repairMissingRows(deps, log, chainId, thresholdRead.thresholds, raiseAssetOf, writePacer, state);
 
+  // Without thresholds every progress comparison would be skipped; advancing
+  // the window would silently drop those rows for a whole coverage cycle, so
+  // the window stays put and the next round retries it.
   let sampleCursor = cursor.sample;
-  const loaded = await loadCandidates(
-    deps,
-    log,
-    chainId,
-    sampleCursor,
-    sampleSize,
-    staleAfterMs,
-    state,
-  );
-  if (
-    await compareCandidates(deps, log, chainId, loaded.candidates, thresholds, raiseAssetOf, state)
-  ) {
-    sampleCursor = loaded.nextCursor;
+  let candidates: CandidateRow[] = [];
+  if (thresholdRead.ok) {
+    const loaded = await loadCandidates(
+      deps,
+      log,
+      chainId,
+      sampleCursor,
+      sampleSize,
+      staleAfterMs,
+      state,
+    );
+    candidates = loaded.candidates;
+    const compared = await compareCandidates(
+      deps,
+      log,
+      chainId,
+      candidates,
+      thresholdRead.thresholds,
+      raiseAssetOf,
+      state,
+    );
+    if (compared) sampleCursor = loaded.nextCursor;
   }
 
   try {
@@ -877,7 +942,7 @@ async function reconcileChain(
     fail(state, log, 'reconcile supply refresh failed; chain report is partial', error);
   }
   try {
-    await queueMissingTreasury(deps, log, loaded.candidates, state);
+    await queueMissingTreasury(deps, log, candidates, state);
   } catch (error) {
     fail(state, log, 'reconcile treasury scan failed; chain report is partial', error);
   }
@@ -936,9 +1001,11 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
       chains.push({
         chainId: state.chainId,
         graphRows: state.graphRows,
+        rows: state.rows,
+        coverageDays: state.coverageDays,
         missing: state.missing,
         sampled: state.sampled,
-        stale: state.stale,
+        dormantCandidates: state.dormantCandidates,
         mismatched: state.mismatched,
         supplyUpdated: state.supplyUpdated,
         treasuryQueued: state.treasuryQueued,
@@ -959,9 +1026,11 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
       chains.push({
         chainId,
         graphRows: 0,
+        rows: null,
+        coverageDays: null,
         missing: 0,
         sampled: 0,
-        stale: 0,
+        dormantCandidates: 0,
         mismatched: 0,
         supplyUpdated: 0,
         treasuryQueued: 0,
@@ -979,16 +1048,20 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
   const missing = sum((chain) => chain.missing);
   const supplyUpdated = sum((chain) => chain.supplyUpdated);
   const partialChains = chains.filter((chain) => chain.partial).map((chain) => chain.chainId);
+  const coverageValues = chains
+    .map((chain) => chain.coverageDays)
+    .filter((value): value is number => value !== null);
   const report: ReconcileDiffReport = {
     generatedAt: new Date().toISOString(),
     fixed: missing + supplyUpdated,
     mismatched: sum((chain) => chain.mismatched),
     missing,
-    stale: sum((chain) => chain.stale),
+    dormantCandidates: sum((chain) => chain.dormantCandidates),
     supplyUpdated,
     treasuryQueued: sum((chain) => chain.treasuryQueued),
     omniQueued: sum((chain) => chain.omniQueued),
     sampled: sum((chain) => chain.sampled),
+    coverageDays: coverageValues.length === 0 ? null : Math.max(...coverageValues),
     errors: sum((chain) => chain.errors),
     partial: partialChains.length > 0,
     partialChains,

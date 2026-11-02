@@ -143,12 +143,22 @@ function errorMessage(error: unknown): string {
  * tests may inject any shape). A partial round must be visible on the lane
  * status, not buried in the log: health and ops read `lastError`.
  */
-function reconcileOutcome(result: unknown): { partial: boolean; errors: number } {
-  if (typeof result !== 'object' || result === null) return { partial: false, errors: 0 };
+function reconcileOutcome(result: unknown): {
+  partial: boolean;
+  errors: number;
+  skipped: boolean;
+} {
+  if (typeof result !== 'object' || result === null) {
+    return { partial: false, errors: 0, skipped: false };
+  }
   const record = result as Record<string, unknown>;
   const errors =
     typeof record.errors === 'number' && Number.isSafeInteger(record.errors) ? record.errors : 0;
-  return { partial: record.partial === true, errors };
+  return {
+    partial: record.partial === true,
+    errors,
+    skipped: record.skipped === true,
+  };
 }
 
 function emptyLaneStatus(): LaneStatus {
@@ -382,9 +392,13 @@ export function startWorker(deps: WorkerDeps): Worker {
         run: async () => {
           const result = await reconcile();
           const outcome = reconcileOutcome(result);
-          lanes.reconcile.lastError = outcome.partial
-            ? `reconcile partial: ${outcome.errors} error(s)`
-            : null;
+          // A skipped round must not erase the previous round's partial flag:
+          // the last real run is still the one ops must act on.
+          if (!outcome.skipped) {
+            lanes.reconcile.lastError = outcome.partial
+              ? `reconcile partial: ${outcome.errors} error(s)`
+              : null;
+          }
           return result;
         },
       });

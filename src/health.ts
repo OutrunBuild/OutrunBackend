@@ -78,7 +78,10 @@ export type ReconcileState = {
   fixed: number;
   mismatched: number;
   missing: number;
-  stale: number;
+  /** Examined rows whose updated_at was older than the 7-day dormant line. */
+  dormantCandidates: number;
+  /** Whole-table rotation period (max over chains); null when unknown. */
+  coverageDays: number | null;
   /** Swallowed failures in the last round. */
   errors: number;
   /** True when the last round did not complete on every configured chain. */
@@ -198,6 +201,10 @@ function safeCount(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+function nullableCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
 function chainIdList(value: unknown): number[] {
   if (!Array.isArray(value)) return [];
   const out: number[] = [];
@@ -219,30 +226,35 @@ function parseReconcile(note: string | null, beatAt: Date | null): ReconcileStat
     fixed: 0,
     mismatched: 0,
     missing: 0,
-    stale: 0,
+    dormantCandidates: 0,
+    coverageDays: null,
     errors: 0,
     partial: false,
     partialChains: [],
   };
   if (note === null) return empty;
+  const corrupt = { ...empty, errors: 1, partial: true, partialChains: [] };
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(note);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
-    const record = parsed as Record<string, unknown>;
-    return {
-      lastRunAt:
-        typeof record.generatedAt === 'string' ? record.generatedAt : empty.lastRunAt,
-      fixed: safeCount(record.fixed),
-      mismatched: safeCount(record.mismatched),
-      missing: safeCount(record.missing),
-      stale: safeCount(record.stale),
-      errors: safeCount(record.errors),
-      partial: record.partial === true,
-      partialChains: chainIdList(record.partialChains),
-    };
+    parsed = JSON.parse(note);
   } catch {
-    return { ...empty, errors: 1, partial: true, partialChains: [] };
+    return corrupt;
   }
+  // Valid JSON of the wrong shape (array, scalar, null) is corruption, not a
+  // clean zero report: a consumer must not read it as "nothing wrong".
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return corrupt;
+  const record = parsed as Record<string, unknown>;
+  return {
+    lastRunAt: typeof record.generatedAt === 'string' ? record.generatedAt : empty.lastRunAt,
+    fixed: safeCount(record.fixed),
+    mismatched: safeCount(record.mismatched),
+    missing: safeCount(record.missing),
+    dormantCandidates: safeCount(record.dormantCandidates),
+    coverageDays: nullableCount(record.coverageDays),
+    errors: safeCount(record.errors),
+    partial: record.partial === true,
+    partialChains: chainIdList(record.partialChains),
+  };
 }
 
 function parseTreasurySummary(note: string | null): Partial<Record<TreasurySymbol, number>> {
@@ -393,12 +405,17 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   };
 }
 
+/** The CLI's single serialization path; the reconcile block is part of it. */
+export function renderHealthReport(report: HealthReport): string {
+  return JSON.stringify(report);
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   const pool = new Pool({ connectionString: config.databaseUrl });
   try {
     const report = await health({ pool, config });
-    process.stdout.write(`${JSON.stringify(report)}\n`);
+    process.stdout.write(`${renderHealthReport(report)}\n`);
   } finally {
     await pool.end();
   }

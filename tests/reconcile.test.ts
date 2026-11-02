@@ -19,10 +19,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Address } from 'viem';
 
 import { loadConfig } from '../src/config.ts';
-import { health } from '../src/health.ts';
+import { health, renderHealthReport } from '../src/health.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
 import type { GraphReader, VersePage, VerseRow } from '../src/ingest/graph.ts';
-import { createWatermarkStore } from '../src/ingest/watermark.ts';
+import { beatHeartbeat, createWatermarkStore } from '../src/ingest/watermark.ts';
 import type { PriceGraphReader } from '../src/lanes/price.ts';
 import type { StructureLanePorts } from '../src/lanes/structure.ts';
 import type { TreasuryGovernorReader } from '../src/lanes/treasury.ts';
@@ -31,6 +31,8 @@ import {
   RECONCILE_LANE_ID,
   RECONCILE_LANE_MS,
   RECONCILE_STALE_MS,
+  ROTATION_SQL,
+  SUPPLY_PAGE_SQL,
   runReconcile,
   type ReconcileDeps,
   type ReconcileResult,
@@ -105,6 +107,8 @@ type FakePorts = {
   /** chainId -> verseId (string) -> totalSupply | null. */
   supplies: Map<number, Map<string, bigint | null>>;
   supplyCalls: SupplyCall[];
+  /** Chains whose threshold read throws (partial-round tests). */
+  failThresholds: Set<number>;
   ports: StructureLanePorts;
 };
 
@@ -113,8 +117,12 @@ function createFakePorts(): FakePorts {
     thresholds: new Map(),
     supplies: new Map(),
     supplyCalls: [],
+    failThresholds: new Set(),
     ports: {
       async readThresholds(chainId) {
+        if (fake.failThresholds.has(chainId)) {
+          throw new Error(`threshold read failed for ${chainId}`);
+        }
         return new Map(fake.thresholds.get(chainId) ?? []);
       },
       async readTotalSupplies(chainId, verseIds) {
@@ -228,6 +236,51 @@ async function waitFor(
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error('condition not reached before the deadline');
+}
+
+// ---------------------------------------------------------------------------
+// Query-plan helpers: pin the access path of the two daily scans
+// ---------------------------------------------------------------------------
+
+type ExplainNode = {
+  'Node Type': string;
+  'Index Name'?: string;
+  Plans?: ExplainNode[];
+};
+
+function flattenPlan(node: ExplainNode): ExplainNode[] {
+  return [node, ...(node.Plans ?? []).flatMap((child) => flattenPlan(child))];
+}
+
+/** EXPLAIN (FORMAT JSON) with seq scans disabled, so the index shape is visible. */
+async function explainPlan(
+  pool: Pool,
+  sql: string,
+  params: readonly unknown[],
+): Promise<ExplainNode> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL enable_seqscan = off');
+    const { rows } = await client.query<{ 'QUERY PLAN': unknown }>(
+      `EXPLAIN (FORMAT JSON) ${sql}`,
+      params as unknown[],
+    );
+    const raw = rows[0]?.['QUERY PLAN'];
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('EXPLAIN returned an unexpected payload');
+    }
+    const first = parsed[0] as { Plan?: unknown };
+    if (typeof first.Plan !== 'object' || first.Plan === null) {
+      throw new Error('EXPLAIN payload has no Plan');
+    }
+    return first.Plan as ExplainNode;
+  } finally {
+    // Always close the read-only transaction, including on a failed EXPLAIN.
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -410,11 +463,12 @@ type ReconcileNote = {
   fixed: number;
   mismatched: number;
   missing: number;
-  stale: number;
+  dormantCandidates: number;
   supplyUpdated: number;
   treasuryQueued: number;
   omniQueued: number;
   sampled: number;
+  coverageDays: number | null;
   errors: number;
   partial: boolean;
   partialChains: number[];
@@ -422,7 +476,9 @@ type ReconcileNote = {
     chainId: number;
     missing: number;
     sampled: number;
-    stale: number;
+    rows: number | null;
+    coverageDays: number | null;
+    dormantCandidates: number;
     mismatched: number;
     supplyUpdated: number;
     treasuryQueued: number;
@@ -432,7 +488,7 @@ type ReconcileNote = {
     nextSampleVerseId: string;
     nextOmniVerseId: string;
   }>;
-  mismatches: Array<{ chainId: number; verseId: string; fields: string[]; stale: boolean }>;
+  mismatches: Array<{ chainId: number; verseId: string; fields: string[]; dormant: boolean }>;
   cursors: Record<string, { sampleVerseId: string; omniVerseId: string }>;
 };
 
@@ -572,13 +628,13 @@ describe('reconcile lane', () => {
       expect(note?.missing).toBe(1);
       expect(note?.mismatched).toBe(0);
       expect(note?.partial).toBe(false);
-      expect(note?.stale).toBe(0);
+      expect(note?.dormantCandidates).toBe(0);
     } finally {
       await world.pool.end();
     }
   });
 
-  it('queues a structural mismatch instead of writing it, and rotates stale rows', async () => {
+  it('queues a structural mismatch instead of writing it, and labels dormant rows', async () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 8n, normal: 50n * E18 });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
@@ -599,11 +655,11 @@ describe('reconcile lane', () => {
 
       const note = await reconcileNote(pool);
       expect(note?.mismatched).toBe(1);
-      // stale is the informational updated_at label; selection is rotation.
-      expect(note?.stale).toBe(1);
+      // dormantCandidates is the informational updated_at label; selection is rotation.
+      expect(note?.dormantCandidates).toBe(1);
       expect(note?.sampled).toBe(1);
       expect(note?.mismatches).toEqual([
-        { chainId: CHAIN_A, verseId: '8', fields: ['size_uasset'], stale: true },
+        { chainId: CHAIN_A, verseId: '8', fields: ['size_uasset'], dormant: true },
       ]);
     } finally {
       await world.pool.end();
@@ -624,7 +680,7 @@ describe('reconcile lane', () => {
       ]);
       const note = await reconcileNote(pool);
       expect(note?.mismatched).toBe(1);
-      expect(note?.stale).toBe(0);
+      expect(note?.dormantCandidates).toBe(0);
     } finally {
       await world.pool.end();
     }
@@ -647,15 +703,17 @@ describe('reconcile lane', () => {
       ]);
       const note = await reconcileNote(pool);
       expect(note?.mismatches).toEqual([
-        { chainId: CHAIN_A, verseId: '40', fields: ['progress_sort'], stale: false },
+        { chainId: CHAIN_A, verseId: '40', fields: ['progress_sort'], dormant: false },
       ]);
     } finally {
       await world.pool.end();
     }
   });
 
-  it('advances the rotation window and covers the whole table over N rounds', async () => {
-    const graphRows = [1n, 2n, 3n, 4n].map((verseId) =>
+  it('rotates windows in numeric order and covers the table over N rounds', async () => {
+    // Multi-digit ids: a lexicographic ORDER BY (the text output alias) would
+    // pick 10/100 first; the qualified numeric order picks 2/10.
+    const graphRows = [2n, 10n, 100n, 1000n].map((verseId) =>
       verse({ chainId: CHAIN_A, verseId, normal: 10n * E18 }),
     );
     const world = await setupWorld(graphRows, {
@@ -680,14 +738,18 @@ describe('reconcile lane', () => {
       }
 
       // Two consecutive rounds never select the same window; the third wraps.
-      expect(windows[0]).toEqual(['1', '2']);
-      expect(windows[1]).toEqual(['3', '4']);
-      expect(windows[2]).toEqual(['1', '2']);
+      expect(windows[0]).toEqual(['2', '10']);
+      expect(windows[1]).toEqual(['100', '1000']);
+      expect(windows[2]).toEqual(['2', '10']);
       // Coverage proof on the small table: ceil(4 / 2) = 2 rounds cover it all.
-      expect(new Set([...windows[0]!, ...windows[1]!])).toEqual(new Set(['1', '2', '3', '4']));
+      expect(new Set([...windows[0]!, ...windows[1]!])).toEqual(
+        new Set(['2', '10', '100', '1000']),
+      );
 
       const note = await reconcileNote(pool);
-      expect(note?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+      expect(note?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('11');
+      // 4 rows / 2 per round = a 2-day full-table cycle.
+      expect(note?.coverageDays).toBe(2);
     } finally {
       await world.pool.end();
     }
@@ -860,12 +922,76 @@ describe('reconcile lane', () => {
         fixed: 0,
         mismatched: 0,
         missing: 0,
-        stale: 0,
+        dormantCandidates: 0,
+        coverageDays: 1,
         errors: 0,
         partial: false,
         partialChains: [],
       });
       expect(typeof report.reconcile.lastRunAt).toBe('string');
+
+      // The CLI serialization path must carry every reconcile field.
+      const rendered = JSON.parse(renderHealthReport(report)) as {
+        reconcile: Record<string, unknown>;
+      };
+      expect(typeof rendered.reconcile.lastRunAt).toBe('string');
+      for (const field of [
+        'fixed',
+        'mismatched',
+        'missing',
+        'dormantCandidates',
+        'coverageDays',
+        'errors',
+        'partial',
+        'partialChains',
+      ]) {
+        expect(rendered.reconcile, `reconcile.${field}`).toHaveProperty(field);
+      }
+      expect(rendered.reconcile.partial).toBe(false);
+      expect(rendered.reconcile.coverageDays).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('treats a structurally invalid (but valid JSON) reconcile note as partial', async () => {
+    for (const note of ['[]', '"scalar"', '42', 'null']) {
+      await beatHeartbeat(pool, { id: RECONCILE_LANE_ID, note });
+      const report = await health({ pool, config: { chains: [CHAIN_A, CHAIN_B, CHAIN_C] } });
+      expect(report.reconcile.partial, note).toBe(true);
+      expect(report.reconcile.errors, note).toBe(1);
+      expect(report.reconcile.fixed, note).toBe(0);
+    }
+  });
+
+  it('marks a threshold read failure partial and does not advance the window', async () => {
+    const graphRows = [1n, 2n, 3n, 4n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, normal: 10n * E18 }),
+    );
+    const world = await setupWorld(graphRows, {
+      sampleSize: 2,
+      omniLimit: 0,
+      runIntervalMs: 0,
+    });
+    try {
+      for (const graphRow of graphRows) {
+        await insertFromVerse(pool, graphRow, {
+          treasuryAssets: { UUSD: '1' },
+          treasuryUsd: '1.000000',
+        });
+      }
+      const first = await world.run();
+      expect(first.partial).toBe(false);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+
+      world.ports.failThresholds.add(CHAIN_A);
+      const second = await world.run();
+      expect(second.partial).toBe(true);
+      expect(second.errors).toBeGreaterThan(0);
+      const note = await reconcileNote(pool);
+      expect(note?.partialChains).toContain(CHAIN_A);
+      expect(note?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+      expect(note?.chains.find((chain) => chain.chainId === CHAIN_A)?.sampled).toBe(0);
     } finally {
       await world.pool.end();
     }
@@ -936,6 +1062,36 @@ describe('reconcile lane', () => {
     }
   });
 
+  it('advances the omni cursor through a short window and wraps only on an empty one', async () => {
+    const world = await setupWorld([], {
+      sampleSize: 0,
+      omniLimit: 1,
+      runIntervalMs: 0,
+    });
+    try {
+      for (const verseId of [30n, 31n]) {
+        await insertRow(pool, CHAIN_A, verseId, {
+          landed: [CHAIN_A],
+          normal: 5n * E18,
+          size: 5n * E18,
+          treasuryAssets: { UUSD: '1' },
+          treasuryUsd: '1.000000',
+        });
+      }
+
+      await world.run();
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.omniVerseId).toBe('31');
+      await world.run();
+      // A one-row window (== limit) must still advance, not wrap.
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.omniVerseId).toBe('32');
+      await world.run();
+      // Only an empty window wraps to the start.
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.omniVerseId).toBe('0');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('records a partial reconcile round on the worker lane status', async () => {
     const indexer = await FakeIndexer.start();
     const config = loadConfig({
@@ -959,6 +1115,7 @@ describe('reconcile lane', () => {
         return new Map();
       },
     };
+    let reconcileCalls = 0;
     const worker = startWorker({
       config,
       pool,
@@ -990,24 +1147,69 @@ describe('reconcile lane', () => {
         prices: () => ({}),
       },
       logger: silentLogger,
-      reconcile: async () => ({ fixed: 0, mismatched: 0, errors: 2, partial: true }),
+      reconcile: async () => {
+        reconcileCalls += 1;
+        return reconcileCalls === 1
+          ? { fixed: 0, mismatched: 0, errors: 2, partial: true }
+          : { fixed: 0, mismatched: 0, errors: 0, partial: false, skipped: true };
+      },
       recomputePort: false,
       intervals: {
         structure: 3_600_000,
         price: 3_600_000,
         rollup: 3_600_000,
         treasury: 3_600_000,
-        reconcile: 3_600_000,
+        reconcile: 10,
       },
       heartbeatMs: 3_600_000,
     });
     try {
       await worker.start();
-      await waitFor(() => worker.status().lanes.reconcile.lastError !== null);
+      await waitFor(() => worker.status().lanes.reconcile.runs >= 2);
+      // The skipped round must not erase the previous round's partial flag.
+      expect(reconcileCalls).toBeGreaterThanOrEqual(2);
       expect(worker.status().lanes.reconcile.lastError).toContain('reconcile partial');
     } finally {
       await worker.stop();
       await indexer.close();
+    }
+  });
+
+  it('keeps the rotation and supply scans on the PK with no Sort', async () => {
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+       SELECT g, $1, 'locked', 'UUSD', false, ARRAY[$1::int], 1
+       FROM generate_series(1, 5000) AS g`,
+      [CHAIN_A],
+    );
+    await pool.query('ANALYZE verse_metrics');
+
+    const rotation = await explainPlan(pool, ROTATION_SQL, [
+      CHAIN_A,
+      '2500',
+      101,
+      RECONCILE_STALE_MS.toString(),
+    ]);
+    const supply = await explainPlan(pool, SUPPLY_PAGE_SQL, [CHAIN_A, '2500', 500]);
+
+    for (const [name, plan] of [
+      ['rotation', rotation],
+      ['supply', supply],
+    ] as const) {
+      const nodes = flattenPlan(plan);
+      expect(
+        nodes.some(
+          (node) =>
+            (node['Node Type'] === 'Index Scan' || node['Node Type'] === 'Index Only Scan') &&
+            node['Index Name'] === 'verse_metrics_pkey',
+        ),
+        `${name} must use verse_metrics_pkey`,
+      ).toBe(true);
+      expect(
+        nodes.some((node) => node['Node Type'] === 'Sort'),
+        `${name} must not sort`,
+      ).toBe(false);
     }
   });
 
