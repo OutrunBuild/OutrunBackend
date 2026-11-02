@@ -31,7 +31,7 @@ import type { GraphReader } from './ingest/graph.ts';
 import type { WatermarkStore } from './ingest/watermark.ts';
 import { beatHeartbeat } from './ingest/watermark.ts';
 import { runPriceLane, type PriceGraphReader } from './lanes/price.ts';
-import { runReconcile } from './lanes/reconcile.ts';
+import { RECONCILE_LANE_MS, runReconcile } from './lanes/reconcile.ts';
 import { createRollupGraphReader, runRollupLane } from './lanes/rollup.ts';
 import { probeIndexerReadiness, runStructureLane, type StructureLanePorts } from './lanes/structure.ts';
 import {
@@ -51,7 +51,7 @@ export const STRUCTURE_LANE_MS = 5 * 60_000;
 export const ROLLUP_LANE_MS = 60 * 60_000;
 export const TREASURY_LANE_MS = 20 * 60_000;
 /** Task 16's daily reconcile lane mounts on this cadence. */
-export const RECONCILE_LANE_MS = 24 * 60 * 60_000;
+export { RECONCILE_LANE_MS };
 /** Frequent enough that a 5-minute lane round can never look like a dead worker. */
 export const HEARTBEAT_MS = 30_000;
 /** Spec §8.3: cross-instance mutex, one fixed key for the service. */
@@ -136,6 +136,19 @@ type LaneSpec = { name: LaneName; intervalMs: number; run: () => Promise<unknown
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Reconcile results are the lane's own contract (the hook stays `unknown` so
+ * tests may inject any shape). A partial round must be visible on the lane
+ * status, not buried in the log: health and ops read `lastError`.
+ */
+function reconcileOutcome(result: unknown): { partial: boolean; errors: number } {
+  if (typeof result !== 'object' || result === null) return { partial: false, errors: 0 };
+  const record = result as Record<string, unknown>;
+  const errors =
+    typeof record.errors === 'number' && Number.isSafeInteger(record.errors) ? record.errors : 0;
+  return { partial: record.partial === true, errors };
 }
 
 function emptyLaneStatus(): LaneStatus {
@@ -362,10 +375,18 @@ export function startWorker(deps: WorkerDeps): Worker {
     // The daily reconcile lane is mounted when the caller supplies runReconcile
     // (main() does); no reconcile logic lives in this file.
     if (deps.reconcile !== undefined) {
+      const reconcile = deps.reconcile;
       specs.push({
         name: 'reconcile',
         intervalMs: deps.intervals?.reconcile ?? RECONCILE_LANE_MS,
-        run: deps.reconcile,
+        run: async () => {
+          const result = await reconcile();
+          const outcome = reconcileOutcome(result);
+          lanes.reconcile.lastError = outcome.partial
+            ? `reconcile partial: ${outcome.errors} error(s)`
+            : null;
+          return result;
+        },
       });
     }
     return specs;

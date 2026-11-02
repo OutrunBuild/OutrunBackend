@@ -24,6 +24,8 @@ import { WHITELIST, type TreasurySymbol } from './metrics/treasury-assets.ts';
 export const WORKER_HEARTBEAT_ID = 'worker';
 export const INDEXER_READINESS_ID = 'indexer-readiness';
 export const TREASURY_LANE_ID = 'treasury-lane';
+/** The daily reconcile lane's diff report (written by src/lanes/reconcile.ts). */
+export const RECONCILE_LANE_ID = 'reconcile-lane';
 
 /** Spec §3.3/§15: "可用行占比 <95%" — a sort key that is null on >5% of rows is a data problem. */
 export const NULL_RATIO_THRESHOLD = 0.05;
@@ -70,6 +72,21 @@ export type IndexerState = {
   checkedAt: string | null;
 };
 
+/** Last reconcile diff the worker persisted, or zeroed before the first run. */
+export type ReconcileState = {
+  lastRunAt: string | null;
+  fixed: number;
+  mismatched: number;
+  missing: number;
+  stale: number;
+  /** Swallowed failures in the last round. */
+  errors: number;
+  /** True when the last round did not complete on every configured chain. */
+  partial: boolean;
+  /** Chains whose last round did not complete. */
+  partialChains: number[];
+};
+
 export type ChainHealth = {
   chainId: number;
   backfillDone: boolean;
@@ -101,6 +118,7 @@ export type HealthReport = {
     stale: boolean;
   };
   indexer: IndexerState;
+  reconcile: ReconcileState;
   chains: ChainHealth[];
   laggingChains: number[];
   /** Only sort keys above the threshold (nulls > 0 and ratio > threshold). */
@@ -176,6 +194,57 @@ function isTreasurySymbol(value: string): value is TreasurySymbol {
   return KNOWN_SYMBOLS.has(value);
 }
 
+function safeCount(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function chainIdList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const out: number[] = [];
+  for (const entry of value) {
+    if (typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0) out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * Reconcile diff note -> health field. A missing note is the pre-first-run
+ * state (zeros); an unreadable note is reported as partial so corruption is
+ * visible instead of silently looking clean. Counts are exact integers;
+ * anything else falls back to zero rather than guessing.
+ */
+function parseReconcile(note: string | null, beatAt: Date | null): ReconcileState {
+  const empty: ReconcileState = {
+    lastRunAt: beatAt === null ? null : beatAt.toISOString(),
+    fixed: 0,
+    mismatched: 0,
+    missing: 0,
+    stale: 0,
+    errors: 0,
+    partial: false,
+    partialChains: [],
+  };
+  if (note === null) return empty;
+  try {
+    const parsed: unknown = JSON.parse(note);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
+    const record = parsed as Record<string, unknown>;
+    return {
+      lastRunAt:
+        typeof record.generatedAt === 'string' ? record.generatedAt : empty.lastRunAt,
+      fixed: safeCount(record.fixed),
+      mismatched: safeCount(record.mismatched),
+      missing: safeCount(record.missing),
+      stale: safeCount(record.stale),
+      errors: safeCount(record.errors),
+      partial: record.partial === true,
+      partialChains: chainIdList(record.partialChains),
+    };
+  } catch {
+    return { ...empty, errors: 1, partial: true, partialChains: [] };
+  }
+}
+
 function parseTreasurySummary(note: string | null): Partial<Record<TreasurySymbol, number>> {
   if (note === null) return {};
   try {
@@ -223,6 +292,12 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
 
   const readinessRow = heartbeats.rows.find((row) => row.id === INDEXER_READINESS_ID);
   const indexer = parseReadiness(readinessRow?.note ?? null);
+
+  const reconcileRow = heartbeats.rows.find((row) => row.id === RECONCILE_LANE_ID);
+  const reconcile = parseReconcile(
+    reconcileRow?.note ?? null,
+    reconcileRow?.beat_at ?? null,
+  );
 
   const treasuryRow = heartbeats.rows.find((row) => row.id === TREASURY_LANE_ID);
   const unpricedTreasuryAssets = parseTreasurySummary(treasuryRow?.note ?? null);
@@ -309,6 +384,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     generatedAt: generatedAt.toISOString(),
     heartbeat,
     indexer,
+    reconcile,
     chains,
     laggingChains,
     sortKeyNullRatios,
