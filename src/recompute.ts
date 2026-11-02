@@ -30,6 +30,7 @@ import type { WatermarkStore } from './ingest/watermark.ts';
 import { runPriceLane, type PriceGraphReader } from './lanes/price.ts';
 import { runStructureLane, type StructureLanePorts } from './lanes/structure.ts';
 import { logger as defaultLogger } from './logger.ts';
+import { errorMessageOf } from './redact.ts';
 
 /** The only route this server answers. */
 export const RECOMPUTE_PATH = '/recompute';
@@ -82,7 +83,7 @@ export class RecomputeError extends Error {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /**

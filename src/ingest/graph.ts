@@ -10,6 +10,7 @@
 // chain's index head alongside the data. BigInt-typed fields arrive as JSON
 // strings and convert to bigint exactly once here; they never touch Number.
 import type { Config } from '../config.ts';
+import { errorMessageOf } from '../redact.ts';
 
 /** The Graph hard cap on rows returned per query. */
 export const GRAPH_PAGE_MAX = 1000;
@@ -174,7 +175,7 @@ async function execute(
     });
   } catch (cause) {
     throw new GraphError(
-      `subgraph request to chain ${chainId} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `subgraph request to chain ${chainId} failed: ${errorMessageOf(cause)}`,
       chainId,
     );
   }

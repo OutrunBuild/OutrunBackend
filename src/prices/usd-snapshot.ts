@@ -16,6 +16,7 @@ import type { Logger } from 'pino';
 import { parseAbi, type Address, type PublicClient } from 'viem';
 
 import { logger as defaultLogger } from '../logger.ts';
+import { errorMessageOf } from '../redact.ts';
 import {
   USD_SCALE,
   type TreasuryFeedPrices,
@@ -204,7 +205,7 @@ export function createUsdSnapshotReader(deps: UsdSnapshotDeps): UsdSnapshotReade
         log.warn(
           {
             feed: deps.nativeUsdFeed,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessageOf(error),
           },
           'native usd feed read failed; keeping the previous snapshot',
         );

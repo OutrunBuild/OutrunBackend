@@ -32,6 +32,7 @@ import type { Config } from '../config.ts';
 import { createSharedWritePacer } from '../pacing.ts';
 import { GraphError } from '../ingest/graph.ts';
 import { logger as defaultLogger } from '../logger.ts';
+import { errorMessageOf } from '../redact.ts';
 
 /** The Graph hard cap on rows returned per query. */
 const GRAPH_PAGE_MAX = 1000;
@@ -156,7 +157,7 @@ async function execute(
     });
   } catch (cause) {
     throw new GraphError(
-      `subgraph request to chain ${chainId} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      `subgraph request to chain ${chainId} failed: ${errorMessageOf(cause)}`,
       chainId,
     );
   }
@@ -298,7 +299,7 @@ export type RollupLaneResult = {
 };
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /** Spec §8.3: retry a deadlock (40P01) exactly once. */

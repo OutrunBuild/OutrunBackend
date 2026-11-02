@@ -29,6 +29,7 @@ import {
   type TreasuryGovernorReader,
 } from './lanes/treasury.ts';
 import { logger } from './logger.ts';
+import { errorMessageOf } from './redact.ts';
 import { createSharedWritePacer } from './pacing.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from './metrics/derive.ts';
 import {
@@ -105,7 +106,7 @@ async function query<Row extends QueryResultRow>(
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 function byVerseId(a: VerseRow, b: VerseRow): number {

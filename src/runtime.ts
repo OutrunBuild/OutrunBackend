@@ -31,6 +31,7 @@ import {
 import type { Logger } from 'pino';
 
 import { logger as defaultLogger } from './logger.ts';
+import { errorMessageOf } from './redact.ts';
 import type { TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
 import {
   createUsdSnapshotReader,
@@ -154,7 +155,7 @@ export function createGraphGovernorReader(
         });
       } catch (cause) {
         throw new Error(
-          `governor read for chain ${chainId} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+          `governor read for chain ${chainId} failed: ${errorMessageOf(cause)}`,
         );
       }
       let body: GovernorBody;

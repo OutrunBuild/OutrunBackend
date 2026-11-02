@@ -20,6 +20,7 @@ import { createDatabasePool } from './db.ts';
 import { beatHeartbeat } from './ingest/watermark.ts';
 import type { TreasuryRefreshResult } from './lanes/treasury.ts';
 import { logger } from './logger.ts';
+import { errorMessageOf } from './redact.ts';
 import { WHITELIST, type TreasurySymbol } from './metrics/treasury-assets.ts';
 
 export const WORKER_HEARTBEAT_ID = 'worker';
@@ -143,7 +144,7 @@ type SyncStateRow = {
 };
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /** Persist the worker's startup self-check outcome for health to report. */

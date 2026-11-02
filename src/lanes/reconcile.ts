@@ -35,6 +35,7 @@ import type { DirtyStore } from '../ingest/dirty.ts';
 import type { GraphReader, VerseRow } from '../ingest/graph.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
+import { errorMessageOf } from '../redact.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
 import { createRaiseAssetResolver, type RaiseAssetResolver } from '../metrics/treasury-assets.ts';
 import { createPacer, createSharedWritePacer, type Pacer } from '../pacing.ts';
@@ -187,7 +188,7 @@ type PreviousState = {
 type SupplyPageRow = { verse_id: string; local_supply: string | null };
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /** Spec §8.3: retry a deadlock (40P01) exactly once. */

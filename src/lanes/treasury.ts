@@ -13,6 +13,7 @@ import type { Logger } from 'pino';
 import { createPublicClient, defineChain, erc20Abi, http, type Address, type PublicClient } from 'viem';
 
 import { logger as defaultLogger } from '../logger.ts';
+import { errorMessageOf } from '../redact.ts';
 import {
   createTreasuryPriceResolver,
   formatUsdMicros,
@@ -109,7 +110,7 @@ type RefreshRow = {
 };
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /** Spec §8.3: retry a deadlock (40P01) exactly once. */

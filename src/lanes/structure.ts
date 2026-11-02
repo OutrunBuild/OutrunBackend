@@ -24,6 +24,7 @@ import type { DirtyStore, DirtyRow } from '../ingest/dirty.ts';
 import type { GraphReader, VerseRow } from '../ingest/graph.ts';
 import type { WatermarkStore } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
+import { errorMessageOf } from '../redact.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
 import {
   createRaiseAssetResolver,
@@ -304,7 +305,7 @@ export async function probeIndexerReadiness(endpoint: string): Promise<string | 
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /** Spec §8.3: retry a deadlock (40P01) exactly once. */
