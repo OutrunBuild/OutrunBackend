@@ -30,7 +30,7 @@ import {
 
 import { loadConfig, type Config } from '../src/config.ts';
 import { health } from '../src/health.ts';
-import { createDirtyStore } from '../src/ingest/dirty.ts';
+import { createDirtyStore, type DirtyStore } from '../src/ingest/dirty.ts';
 import type { GraphReader, VersePage } from '../src/ingest/graph.ts';
 import { createWatermarkStore } from '../src/ingest/watermark.ts';
 import type { PriceGraphReader } from '../src/lanes/price.ts';
@@ -241,6 +241,9 @@ function createSlowPorts(gate: Promise<void>): SlowPorts {
       async readTotalSupplies() {
         return new Map<string, bigint | null>();
       },
+      async readUAssetDecimals() {
+        return new Map<string, number | null>();
+      },
     },
   };
   return state;
@@ -318,6 +321,9 @@ describe('worker main loop', () => {
           },
           async readTotalSupplies() {
             return new Map<string, bigint | null>();
+          },
+          async readUAssetDecimals() {
+            return new Map<string, number | null>();
           },
         },
       },
@@ -607,6 +613,51 @@ describe('worker main loop', () => {
       });
       // The retry went through the lane's one multicall, not the SQL-only pass.
       expect(multicalls).toBeGreaterThan(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('clears a lane lastError after the next successful round', async () => {
+    const base = createDirtyStore(pool);
+    let failing = true;
+    const dirty: DirtyStore = {
+      ...base,
+      async takeDirty(lane, limit) {
+        if (failing && lane === 'price') throw new Error('synthetic price failure');
+        return base.takeDirty(lane, limit);
+      },
+    };
+    const worker = startWorker(
+      baseDeps({
+        structure: {
+          reader: idleReader,
+          watermark: createWatermarkStore(pool),
+          dirty,
+          ports: {
+            async readThresholds() {
+              return new Map<string, bigint | null>();
+            },
+            async readTotalSupplies() {
+              return new Map<string, bigint | null>();
+            },
+            async readUAssetDecimals() {
+              return new Map<string, number | null>();
+            },
+          },
+        },
+        intervals: { structure: 3_600_000, price: 10, rollup: 3_600_000, treasury: 3_600_000 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(() => worker.status().lanes.price.lastError !== null);
+      failing = false;
+      await waitFor(
+        () =>
+          worker.status().lanes.price.runs >= 2 &&
+          worker.status().lanes.price.lastError === null,
+      );
     } finally {
       await worker.stop();
     }

@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 
 import { DatabaseError, Pool, type QueryResult, type QueryResultRow } from 'pg';
 import type { Logger } from 'pino';
+import type { Address } from 'viem';
 
 import type { Config } from './config.ts';
 import { DIRTY_MAX_ATTEMPTS, type DirtyStore } from './ingest/dirty.ts';
@@ -195,6 +196,10 @@ async function countPendingTreasuryRetries(pool: Pool, chainId: number): Promise
  * stored row is older than THIS snapshot's database timestamp. `updated_at`
  * carries the version, not the wall clock — that is what makes the guard mean
  * "an old snapshot never overwrites a newer row".
+ *
+ * `$18` is the chain's decimals() == 18 assumption check: when the one-off
+ * sample disagrees, the verse-level aggregate must not claim completeness
+ * (spec §3.2), so the update arm clears omni_complete and never sets it.
  */
 const UPSERT_GUARDED_SQL = `
   INSERT INTO verse_metrics (
@@ -217,8 +222,46 @@ const UPSERT_GUARDED_SQL = `
     progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
     ends_at = EXCLUDED.ends_at,
     unlocks_at = EXCLUDED.unlocks_at,
+    omni_complete = CASE WHEN $18::boolean THEN verse_metrics.omni_complete ELSE false END,
     updated_at = EXCLUDED.updated_at
   WHERE verse_metrics.updated_at < EXCLUDED.updated_at`;
+
+/**
+ * Spec §3.2's one-off `decimals() == 18` sample: the fundraising legs of every
+ * chain are summed as if all uAssets share one scale. A mismatch marks the
+ * chain's verses omni-incomplete instead of publishing a cross-scale sum; a
+ * failed read is unknown (not a mismatch) and only logged.
+ */
+async function sampleUAssetDecimals(
+  deps: BackfillDeps,
+  log: Logger,
+  chainId: number,
+): Promise<boolean> {
+  const assets = (deps.config.treasuryWhitelist[chainId] ?? []).map(
+    (asset) => asset.address as Address,
+  );
+  if (assets.length === 0) return true;
+  try {
+    const read = await deps.structure.ports.readUAssetDecimals(chainId, assets);
+    const mismatched = [...read.entries()].filter(
+      (entry): entry is [string, number] => entry[1] !== null && entry[1] !== 18,
+    );
+    if (mismatched.length > 0) {
+      log.warn(
+        { chainId, mismatched },
+        'uAsset decimals() != 18: omni_complete stays false for this chain (spec §3.2 assumption)',
+      );
+      return false;
+    }
+    return true;
+  } catch (error) {
+    log.warn(
+      { chainId, error: errorMessage(error) },
+      'uAsset decimals() sample failed; the 18-decimal assumption is not verified this run',
+    );
+    return true;
+  }
+}
 
 /** Whitelist per chain for the treasury lane; built once per backfill run. */
 function treasuryWhitelist(config: Config): Record<number, readonly TreasuryAsset[]> {
@@ -290,6 +333,10 @@ async function backfillChain(
       'backfill threshold read failed; progress_sort stays null this run',
     );
   }
+
+  // Spec §3.2: the cross-chain leg sum assumes every uAsset is 18 decimals;
+  // sample it once per chain and refuse to mark omni complete on a mismatch.
+  const decimalsAssumptionOk = await sampleUAssetDecimals(deps, log, chainId);
 
   const startTs = await readBackfillCursor(deps.pool, chainId);
   const limit = deps.limit;
@@ -369,6 +416,7 @@ async function backfillChain(
           verse.endTime.toString(),
           verse.unlockTime.toString(),
           versionString,
+          decimalsAssumptionOk,
         ]);
         if ((result.rowCount ?? 0) > 0) written += 1;
         else skipped += 1;

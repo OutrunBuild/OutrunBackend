@@ -104,6 +104,15 @@ export type StructureLanePorts = {
     chainId: number,
     verseIds: readonly bigint[],
   ): Promise<Map<string, bigint | null>>;
+  /**
+   * One-off `decimals()` sample for the chain's uAssets (spec §3.2's 18-decimal
+   * assumption, checked once by backfill). Keyed by lowercase address; a null
+   * value means that token's read failed (unknown, not a zero).
+   */
+  readUAssetDecimals(
+    chainId: number,
+    assets: readonly Address[],
+  ): Promise<Map<string, number | null>>;
 };
 
 export type ViemStructurePortsOptions = {
@@ -206,6 +215,26 @@ export function createViemStructurePorts(options: ViemStructurePortsOptions): St
       resolved.forEach((row, index) => {
         const entry = supplies[index]!;
         out.set(row.verseId.toString(), entry.status === 'success' ? entry.result : null);
+      });
+      return out;
+    },
+
+    async readUAssetDecimals(chainId, assets) {
+      const out = new Map<string, number | null>();
+      if (assets.length === 0) return out;
+      const results = (await clientFor(chainId).multicall({
+        contracts: assets.map((asset) => ({
+          address: asset,
+          abi: erc20Abi,
+          functionName: 'decimals',
+        })),
+        allowFailure: true,
+      })) as unknown as Array<
+        { status: 'success'; result: number } | { status: 'failure'; result: null }
+      >;
+      assets.forEach((asset, index) => {
+        const entry = results[index]!;
+        out.set(asset.toLowerCase(), entry.status === 'success' ? Number(entry.result) : null);
       });
       return out;
     },

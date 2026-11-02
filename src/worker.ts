@@ -41,6 +41,7 @@ import {
   type TreasuryLane,
 } from './lanes/treasury.ts';
 import { logger as defaultLogger } from './logger.ts';
+import { errorMessageOf } from './redact.ts';
 import { buildWhitelist, type TreasuryAsset, type TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
 import type { UsdSnapshotReader } from './prices/usd-snapshot.ts';
 import { createRecomputeServer, type RecomputeServer } from './recompute.ts';
@@ -132,10 +133,19 @@ export type Worker = {
   status(): WorkerStatus;
 };
 
-type LaneSpec = { name: LaneName; intervalMs: number; run: () => Promise<unknown> };
+type LaneSpec = {
+  name: LaneName;
+  intervalMs: number;
+  run: () => Promise<unknown>;
+  /**
+   * True when the runner owns `lastError` (reconcile distinguishes a skipped
+   * round from a clean one). The generic success path then leaves it alone.
+   */
+  managesOwnError?: boolean;
+};
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessageOf(error);
 }
 
 /**
@@ -305,6 +315,10 @@ export function startWorker(deps: WorkerDeps): Worker {
     const round = (async () => {
       try {
         const result = await spec.run();
+        // A successful round clears a transient failure; without this a single
+        // bad read stays visible in status() forever. Reconcile decides for
+        // itself (its skipped rounds must preserve the previous partial flag).
+        if (spec.managesOwnError !== true) lane.lastError = null;
         log.info({ lane: spec.name, result }, 'lane round finished');
       } catch (error) {
         lane.lastError = errorMessage(error);
@@ -389,6 +403,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       specs.push({
         name: 'reconcile',
         intervalMs: deps.intervals?.reconcile ?? RECONCILE_LANE_MS,
+        managesOwnError: true,
         run: async () => {
           const result = await reconcile();
           const outcome = reconcileOutcome(result);

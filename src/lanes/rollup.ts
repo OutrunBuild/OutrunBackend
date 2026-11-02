@@ -503,7 +503,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
           deps.pool,
           `UPDATE verse_metrics
            SET volume_uasset_24h = $2::numeric, updated_at = now()
-           WHERE verse_id = $1::numeric`,
+           WHERE verse_id = $1::numeric
+             AND volume_uasset_24h IS DISTINCT FROM $2::numeric`,
           [key, volume],
         );
         if ((result.rowCount ?? 0) > 0) {
@@ -517,7 +518,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
           deps.pool,
           `UPDATE verse_metrics
            SET staking_apr = $2::numeric, updated_at = now()
-           WHERE verse_id = $1::numeric`,
+           WHERE verse_id = $1::numeric
+             AND staking_apr IS DISTINCT FROM $2::numeric`,
           [key, apr],
         );
         if ((result.rowCount ?? 0) > 0) {

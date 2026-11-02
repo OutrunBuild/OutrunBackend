@@ -164,6 +164,9 @@ function createFakeTreasury(governed: ReadonlySet<string>): FakeTreasury {
   return treasury;
 }
 
+/** Per-address decimals() answers; absent = 18 (the normal whitelist case). */
+const decimalsByAddress = new Map<string, number>();
+
 const ports: StructureLanePorts = {
   async readThresholds() {
     // Thresholds arrive keyed by uAsset ADDRESS (the RPC call's input).
@@ -173,6 +176,11 @@ const ports: StructureLanePorts = {
     const out = new Map<string, bigint | null>();
     for (const verseId of verseIds) out.set(verseId.toString(), 10n * E18);
     return out;
+  },
+  async readUAssetDecimals(_chainId, assets) {
+    return new Map(
+      assets.map((asset) => [asset.toLowerCase(), decimalsByAddress.get(asset.toLowerCase()) ?? 18]),
+    );
   },
 };
 
@@ -192,6 +200,7 @@ describe('backfill', () => {
   });
 
   beforeEach(async () => {
+    decimalsByAddress.clear();
     if (!databaseUrl) return;
     await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
   });
@@ -525,6 +534,52 @@ describe('backfill', () => {
       [CHAIN_A],
     );
     expect(stored.rows[0]?.local_supply).toBe((10n * E18).toString());
+  });
+
+  it('marks omni incomplete when the one-off decimals() sample is not 18', async () => {
+    // Spec §3.2: the cross-chain leg sum assumes 18 decimals; a 6-decimal
+    // uAsset must not let a pre-existing complete aggregate survive backfill.
+    decimalsByAddress.set(UUSD.toLowerCase(), 6);
+    const rows = [verseRow(CHAIN_A, 8n, 1_000_000n)];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['8']));
+    await pool.query(
+      `INSERT INTO verse_metrics (
+         verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+         omni_complete, updated_at)
+       VALUES ('8', $1, 'genesis', 'UUSD', false, ARRAY[$1::int], true, now() - interval '1 day')`,
+      [CHAIN_A],
+    );
+
+    const result = await backfill(baseDeps(reader, treasury));
+    expect(result.chains[0]).toMatchObject({ written: 1 });
+
+    const stored = await pool.query<{ omni_complete: boolean }>(
+      `SELECT omni_complete FROM verse_metrics WHERE verse_id = '8' AND chain_id = $1`,
+      [CHAIN_A],
+    );
+    expect(stored.rows[0]?.omni_complete).toBe(false);
+  });
+
+  it('keeps omni complete when the decimals() sample is 18', async () => {
+    const rows = [verseRow(CHAIN_A, 9n, 1_000_000n)];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['9']));
+    await pool.query(
+      `INSERT INTO verse_metrics (
+         verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+         omni_complete, updated_at)
+       VALUES ('9', $1, 'genesis', 'UUSD', false, ARRAY[$1::int], true, now() - interval '1 day')`,
+      [CHAIN_A],
+    );
+
+    await backfill(baseDeps(reader, treasury));
+
+    const stored = await pool.query<{ omni_complete: boolean }>(
+      `SELECT omni_complete FROM verse_metrics WHERE verse_id = '9' AND chain_id = $1`,
+      [CHAIN_A],
+    );
+    expect(stored.rows[0]?.omni_complete).toBe(true);
   });
 
   it('parses the CLI flags', () => {

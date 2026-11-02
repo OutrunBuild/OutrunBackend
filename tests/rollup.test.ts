@@ -322,7 +322,9 @@ describe('rollup lane', () => {
       );
 
       const replay = await world.run();
-      expect(replay).toMatchObject({ scanned: 1, written: 1, deletedBuckets: 0 });
+      // Unchanged values write no row versions (IS DISTINCT FROM guard):
+      // scanned still counts the candidate, but nothing is rewritten.
+      expect(replay).toMatchObject({ scanned: 1, written: 0, deletedBuckets: 0 });
       expect(await bucketHours(pool)).toHaveLength(3); // same buckets, no duplicates
       expect((await metricRow(pool, 7n, CHAIN_A))?.volume_uasset_24h).toBe(expected);
 
@@ -392,7 +394,8 @@ describe('rollup lane', () => {
       // Verse 14 has no samples in the read window; its stale non-zero APR decays to 0.
 
       const result = await world.run();
-      expect(result).toMatchObject({ scanned: 4, written: 4 });
+      // Verse 11's APR stays NULL (young window): no row version is written.
+      expect(result).toMatchObject({ scanned: 4, written: 3 });
       expect((await metricRow(pool, 11n, CHAIN_A))?.staking_apr).toBeNull();
       expect((await metricRow(pool, 12n, CHAIN_A))?.staking_apr).toBe('0.000000');
       expect((await metricRow(pool, 13n, CHAIN_A))?.staking_apr).toBe('2.607142');

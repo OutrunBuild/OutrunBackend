@@ -37,10 +37,11 @@ export const PRICE_GRAPH_PAGE_MAX = 1000;
 const PRICE_BATCH_ROWS = 500;
 const DIRTY_TAKE_LIMIT = 500;
 
-// Spec §3.2: all three uAssets are 18-decimals; the memecoin is an
-// OutrunERC20Init token whose decimals() is fixed at 18 (Memeverse
-// src/common/token/OutrunERC20Init.sol, not overridden by Memecoin).
-const UASSET_DECIMALS = 18;
+// The memecoin is an OutrunERC20Init token whose decimals() is fixed at 18
+// (Memeverse src/common/token/OutrunERC20Init.sol, not overridden by Memecoin).
+// The uAsset side is NOT hardcoded: a 6-decimal whitelist entry would make a
+// hardcoded 18 produce a 1e12-wrong market cap silently, so its decimals are
+// read from config/chains.json (spec §3.2).
 const MEMECOIN_DECIMALS = 18;
 
 // ---------------------------------------------------------------------------
@@ -271,6 +272,20 @@ function memecoinOrderOf(pool: PricePool, raiseAsset: string): MemecoinTokenOrde
   return null;
 }
 
+/**
+ * The uAsset's configured decimal scale. `raise_asset` is stored as the
+ * whitelist symbol, so this is the same config entry the address resolver uses.
+ * Missing entry = unknown scale (never a silent 18).
+ */
+function uAssetDecimals(
+  whitelist: Config['treasuryWhitelist'],
+  chainId: number,
+  raiseAsset: string,
+): number | null {
+  const entry = whitelist[chainId]?.find((asset) => asset.symbol === raiseAsset);
+  return entry === undefined ? null : entry.decimals;
+}
+
 type VerseWriteRow = { chainId: number; localValue: string | null; chainCap: string | null };
 
 type VerseWrite = { verseId: bigint; marketCap: string | null; rows: VerseWriteRow[] };
@@ -316,6 +331,7 @@ function computeVerse(
   poolsByChain: ReadonlyMap<number, ReadonlyMap<string, PricePool>>,
   configuredChains: readonly number[],
   uAssetOf: (chainId: number, raiseAsset: string) => string | null,
+  uAssetDecimalsOf: (chainId: number, raiseAsset: string) => number | null,
 ): VerseWrite {
   const landed = new Set<number>();
   for (const row of rows) {
@@ -344,12 +360,24 @@ function computeVerse(
         ? poolsByChain.get(chainId)?.get(verseId.toString())
         : undefined;
       const assetAddress = uAssetOf(chainId, row.raise_asset);
+      const uAssetDecimals = uAssetDecimalsOf(chainId, row.raise_asset);
       const order = pool === undefined || assetAddress === null
         ? null
         : memecoinOrderOf(pool, assetAddress);
-      if (pool !== undefined && order !== null && pool.sqrtPriceX96 !== null && row.local_supply !== null) {
+      if (
+        pool !== undefined &&
+        order !== null &&
+        // A zero sqrt price is a poison row, not a price: the reciprocal
+        // branch divides by sqrtPriceX96² and would throw every round.
+        pool.sqrtPriceX96 !== null &&
+        pool.sqrtPriceX96 > 0n &&
+        row.local_supply !== null &&
+        // An asset missing from the whitelist has no decimal scale; assuming
+        // 18 would silently mis-scale the value by 10^(18-decimals).
+        uAssetDecimals !== null
+      ) {
         localValue = marketValueUasset(BigInt(row.local_supply), pool.sqrtPriceX96, order, {
-          uAssetDecimals: UASSET_DECIMALS,
+          uAssetDecimals,
           memecoinDecimals: MEMECOIN_DECIMALS,
         });
       }
@@ -463,8 +491,15 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       continue;
     }
     try {
-      const write = computeVerse(verseId, rows, poolsByChain, deps.config.chains, (chainId, raiseAsset) =>
-        raiseAssetAddress(deps.config.treasuryWhitelist, chainId, raiseAsset),
+      const write = computeVerse(
+        verseId,
+        rows,
+        poolsByChain,
+        deps.config.chains,
+        (chainId, raiseAsset) =>
+          raiseAssetAddress(deps.config.treasuryWhitelist, chainId, raiseAsset),
+        (chainId, raiseAsset) =>
+          uAssetDecimals(deps.config.treasuryWhitelist, chainId, raiseAsset),
       );
       if (write.rows.length > 0) {
         const { sql, params } = buildVerseUpdate(write);

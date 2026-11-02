@@ -134,6 +134,9 @@ function createFakePorts(): FakePorts {
         }
         return out;
       },
+      async readUAssetDecimals() {
+        return new Map<string, number | null>();
+      },
     },
   };
   return fake;
@@ -1154,6 +1157,9 @@ describe('reconcile lane', () => {
           },
           async readTotalSupplies() {
             return new Map<string, bigint | null>();
+          },
+          async readUAssetDecimals() {
+            return new Map<string, number | null>();
           },
         },
       },

@@ -470,12 +470,13 @@ describe('price lane', () => {
     }
   });
 
-  it('a verse whose computation throws fails its dirty rows instead of blocking the round', async () => {
+  it('treats sqrtPriceX96 = 0 as an unpriced verse instead of a poison row', async () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      // Verse 25: sqrtPriceX96 = 0 drives the reciprocal branch into a BigInt
-      // division by zero — a deterministic per-verse failure.
+      // sqrtPriceX96 = 0 is "no price yet", not "price zero": the reciprocal
+      // branch would divide by zero every round until the retry cap. The verse
+      // must price as missing and leave the queue.
       await seedVerse(pool, { verseId: 25n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 25n, 0n));
       await seedDirty(pool, CHAIN_A, 25n);
@@ -485,22 +486,50 @@ describe('price lane', () => {
       world.graphA.hours.push(hour(CHAIN_A, 26n, now - 60n));
 
       const result = await world.run();
-      expect(result).toEqual({ scanned: 2, written: 1 });
+      expect(result).toEqual({ scanned: 2, written: 2 });
 
       expect(await marketRow(pool, 26n, CHAIN_A)).toMatchObject({
         market_cap_uasset: (5n * E18).toString(),
       });
-      expect(await marketRow(pool, 25n, CHAIN_A)).toMatchObject({ market_cap_uasset: null });
+      expect(await marketRow(pool, 25n, CHAIN_A)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: null,
+        market_cap_uasset: null,
+      });
+      // The dirty row cleared: this is a conclusion, not a failure to retry.
+      expect(await dirtyState(pool)).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
 
-      expect(await dirtyState(pool)).toEqual([
-        {
-          chain_id: CHAIN_A,
-          verse_id: '25',
-          lane: 'price',
-          attempts: 1,
-          last_error: expect.stringContaining('Division by zero'),
+  it('reads the uAsset decimal scale from config instead of assuming 18', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 30n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 30n, Q96));
+      world.graphA.hours.push(hour(CHAIN_A, 30n, now - 60n));
+
+      // A 6-decimal UUSD entry: price 1, memecoin on currency1 gives
+      // supply × 10^6 / 10^18 = 5e6. A hardcoded 18 would report 5e18.
+      const sixDecimals = {
+        ...world.deps.config,
+        treasuryWhitelist: {
+          ...world.deps.config.treasuryWhitelist,
+          [CHAIN_A]: world.deps.config.treasuryWhitelist[CHAIN_A]!.map((entry) => ({
+            ...entry,
+            decimals: 6,
+          })),
         },
-      ]);
+      };
+      const result = await runPriceLane({ ...world.deps, config: sixDecimals });
+      expect(result).toEqual({ scanned: 1, written: 1 });
+      expect(await marketRow(pool, 30n, CHAIN_A)).toEqual({
+        local_market_value_uasset: '5000000',
+        chain_market_cap_uasset: '5000000',
+        market_cap_uasset: '5000000',
+      });
     } finally {
       await world.pool.end();
     }

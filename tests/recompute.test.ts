@@ -203,6 +203,7 @@ async function setupWorld(rows: FakeVerse[] = [], options: WorldOptions = {}): P
       ports: {
         readThresholds: async () => new Map([[UUSD, 20n * E18]]),
         readTotalSupplies: async () => new Map(),
+        readUAssetDecimals: async () => new Map(),
       },
     },
     priceReader: {
@@ -348,8 +349,11 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     // Targeted: the recompute path never walks the chain's change stream —
     // the timed structure lane owns that watermark.
     expect(world.graph.queries.some((query) => query.includes('lastActivityAt_gte'))).toBe(false);
-    // Both queue entries were consumed by this call.
-    expect(await dirtyCount(world.pool)).toBe(0);
+    // The structure and price queue entries were consumed; first sight also
+    // leaves one dirty(treasury) row for the worker's treasury drain.
+    expect(await dirtyCount(world.pool)).toBe(1);
+    const remainingDirty = await world.pool.query<{ lane: string }>('SELECT lane FROM dirty');
+    expect(remainingDirty.rows.map((row) => row.lane)).toEqual(['treasury']);
   });
 
   it('rejects a wrong or missing token with 401 and writes nothing', async () => {
@@ -382,7 +386,9 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
 
     expect(second).toEqual(first);
     expect(await rowCount(world.pool)).toBe(1);
-    expect(await dirtyCount(world.pool)).toBe(0);
+    // The idempotent replay re-enqueues the treasury request but never adds a
+    // second row for the same (chain, verse, lane).
+    expect(await dirtyCount(world.pool)).toBe(1);
   });
 
   it('answers malformed JSON with 400', async () => {
