@@ -1,0 +1,332 @@
+// Health snapshot (spec §8.3, §14, §15): one machine-readable JSON report for
+// ops and the site. It surfaces the per-chain watermark, heartbeat age, the
+// chains that lag the newest one, sort keys whose null ratio exceeds 5%, the
+// unpriced-treasury tally the treasury lane counted, and the worker's
+// "indexer not ready" state. It is strictly read-only: the only writes are the
+// explicit record*() helpers the worker/backfill call to persist lane results
+// the report then reads.
+//
+// The two worker-owned state records live in service_heartbeat (id, beat_at,
+// note) — the schema's generic liveness row. Their notes are JSON so the
+// report stays machine-readable without a schema change:
+//   indexer-readiness: { ready, reason, chainId, checkedAt }
+//   treasury-lane:     { unpricedAssets: { UETH: 2, ... }, checkedAt }
+import { pathToFileURL } from 'node:url';
+
+import { Pool } from 'pg';
+
+import { loadConfig, type Config } from './config.ts';
+import { beatHeartbeat } from './ingest/watermark.ts';
+import type { TreasuryRefreshResult } from './lanes/treasury.ts';
+import { logger } from './logger.ts';
+import { WHITELIST, type TreasurySymbol } from './metrics/treasury-assets.ts';
+
+export const WORKER_HEARTBEAT_ID = 'worker';
+export const INDEXER_READINESS_ID = 'indexer-readiness';
+export const TREASURY_LANE_ID = 'treasury-lane';
+
+/** Spec §3.3/§15: "可用行占比 <95%" — a sort key that is null on >5% of rows is a data problem. */
+export const NULL_RATIO_THRESHOLD = 0.05;
+
+/** A chain whose watermark trails the newest configured chain by more than this is lagging. */
+export const DEFAULT_LAG_SECONDS = 3_600;
+
+/** The site falls back to live after an hour without a beat (spec §9); health uses the same line. */
+export const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
+
+/** Every indexed ranking key in migration 001 — the "sort keys" of spec §14. */
+export const SORT_KEY_COLUMNS = [
+  'size_uasset',
+  'market_cap_uasset',
+  'volume_uasset_24h',
+  'progress_sort',
+  'omni_holders',
+  'treasury_usd',
+  'staking_apr',
+  'created_at',
+  'ends_at',
+  'unlocks_at',
+] as const;
+
+export type SortKeyColumn = (typeof SORT_KEY_COLUMNS)[number];
+
+export type HealthDeps = {
+  pool: Pool;
+  config: Pick<Config, 'chains'>;
+  /** Relative watermark lag window, seconds. */
+  lagSeconds?: number;
+  /** Heartbeat age at which the worker is considered dead, seconds. */
+  heartbeatStaleSeconds?: number;
+  /** Null-ratio alarm line, 0..1. */
+  nullRatioThreshold?: number;
+  now?: () => Date;
+};
+
+export type IndexerState = {
+  /** null = no worker ever recorded a state. */
+  ready: boolean | null;
+  reason: string | null;
+  chainId: number | null;
+  checkedAt: string | null;
+};
+
+export type ChainHealth = {
+  chainId: number;
+  backfillDone: boolean;
+  lastActivityTs: string | null;
+  lastActivityVerse: string | null;
+  scannedThroughTs: string | null;
+  updatedAt: string | null;
+  /** Age of the newest indexed activity, seconds; null before the first scan. */
+  watermarkAgeSeconds: number | null;
+  lagging: boolean;
+};
+
+export type NullRatioEntry = {
+  chainId: number;
+  column: SortKeyColumn;
+  rows: number;
+  nulls: number;
+  nullRatio: number;
+};
+
+export type HealthReport = {
+  /** Indexer ready, heartbeat fresh, no lagging chain. Data-quality warnings do not flip it. */
+  ok: boolean;
+  generatedAt: string;
+  heartbeat: {
+    id: string;
+    beatAt: string | null;
+    ageSeconds: number | null;
+    stale: boolean;
+  };
+  indexer: IndexerState;
+  chains: ChainHealth[];
+  laggingChains: number[];
+  /** Only sort keys above the threshold (nulls > 0 and ratio > threshold). */
+  sortKeyNullRatios: NullRatioEntry[];
+  unpricedTreasuryAssets: Partial<Record<TreasurySymbol, number>>;
+  unpricedTreasuryAssetTotal: number;
+};
+
+type HeartbeatRow = { id: string; beat_at: Date; note: string | null; age_seconds: string | number };
+
+type SyncStateRow = {
+  chain_id: number;
+  backfill_done: boolean;
+  last_activity_ts: string;
+  last_activity_verse: string | null;
+  scanned_through_ts: string;
+  updated_at: Date;
+};
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Persist the worker's startup self-check outcome for health to report. */
+export async function recordIndexerReadiness(
+  pool: Pool,
+  state: { ready: boolean; reason: string | null; chainId: number | null },
+): Promise<void> {
+  await beatHeartbeat(pool, {
+    id: INDEXER_READINESS_ID,
+    note: JSON.stringify({ ...state, checkedAt: new Date().toISOString() }),
+  });
+}
+
+/** Persist the treasury lane's last pass summary (T9's unpricedAssets tally). */
+export async function recordTreasurySummary(
+  pool: Pool,
+  result: Pick<TreasuryRefreshResult, 'unpricedAssets'>,
+): Promise<void> {
+  await beatHeartbeat(pool, {
+    id: TREASURY_LANE_ID,
+    note: JSON.stringify({
+      unpricedAssets: result.unpricedAssets,
+      checkedAt: new Date().toISOString(),
+    }),
+  });
+}
+
+function parseReadiness(note: string | null): IndexerState {
+  if (note === null) return { ready: null, reason: null, chainId: null, checkedAt: null };
+  try {
+    const parsed: unknown = JSON.parse(note);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.ready === 'boolean') {
+        return {
+          ready: record.ready,
+          reason: typeof record.reason === 'string' ? record.reason : null,
+          chainId: typeof record.chainId === 'number' ? record.chainId : null,
+          checkedAt: typeof record.checkedAt === 'string' ? record.checkedAt : null,
+        };
+      }
+    }
+  } catch {
+    // Unreadable note: report it as unknown instead of guessing a state.
+  }
+  return { ready: null, reason: 'unreadable readiness record', chainId: null, checkedAt: null };
+}
+
+const KNOWN_SYMBOLS: ReadonlySet<string> = new Set<string>(WHITELIST);
+
+function isTreasurySymbol(value: string): value is TreasurySymbol {
+  return KNOWN_SYMBOLS.has(value);
+}
+
+function parseTreasurySummary(note: string | null): Partial<Record<TreasurySymbol, number>> {
+  if (note === null) return {};
+  try {
+    const parsed: unknown = JSON.parse(note);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+    const assets = (parsed as Record<string, unknown>).unpricedAssets;
+    if (typeof assets !== 'object' || assets === null || Array.isArray(assets)) return {};
+    const out: Partial<Record<TreasurySymbol, number>> = {};
+    for (const [symbol, count] of Object.entries(assets)) {
+      if (!isTreasurySymbol(symbol)) continue;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) continue;
+      out[symbol] = count;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * One read-only snapshot. Ages come from Postgres' now() (same clock as the
+ * rows) and counts are exact integers; money-path columns are never read as
+ * numbers here — only their null-ness is.
+ */
+export async function health(deps: HealthDeps): Promise<HealthReport> {
+  const lagSeconds = deps.lagSeconds ?? DEFAULT_LAG_SECONDS;
+  const staleSeconds = deps.heartbeatStaleSeconds ?? DEFAULT_HEARTBEAT_STALE_SECONDS;
+  const nullThreshold = deps.nullRatioThreshold ?? NULL_RATIO_THRESHOLD;
+  const now = deps.now ?? (() => new Date());
+  const generatedAt = now();
+
+  const heartbeats = await deps.pool.query<HeartbeatRow>(
+    `SELECT id, beat_at, note, EXTRACT(EPOCH FROM (now() - beat_at)) AS age_seconds
+     FROM service_heartbeat`,
+  );
+  const beatRow = heartbeats.rows.find((row) => row.id === WORKER_HEARTBEAT_ID);
+  const beatAge = beatRow === undefined ? null : Number(beatRow.age_seconds);
+  const beatAt = beatRow === undefined ? null : beatRow.beat_at.toISOString();
+  const heartbeat = {
+    id: WORKER_HEARTBEAT_ID,
+    beatAt,
+    ageSeconds: beatAge,
+    stale: beatAge === null || beatAge > staleSeconds,
+  };
+
+  const readinessRow = heartbeats.rows.find((row) => row.id === INDEXER_READINESS_ID);
+  const indexer = parseReadiness(readinessRow?.note ?? null);
+
+  const treasuryRow = heartbeats.rows.find((row) => row.id === TREASURY_LANE_ID);
+  const unpricedTreasuryAssets = parseTreasurySummary(treasuryRow?.note ?? null);
+  const unpricedTreasuryAssetTotal = Object.values(unpricedTreasuryAssets).reduce(
+    (sum, count) => sum + (count ?? 0),
+    0,
+  );
+
+  const syncRows = await deps.pool.query<SyncStateRow>(
+    `SELECT chain_id, backfill_done, last_activity_ts::text AS last_activity_ts,
+            last_activity_verse::text AS last_activity_verse,
+            scanned_through_ts::text AS scanned_through_ts, updated_at
+     FROM sync_state`,
+  );
+  const byChain = new Map(syncRows.rows.map((row) => [row.chain_id, row]));
+  let maxTs = 0n;
+  for (const row of syncRows.rows) {
+    const ts = BigInt(row.last_activity_ts);
+    if (ts > maxTs) maxTs = ts;
+  }
+  const nowSeconds = BigInt(Math.floor(generatedAt.getTime() / 1000));
+
+  const laggingChains: number[] = [];
+  const chains: ChainHealth[] = deps.config.chains.map((chainId) => {
+    const row = byChain.get(chainId);
+    if (row === undefined) {
+      // A configured chain with no watermark has never been scanned: it is
+      // behind every chain that has (spec §8.3 "落后链").
+      laggingChains.push(chainId);
+      return {
+        chainId,
+        backfillDone: false,
+        lastActivityTs: null,
+        lastActivityVerse: null,
+        scannedThroughTs: null,
+        updatedAt: null,
+        watermarkAgeSeconds: null,
+        lagging: true,
+      };
+    }
+    const ts = BigInt(row.last_activity_ts);
+    const lagging = maxTs > 0n && maxTs - ts > BigInt(lagSeconds);
+    if (lagging) laggingChains.push(chainId);
+    return {
+      chainId,
+      backfillDone: row.backfill_done,
+      lastActivityTs: row.last_activity_ts,
+      lastActivityVerse: row.last_activity_verse,
+      scannedThroughTs: row.scanned_through_ts,
+      updatedAt: row.updated_at.toISOString(),
+      // How long ago the newest indexed activity happened (information only:
+      // an idle chain legitimately has an old watermark).
+      watermarkAgeSeconds: nowSeconds > ts ? Number(nowSeconds - ts) : 0,
+      lagging,
+    };
+  });
+
+  const nullColumns = SORT_KEY_COLUMNS.map(
+    (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
+  ).join(', ');
+  const ratioRows = await deps.pool.query<Record<string, string | number>>(
+    `SELECT chain_id, count(*)::text AS total, ${nullColumns}
+     FROM verse_metrics GROUP BY chain_id ORDER BY chain_id`,
+  );
+  const sortKeyNullRatios: NullRatioEntry[] = [];
+  for (const row of ratioRows.rows) {
+    const rows = Number(row.total);
+    if (rows <= 0) continue;
+    for (const column of SORT_KEY_COLUMNS) {
+      const nulls = Number(row[`null_${column}`] ?? 0);
+      const nullRatio = nulls / rows;
+      if (nulls > 0 && nullRatio > nullThreshold) {
+        sortKeyNullRatios.push({ chainId: Number(row.chain_id), column, rows, nulls, nullRatio });
+      }
+    }
+  }
+
+  return {
+    ok: indexer.ready === true && !heartbeat.stale && laggingChains.length === 0,
+    generatedAt: generatedAt.toISOString(),
+    heartbeat,
+    indexer,
+    chains,
+    laggingChains,
+    sortKeyNullRatios,
+    unpricedTreasuryAssets,
+    unpricedTreasuryAssetTotal,
+  };
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const pool = new Pool({ connectionString: config.databaseUrl });
+  try {
+    const report = await health({ pool, config });
+    process.stdout.write(`${JSON.stringify(report)}\n`);
+  } finally {
+    await pool.end();
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error: unknown) => {
+    logger.error({ error: errorMessage(error) }, 'health probe failed');
+    process.exitCode = 1;
+  });
+}
