@@ -17,10 +17,9 @@ import {
   formatUsdMicros,
   parseTreasuryAssets,
   treasuryUsdMicros,
-  WHITELIST_SPECS,
   type TreasuryAsset,
-  type TreasuryAssetSymbol,
   type TreasuryPriceSnapshot,
+  type TreasurySymbol,
 } from '../metrics/treasury-assets.ts';
 
 /** Spec §8.3: verse-level writes are sorted and keep batches at 500. */
@@ -72,14 +71,18 @@ export type TreasurySyncResult = {
   /** False when the stored snapshot was preserved (row missing or partial read). */
   written: boolean;
   /** Whitelisted tokens whose balance read failed (empty on a complete read). */
-  failedTokens: TreasuryAssetSymbol[];
+  failedTokens: TreasurySymbol[];
 };
 
 export type TreasuryRefreshResult = {
   scanned: number;
   written: number;
-  /** Held whitelisted assets that had no price this pass (excluded from the sum). */
-  unpricedAssets: TreasuryAssetSymbol[];
+  /**
+   * Held whitelisted assets that had no price this pass, counted by symbol
+   * (one per verse carrying it). Excluded from the sum; Task 11 health reads
+   * this to report unpriced treasury assets (spec §14).
+   */
+  unpricedAssets: Partial<Record<TreasurySymbol, number>>;
 };
 
 export type TreasuryLane = {
@@ -91,7 +94,7 @@ export type TreasuryLane = {
 
 type BalanceRow = { chain_id: number; landed_chain_ids: number[] };
 
-type RefreshRow = { verse_id: string; treasury_assets: unknown };
+type RefreshRow = { verse_id: string; treasury_assets: unknown; chain_id: number };
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -149,30 +152,40 @@ function landedChains(rows: readonly BalanceRow[]): number[] {
   return [...chains].sort((a, b) => a - b);
 }
 
-/** Refresh candidates: verses that already hold a non-empty balance snapshot. */
+/**
+ * Refresh candidates: verses that already hold a non-empty balance snapshot.
+ * Per verse, prefer the lowest landed chain that carries a whitelist subset —
+ * that chain's entries (symbols, decimals, price family, native feed) are the
+ * ones the stored balances were read with. Ties fall back to the lowest chain.
+ */
 const REFRESH_PAGE_SQL = `
-  SELECT DISTINCT ON (verse_id) verse_id::text AS verse_id, treasury_assets
+  SELECT DISTINCT ON (verse_id) verse_id::text AS verse_id, treasury_assets, chain_id
   FROM verse_metrics
   WHERE treasury_assets <> '{}'::jsonb
     AND ($1::numeric IS NULL OR verse_id > $1::numeric)
-  ORDER BY verse_id
+  ORDER BY verse_id, (chain_id = ANY($3::int[])) DESC, chain_id
   LIMIT $2`;
 
 export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const log = deps.logger ?? defaultLogger;
+  const whitelistedChains = Object.keys(deps.whitelist)
+    .map(Number)
+    .filter((chainId) => (deps.whitelist[chainId]?.length ?? 0) > 0)
+    .sort((a, b) => a - b);
 
   return {
     async refreshValuation() {
       const prices = deps.prices();
       let scanned = 0;
       let written = 0;
-      const unpriced = new Set<TreasuryAssetSymbol>();
+      const unpriced = new Map<TreasurySymbol, number>();
       let cursor: string | null = null;
 
       while (true) {
         const page: QueryResult<RefreshRow> = await query<RefreshRow>(deps.pool, REFRESH_PAGE_SQL, [
           cursor,
           REFRESH_PAGE,
+          whitelistedChains,
         ]);
         if (page.rows.length === 0) break;
         for (const row of page.rows) {
@@ -184,8 +197,11 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
             log.error({ verseId: row.verse_id }, 'treasury_assets is not a base-unit string map');
             continue;
           }
-          const valuation = treasuryUsdMicros(WHITELIST_SPECS, balances, prices);
-          for (const symbol of valuation.unpriced) unpriced.add(symbol);
+          const assets = deps.whitelist[row.chain_id] ?? [];
+          const valuation = treasuryUsdMicros(assets, balances, prices);
+          for (const symbol of valuation.unpriced) {
+            unpriced.set(symbol, (unpriced.get(symbol) ?? 0) + 1);
+          }
           try {
             await query(
               deps.pool,
@@ -202,7 +218,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         if (page.rows.length < REFRESH_PAGE) break;
       }
 
-      return { scanned, written, unpricedAssets: [...unpriced] };
+      return { scanned, written, unpricedAssets: Object.fromEntries(unpriced) };
     },
 
     async syncBalances(verseId) {
@@ -253,7 +269,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
 
       const assets: Record<string, string> = {};
       const balances = new Map<string, bigint>();
-      const failedTokens: TreasuryAssetSymbol[] = [];
+      const failedTokens: TreasurySymbol[] = [];
       for (const token of tokens) {
         const amount = reads.get(token.address.toLowerCase());
         if (amount === undefined || amount === null) {

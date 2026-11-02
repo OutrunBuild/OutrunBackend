@@ -1,97 +1,119 @@
 // Treasury whitelist + USD valuation (spec §3.2 "国库 = Σ 白名单 7 种资产余额 ×
-// 美元价；白名单外不计入"). Balances are base-unit integers held as decimal
-// strings in verse_metrics.treasury_assets; the USD total is exact BigInt
-// (balance × price8 ÷ 10^decimals, one truncating division per asset), never
-// Number. Prices mirror the site's existing source: stablecoins at par (UUSD is
-// PSM face value 1:1) and the native Chainlink USD feeds for the ETH family;
-// the BNB family has no feed in this chain set, so those assets stay unpriced
-// until a snapshot supplies one (spec §14: 有意低报, health reports unpriced).
+// 美元价；白名单：UUSD、UETH、UBNB、USDC、USDT、WETH、WBNB（按链取子集）；
+// 白名单外不计入"). The whitelist is the fixed 7-asset universe; a chain's
+// subset is "only the assets that actually exist there and whose address is
+// verifiable" (config/chains.json). Balances are base-unit integer strings in
+// verse_metrics.treasury_assets; the USD total is exact BigInt
+// (balance × price ÷ 10^decimals), never Number.
 import { isAddress, type Address } from 'viem';
 
-/** Spec §3.2 whitelist, in display order. Addresses are per chain (config). */
+/** Spec §3.2 whitelist universe, in display order. The per-chain subset is smaller. */
 export const WHITELIST = ['UUSD', 'UETH', 'UBNB', 'USDC', 'USDT', 'WETH', 'WBNB'] as const;
 
-export type TreasuryAssetSymbol = (typeof WHITELIST)[number];
+export type TreasurySymbol = (typeof WHITELIST)[number];
 
-/** Price family: stablecoins at par, native assets through the shared USD feed. */
-export type TreasuryPriceFamily = 'stable' | 'ETH' | 'BNB';
+/** `uusd`: fixed 1 (PSM face value); `stable`: fixed 1; `native`: the chain's USD feed. */
+export type TreasuryPriceFamily = 'uusd' | 'native' | 'stable';
 
-export type TreasuryAssetSpec = {
-  symbol: TreasuryAssetSymbol;
+const PRICE_FAMILIES: ReadonlySet<string> = new Set<TreasuryPriceFamily>(['uusd', 'native', 'stable']);
+const KNOWN_SYMBOLS: ReadonlySet<string> = new Set<string>(WHITELIST);
+
+/** One raw whitelist entry as it arrives from config/chains.json. */
+export type TreasuryAssetEntry = {
+  symbol: string;
+  address: string;
   decimals: number;
-  family: TreasuryPriceFamily;
+  priceFamily: string;
 };
 
-/** A whitelist entry as resolved for one chain. */
-export type TreasuryAsset = TreasuryAssetSpec & { address: Address };
-
-const ASSET_SPEC: Record<TreasuryAssetSymbol, { decimals: number; family: TreasuryPriceFamily }> = {
-  // Spec §3.2 unit assumption: the three uAssets are 18 decimals on every chain.
-  UUSD: { decimals: 18, family: 'stable' },
-  UETH: { decimals: 18, family: 'ETH' },
-  UBNB: { decimals: 18, family: 'BNB' },
-  USDC: { decimals: 6, family: 'stable' },
-  USDT: { decimals: 6, family: 'stable' },
-  WETH: { decimals: 18, family: 'ETH' },
-  WBNB: { decimals: 18, family: 'BNB' },
+/** A whitelist entry resolved for one chain. */
+export type TreasuryAsset = {
+  symbol: TreasurySymbol;
+  address: Address;
+  decimals: number;
+  priceFamily: TreasuryPriceFamily;
+  /** Chain whose whitelist this entry belongs to (selects the native USD feed). */
+  chainId: number;
 };
 
-/** The whitelist universe with its pricing facts; used by the SQL-only pass. */
-export const WHITELIST_SPECS: readonly TreasuryAssetSpec[] = WHITELIST.map((symbol) => ({
-  symbol,
-  ...ASSET_SPEC[symbol],
-}));
+function isKnownSymbol(symbol: string): symbol is TreasurySymbol {
+  return KNOWN_SYMBOLS.has(symbol);
+}
+
+function isPriceFamily(family: string): family is TreasuryPriceFamily {
+  return PRICE_FAMILIES.has(family);
+}
 
 /**
- * Resolve one chain's whitelist subset from the addresses configured for that
- * chain (config/chains.json). Symbols without an address are not part of the
- * subset — the "按链取子集" rule — and invalid addresses fail startup loudly
- * instead of silently reading a zero balance from a wrong account.
+ * Resolve one chain's whitelist subset. Only entries present for that chain
+ * exist in the subset — a missing asset is simply not part of the chain, never
+ * a zero-balance pseudo-entry. Malformed entries throw: reading a balance from
+ * an unverified address would silently corrupt the treasury total.
  */
 export function buildWhitelist(
-  addresses: Partial<Record<TreasuryAssetSymbol, string>>,
+  chainId: number,
+  entries: readonly TreasuryAssetEntry[],
 ): TreasuryAsset[] {
   const out: TreasuryAsset[] = [];
-  for (const symbol of WHITELIST) {
-    const address = addresses[symbol];
-    if (address === undefined || address.trim().length === 0) continue;
-    if (!isAddress(address)) {
-      throw new Error(`treasury whitelist address for ${symbol} is not a hex address: ${address}`);
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (!isKnownSymbol(entry.symbol)) {
+      throw new Error(`treasury whitelist symbol is not part of the 7-asset universe: ${entry.symbol}`);
     }
-    out.push({ symbol, ...ASSET_SPEC[symbol], address: address.toLowerCase() as Address });
+    if (seen.has(entry.symbol)) {
+      throw new Error(`duplicate treasury whitelist symbol on chain ${chainId}: ${entry.symbol}`);
+    }
+    seen.add(entry.symbol);
+    if (!isPriceFamily(entry.priceFamily)) {
+      throw new Error(
+        `treasury whitelist priceFamily for ${entry.symbol} must be uusd|native|stable: ${entry.priceFamily}`,
+      );
+    }
+    if (!Number.isInteger(entry.decimals) || entry.decimals < 0 || entry.decimals > 36) {
+      throw new Error(`treasury whitelist decimals for ${entry.symbol} is not an integer 0..36`);
+    }
+    if (!isAddress(entry.address)) {
+      throw new Error(`treasury whitelist address for ${entry.symbol} is not a hex address: ${entry.address}`);
+    }
+    out.push({
+      symbol: entry.symbol,
+      address: entry.address.toLowerCase() as Address,
+      decimals: entry.decimals,
+      priceFamily: entry.priceFamily,
+      chainId,
+    });
   }
   return out;
 }
 
-/** Chainlink USD feeds quote 8 decimals; stablecoin par is expressed in the same scale. */
+/** Chainlink USD feeds quote 8 decimals; the fixed-par families use the same scale. */
 export const USD_SCALE = 100_000_000n;
 
 /** 1e8 price scale -> 1e6 USD micros (the numeric(38,6) output scale). */
 const MICRO_PER_PRICE_UNIT = USD_SCALE / 1_000_000n;
 
 /**
- * The current native-USD snapshot, supplied by the service's existing price
- * cache. The lane consumes it as data: the 20-minute pass must issue no RPC.
- * `null` means "no price right now" (no feed on the chain set, stale, failed).
+ * Current native-USD price per chain (×1e8), supplied by the service's existing
+ * price cache. The lane consumes it as data: the 20-minute pass must issue no
+ * RPC. `null` / absent means "no price right now" (no feed, stale, failed).
  */
-export type TreasuryPriceSnapshot = {
-  /** ETH/USD × 1e8 (covers UETH and WETH). */
-  ETH: bigint | null;
-  /** BNB/USD × 1e8 (covers UBNB and WBNB). */
-  BNB: bigint | null;
-};
+export type TreasuryPriceSnapshot = Readonly<Record<number, bigint | null>>;
 
 export type TreasuryValuation = {
   /** Σ price × balance, 6-decimal USD micros (the treasury_usd scale). */
   usdMicros: bigint;
   /** Held whitelisted assets with no price this pass; excluded from the sum. */
-  unpriced: TreasuryAssetSymbol[];
+  unpriced: TreasurySymbol[];
 };
 
-function priceOf(asset: TreasuryAssetSpec, prices: TreasuryPriceSnapshot): bigint | null {
-  if (asset.family === 'stable') return USD_SCALE;
-  if (asset.family === 'ETH') return prices.ETH;
-  return prices.BNB;
+function priceOf(asset: TreasuryAsset, prices: TreasuryPriceSnapshot): bigint | null {
+  switch (asset.priceFamily) {
+    case 'uusd':
+    case 'stable':
+      return USD_SCALE;
+    case 'native':
+      return prices[asset.chainId] ?? null;
+  }
 }
 
 /**
@@ -101,12 +123,12 @@ function priceOf(asset: TreasuryAssetSpec, prices: TreasuryPriceSnapshot): bigin
  * missing or zero balance contributes nothing (a real zero, not a null).
  */
 export function treasuryUsdMicros(
-  assets: readonly TreasuryAssetSpec[],
+  assets: readonly TreasuryAsset[],
   balances: ReadonlyMap<string, bigint>,
   prices: TreasuryPriceSnapshot,
 ): TreasuryValuation {
   let usdMicros = 0n;
-  const unpriced: TreasuryAssetSymbol[] = [];
+  const unpriced: TreasurySymbol[] = [];
   for (const asset of assets) {
     const balance = balances.get(asset.symbol);
     if (balance === undefined || balance === 0n) continue;

@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 
 import { z } from 'zod';
 
+import { WHITELIST } from './metrics/treasury-assets.ts';
+
 export type Env = Record<string, string | undefined>;
 
 /** Raised when ENV or config/chains.json fails validation at startup. */
@@ -23,6 +25,8 @@ export type Config = {
   chains: number[];
   /** Resolved subgraph endpoint per chain id (env SUBGRAPH_URL_<CHAINID> wins). */
   subgraphUrls: Readonly<Record<number, string>>;
+  /** Per-chain treasury subset: only assets that exist on that chain with a verified address. */
+  treasuryWhitelist: Readonly<Record<number, readonly TreasuryWhitelistEntry[]>>;
   priceLaneMs: number;
   writeRate: number;
   searchMaxPages: number;
@@ -31,6 +35,35 @@ export type Config = {
 };
 
 const hexAddress = z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'not a hex address');
+
+/**
+ * Spec §3.2 whitelist entry: the universe is fixed (7 symbols); a chain lists
+ * only the entries it actually has. Decimals are part of the config because
+ * the USD math divides by them (stablecoins are 6, uAssets 18).
+ */
+const treasuryAssetSchema = z.object({
+  symbol: z.enum(WHITELIST),
+  address: hexAddress,
+  decimals: z.number().int().min(0).max(36),
+  priceFamily: z.enum(['uusd', 'native', 'stable']),
+});
+
+/** One symbol may appear at most once per chain. */
+const treasuryWhitelistSchema = z.array(treasuryAssetSchema).superRefine((entries, ctx) => {
+  const seen = new Set<string>();
+  entries.forEach((entry, index) => {
+    if (seen.has(entry.symbol)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `duplicate treasury symbol ${entry.symbol}`,
+        path: [index, 'symbol'],
+      });
+    }
+    seen.add(entry.symbol);
+  });
+});
+
+export type TreasuryWhitelistEntry = z.infer<typeof treasuryAssetSchema>;
 
 // chains.json entries: subgraphUrl is an empty-string placeholder by design — the real
 // endpoint is supplied at runtime via SUBGRAPH_URL_<CHAINID> (see .env.example / README).
@@ -41,8 +74,10 @@ const chainEntrySchema = z.object({
   rpc: z.object({ public: z.array(z.string().url()).min(1) }),
   subgraphUrl: z.string(),
   contracts: z.record(z.string(), hexAddress),
-  treasuryWhitelist: z.array(hexAddress),
+  treasuryWhitelist: treasuryWhitelistSchema,
 });
+
+export type ChainConfigEntry = z.infer<typeof chainEntrySchema>;
 
 const chainsFileSchema = z.object({ chains: z.record(z.string(), chainEntrySchema) });
 
@@ -59,22 +94,31 @@ function issueLines(error: z.ZodError): string[] {
   return error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
 }
 
-function loadChainsFile(): { [chainId: string]: z.infer<typeof chainEntrySchema> } {
-  const raw = readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8');
-  const parsed = chainsFileSchema.safeParse(JSON.parse(raw));
+/**
+ * Validate a parsed config/chains.json document. Exported so tests can feed
+ * malformed documents without touching the real file; `loadChainsFile` is the
+ * production caller.
+ */
+export function parseChainsConfig(raw: unknown): ChainConfigEntry[] {
+  const parsed = chainsFileSchema.safeParse(raw);
   if (!parsed.success) {
     throw new ConfigError('config/chains.json failed validation', issueLines(parsed.error));
   }
-  const mismatched = Object.entries(parsed.data.chains).filter(
-    ([key, entry]) => Number(key) !== entry.chainId,
-  );
+  const entries = Object.entries(parsed.data.chains);
+  const mismatched = entries.filter(([key, entry]) => Number(key) !== entry.chainId);
   if (mismatched.length > 0) {
     throw new ConfigError(
       'config/chains.json key/chainId mismatch',
       mismatched.map(([key, entry]) => `key ${key} vs chainId ${entry.chainId}`),
     );
   }
-  return parsed.data.chains;
+  return entries.map(([, entry]) => entry);
+}
+
+function loadChainsFile(): { [chainId: string]: ChainConfigEntry } {
+  const raw = readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8');
+  const entries = parseChainsConfig(JSON.parse(raw));
+  return Object.fromEntries(entries.map((entry) => [String(entry.chainId), entry]));
 }
 
 /**
@@ -120,15 +164,21 @@ export function loadConfig(env: Env = process.env): Config {
     .map(Number)
     .sort((a, b) => a - b);
   const subgraphUrls = resolveSubgraphUrls(env, chainsFile);
+  const treasuryWhitelist: Record<number, readonly TreasuryWhitelistEntry[]> = {};
+  for (const entry of Object.values(chainsFile)) {
+    treasuryWhitelist[entry.chainId] = entry.treasuryWhitelist;
+  }
 
   return {
     databaseUrl: parsedEnv.data.DATABASE_URL,
     recomputeToken: parsedEnv.data.RECOMPUTE_TOKEN,
     chains,
     subgraphUrls,
+    treasuryWhitelist,
     priceLaneMs: parsedEnv.data.PRICE_LANE_MS,
     writeRate: parsedEnv.data.WRITE_RATE,
     searchMaxPages: parsedEnv.data.SEARCH_MAX_PAGES,
     recomputePort: parsedEnv.data.RECOMPUTE_PORT,
   };
 }
+

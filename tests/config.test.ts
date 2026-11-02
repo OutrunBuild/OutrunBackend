@@ -47,6 +47,15 @@ describe('loadConfig', () => {
       84532: fullEnv.SUBGRAPH_URL_84532,
       11155111: fullEnv.SUBGRAPH_URL_11155111,
     });
+    // Per-chain subset (spec §3.2): only the three uAssets exist on this testnet set.
+    for (const chainId of [421614, 84532, 11155111]) {
+      expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.symbol)).toEqual([
+        'UUSD',
+        'UETH',
+        'UBNB',
+      ]);
+      expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.decimals)).toEqual([18, 18, 18]);
+    }
   });
 
   it('throws ConfigError listing every chain without a subgraph endpoint', () => {

@@ -81,9 +81,18 @@ Copied once from OutrunDapp (testnet deployments of 2026-11):
   UAsset.*, GenesisCredit*). OutStake-domain (`Outrun*`), faucet and mock-fixture
   contracts are intentionally excluded. Note: 11155111 is the registration hub
   (`MemeverseRegistrationCenter`); the two spokes carry `MemeverseRegistrarOmnichain`.
-- `treasuryWhitelist` is an empty array per chain: the treasury addresses of
-  UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB are not yet known (fresh contracts) and will
-  be filled in once confirmed.
+- `treasuryWhitelist` is a **per-chain subset** of the spec §3.2 universe
+  (UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB): a chain lists only the assets that
+  actually exist there and whose address is verifiable. Each entry is
+  `{ symbol, address, decimals, priceFamily }` with
+  `priceFamily ∈ uusd | native | stable` (UUSD and stablecoins at par, native
+  assets through that chain's USD feed). An asset absent from a chain simply has
+  no entry — it is never a zero-balance placeholder. The current testnet
+  entries are the three uAssets only (addresses copied verbatim from
+  `OutrunDapp/deployments/*.json`, 18 decimals); USDT/WBNB do not exist on this
+  chain set and USDC/WETH addresses are not in deployments, so they are
+  intentionally omitted. The mainnet round adds USDC/USDT/WETH/WBNB once those
+  deployments exist.
 
 Re-copy from those sources when deployments change; never import OutrunDapp code here.
 
