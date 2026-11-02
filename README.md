@@ -56,8 +56,9 @@ declared from day one so the surface is fixed.)
 ## Configuration
 
 `src/config.ts` validates ENV once at startup via zod (`ConfigError` on failure) and
-pins defaults: `priceLaneMs 600000` (10 min), `writeRate 500` (writes/hour per lane),
-`searchMaxPages 20`, `recomputePort 4176`.
+pins defaults: `priceLaneMs 600000` (10 min), `writeRate 500` (rows/second across
+every lane in the worker process — one shared budget, spec §12), `searchMaxPages 20`,
+`recomputePort 4176`.
 
 **Required ENV** (see `.env.example`):
 
@@ -98,8 +99,19 @@ Copied once from OutrunDapp (testnet deployments of 2026-11):
   `OutrunDapp/deployments/*.json`, 18 decimals); USDT/WBNB do not exist on this
   chain set and USDC/WETH addresses are not in deployments, so they are
   intentionally omitted. The mainnet round adds USDC/USDT/WETH/WBNB once those
-  deployments exist, and UBNB becomes priceable automatically once a BNB feed
-  is available (config-only change, no code change).
+  deployments exist. **UBNB needs a code change, not just config**: a BNB feed
+  address in `chains.json` is not read today — `UsdPriceTable.bnb` is typed and
+  populated as the literal `null`, and `src/prices/usd-snapshot.ts` has a single
+  (native/ETH) feed read path. Pricing BNB requires adding a `bnbUsdFeed`
+  config entry plus a second aggregator reader, then mapping it into
+  `toTreasuryPriceSnapshot`.
+
+**Known spec §10.3 deviation**: `NATIVE_FAMILY_CHAIN_ID = 11_155_111` in
+`src/prices/usd-snapshot.ts` is hardcoded. Spec §10.3 says the feed mapping must
+not hardcode chain ids (`PRICE_FEED_CHAIN_UETH=421614` style config). It is a
+single documented constant (the Ethereum Sepolia feed) used because the current
+chain set has exactly one native feed; it must move into config before a second
+native family is added.
 
 Re-copy from those sources when deployments change; never import OutrunDapp code here.
 
