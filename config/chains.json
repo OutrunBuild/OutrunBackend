@@ -1,0 +1,118 @@
+{
+  "chains": {
+    "421614": {
+      "chainId": 421614,
+      "name": "Arbitrum Sepolia",
+      "environment": "testnet",
+      "rpc": {
+        "public": [
+          "https://arbitrum-sepolia-rpc.publicnode.com",
+          "https://sepolia-rollup.arbitrum.io/rpc"
+        ]
+      },
+      "subgraphUrl": "",
+      "contracts": {
+        "MemeverseLauncher": "0xA496ee49885648ac2B42162a37F3Df002be41702",
+        "MemeverseRegistrarOmnichain": "0x965a10b7b6e937921a4f0E2AcdA4c56ab30f3086",
+        "MemeverseFeePreviewReader": "0x01628cF2af213505D1aE6676229E20CFf16aFccF",
+        "POLend": "0x694c0F0674776C46F54b2843B67824F3884419c0",
+        "POLSplitter": "0x08878e06190129368F825815d72d5D12D8902f78",
+        "MemeverseSwapRouter": "0x1a1C489A8C1c227FC9ba36970Fd6DaA7F66516B7",
+        "MemeverseYTFlashSwapRouter": "0x2e332905718a1a7FaCF9ADC66240cBc131f686F3",
+        "MemeverseUniswapHookLens": "0xf3FA268fa485EB5Dcf470fCDa3f9bd739f0f9A40",
+        "MemeverseUniswapHook": "0xa9aB84AD2B7106f387356cb7e286C998339Fa8Cc",
+        "PrincipalToken": "0x7B057e6D70D0d4cCF9cb3170bc828b282789de1B",
+        "YieldToken": "0x2C21Efc734F05a66b58057e7dBaC18A41E978443",
+        "OmnichainMemecoinStaker": "0xaA288D2A89F2BfE86D14a34DF64Da3Cdf0a24773",
+        "MemeverseOmnichainInteroperation": "0x661c74C9c6a5E7Deeb9f0E8c9e063B9ae1Ba8901",
+        "MemeverseProxyDeployer": "0x86631aedabEeC91Ce5dd91d698E97eb9E7BbD4AB",
+        "UAsset.UETH": "0x111644088892a3475920f34197413DF4e5330571",
+        "UAsset.UUSD": "0x2f5aEebaD7A7273d48fC1418bFDf61a3B0966D44",
+        "UAsset.UBNB": "0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C",
+        "GenesisCreditRegistry": "0x129126be086316347dCe4eF9072D12986cD0CcaF",
+        "GenesisCredit.UETH": "0xd4696EFC4Fbf41F554c88e6De12d3Fc3cb8642da",
+        "GenesisCredit.UUSD": "0x22582459e2c3CFCCb1A520d81B2A2289A2F40100",
+        "GenesisCredit.UBNB": "0x48019565601e01c1A8016112F5B5B90E07c7ebF3",
+        "UniswapV4PoolManager": "0xFB3e0C6F74eB1a21CC1Da29aeC80D2Dfe6C9a317"
+      },
+      "treasuryWhitelist": [],
+      "treasuryWhitelistNote": "Pending: treasury addresses not yet known (contracts are fresh). Will list the treasury addresses of UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB once deployed/confirmed."
+    },
+    "84532": {
+      "chainId": 84532,
+      "name": "Base Sepolia",
+      "environment": "testnet",
+      "rpc": {
+        "public": [
+          "https://base-sepolia-rpc.publicnode.com",
+          "https://sepolia.base.org"
+        ]
+      },
+      "subgraphUrl": "",
+      "contracts": {
+        "MemeverseLauncher": "0xA496ee49885648ac2B42162a37F3Df002be41702",
+        "MemeverseRegistrarOmnichain": "0x965a10b7b6e937921a4f0E2AcdA4c56ab30f3086",
+        "MemeverseFeePreviewReader": "0x23E38FD63A8C6E27f16Fea20F06098bca312A375",
+        "POLend": "0x694c0F0674776C46F54b2843B67824F3884419c0",
+        "POLSplitter": "0x08878e06190129368F825815d72d5D12D8902f78",
+        "MemeverseSwapRouter": "0x1a1C489A8C1c227FC9ba36970Fd6DaA7F66516B7",
+        "MemeverseYTFlashSwapRouter": "0x2e332905718a1a7FaCF9ADC66240cBc131f686F3",
+        "MemeverseUniswapHookLens": "0xf3FA268fa485EB5Dcf470fCDa3f9bd739f0f9A40",
+        "MemeverseUniswapHook": "0xa9aB84AD2B7106f387356cb7e286C998339Fa8Cc",
+        "PrincipalToken": "0x7B057e6D70D0d4cCF9cb3170bc828b282789de1B",
+        "YieldToken": "0x2C21Efc734F05a66b58057e7dBaC18A41E978443",
+        "OmnichainMemecoinStaker": "0xaA288D2A89F2BfE86D14a34DF64Da3Cdf0a24773",
+        "MemeverseOmnichainInteroperation": "0x661c74C9c6a5E7Deeb9f0E8c9e063B9ae1Ba8901",
+        "MemeverseProxyDeployer": "0x86631aedabEeC91Ce5dd91d698E97eb9E7BbD4AB",
+        "UAsset.UETH": "0x111644088892a3475920f34197413DF4e5330571",
+        "UAsset.UUSD": "0x2f5aEebaD7A7273d48fC1418bFDf61a3B0966D44",
+        "UAsset.UBNB": "0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C",
+        "GenesisCreditRegistry": "0x129126be086316347dCe4eF9072D12986cD0CcaF",
+        "GenesisCredit.UETH": "0xd4696EFC4Fbf41F554c88e6De12d3Fc3cb8642da",
+        "GenesisCredit.UUSD": "0x22582459e2c3CFCCb1A520d81B2A2289A2F40100",
+        "GenesisCredit.UBNB": "0x48019565601e01c1A8016112F5B5B90E07c7ebF3",
+        "UniswapV4PoolManager": "0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408"
+      },
+      "treasuryWhitelist": [],
+      "treasuryWhitelistNote": "Pending: treasury addresses not yet known (contracts are fresh). Will list the treasury addresses of UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB once deployed/confirmed."
+    },
+    "11155111": {
+      "chainId": 11155111,
+      "name": "Ethereum Sepolia",
+      "environment": "testnet",
+      "rpc": {
+        "public": [
+          "https://ethereum-sepolia-rpc.publicnode.com",
+          "https://sepolia.drpc.org"
+        ]
+      },
+      "subgraphUrl": "",
+      "contracts": {
+        "MemeverseLauncher": "0xA496ee49885648ac2B42162a37F3Df002be41702",
+        "MemeverseRegistrationCenter": "0x6887a7d5799609fe6e7719E4441a33826e20e640",
+        "MemeverseFeePreviewReader": "0x027F6b1410acD609EA55ea886055dA9b9113763a",
+        "POLend": "0x694c0F0674776C46F54b2843B67824F3884419c0",
+        "POLSplitter": "0x08878e06190129368F825815d72d5D12D8902f78",
+        "MemeverseSwapRouter": "0x1a1C489A8C1c227FC9ba36970Fd6DaA7F66516B7",
+        "MemeverseYTFlashSwapRouter": "0x2e332905718a1a7FaCF9ADC66240cBc131f686F3",
+        "MemeverseUniswapHookLens": "0xf3FA268fa485EB5Dcf470fCDa3f9bd739f0f9A40",
+        "MemeverseUniswapHook": "0xa9aB84AD2B7106f387356cb7e286C998339Fa8Cc",
+        "PrincipalToken": "0x7B057e6D70D0d4cCF9cb3170bc828b282789de1B",
+        "YieldToken": "0x2C21Efc734F05a66b58057e7dBaC18A41E978443",
+        "OmnichainMemecoinStaker": "0xaA288D2A89F2BfE86D14a34DF64Da3Cdf0a24773",
+        "MemeverseOmnichainInteroperation": "0x661c74C9c6a5E7Deeb9f0E8c9e063B9ae1Ba8901",
+        "MemeverseProxyDeployer": "0x86631aedabEeC91Ce5dd91d698E97eb9E7BbD4AB",
+        "UAsset.UETH": "0x111644088892a3475920f34197413DF4e5330571",
+        "UAsset.UUSD": "0x2f5aEebaD7A7273d48fC1418bFDf61a3B0966D44",
+        "UAsset.UBNB": "0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C",
+        "GenesisCreditRegistry": "0x129126be086316347dCe4eF9072D12986cD0CcaF",
+        "GenesisCredit.UETH": "0xd4696EFC4Fbf41F554c88e6De12d3Fc3cb8642da",
+        "GenesisCredit.UUSD": "0x22582459e2c3CFCCb1A520d81B2A2289A2F40100",
+        "GenesisCredit.UBNB": "0x48019565601e01c1A8016112F5B5B90E07c7ebF3",
+        "UniswapV4PoolManager": "0xE03A1074c86CFeDd5C142C4F04F1a1536e203543"
+      },
+      "treasuryWhitelist": [],
+      "treasuryWhitelistNote": "Pending: treasury addresses not yet known (contracts are fresh). Will list the treasury addresses of UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB once deployed/confirmed."
+    }
+  }
+}

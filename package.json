@@ -1,0 +1,32 @@
+{
+  "name": "outrun-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Outrun verse-metrics backend: onchain reader, recompute lanes, verse_metrics store",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "packageManager": "pnpm@11.24.0",
+  "scripts": {
+    "dev": "node --watch src/worker.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "migrate": "node-pg-migrate",
+    "backfill": "node src/backfill.ts",
+    "health": "node src/health.ts",
+    "seed": "node src/seed.ts"
+  },
+  "dependencies": {
+    "node-pg-migrate": "9.0.0",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "viem": "2.55.10",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "typescript": "7.0.2",
+    "vitest": "5.0.5"
+  }
+}
