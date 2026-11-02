@@ -31,6 +31,8 @@ export type Config = {
   writeRate: number;
   searchMaxPages: number;
   recomputePort: number;
+  /** Per-request deadline for POST /recompute; the site awaits it after a write. */
+  recomputeTimeoutMs: number;
   recomputeToken: string;
 };
 
@@ -88,6 +90,9 @@ const envSchema = z.object({
   WRITE_RATE: z.coerce.number().int().positive().default(500),
   SEARCH_MAX_PAGES: z.coerce.number().int().positive().default(20),
   RECOMPUTE_PORT: z.coerce.number().int().positive().default(4176),
+  // A site write awaits the recompute call; cap the request well below the
+  // structure lane's 5-minute round so a slow batch can never pin the caller.
+  RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
 });
 
 function issueLines(error: z.ZodError): string[] {
@@ -179,6 +184,7 @@ export function loadConfig(env: Env = process.env): Config {
     writeRate: parsedEnv.data.WRITE_RATE,
     searchMaxPages: parsedEnv.data.SEARCH_MAX_PAGES,
     recomputePort: parsedEnv.data.RECOMPUTE_PORT,
+    recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
   };
 }
 

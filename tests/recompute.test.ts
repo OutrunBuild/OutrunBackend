@@ -15,7 +15,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 import { loadConfig } from '../src/config.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
-import { createGraphReader } from '../src/ingest/graph.ts';
+import { createGraphReader, type GraphReader } from '../src/ingest/graph.ts';
 import { createWatermarkStore } from '../src/ingest/watermark.ts';
 import { createRecomputeServer, type RecomputeDeps } from '../src/recompute.ts';
 
@@ -148,7 +148,15 @@ class FakeGraph {
 // World assembly
 // ---------------------------------------------------------------------------
 
+type WorldOptions = {
+  /** RECOMPUTE_TIMEOUT_MS for this world (default 10 s). */
+  timeoutMs?: number;
+  /** Model a slow lane: delay the by-id structure read for one verse. */
+  slowRead?: { verseId: bigint; ms: number };
+};
+
 type World = {
+  deps: RecomputeDeps;
   pool: Pool;
   graph: FakeGraph;
   server: ReturnType<typeof createRecomputeServer>;
@@ -159,22 +167,37 @@ type World = {
 const worlds: World[] = [];
 let migrationPool: Pool;
 
-async function setupWorld(rows: FakeVerse[] = []): Promise<World> {
+async function setupWorld(rows: FakeVerse[] = [], options: WorldOptions = {}): Promise<World> {
   const graph = await FakeGraph.start();
   graph.rows = rows;
   const pool = new Pool({ connectionString: databaseUrl });
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
     RECOMPUTE_TOKEN,
+    RECOMPUTE_TIMEOUT_MS: String(options.timeoutMs ?? 10_000),
     SUBGRAPH_URL_421614: graph.url,
     SUBGRAPH_URL_84532: graph.url,
     SUBGRAPH_URL_11155111: graph.url,
   });
+  const baseReader = createGraphReader(config);
+  const slow = options.slowRead;
+  const structureReader: GraphReader =
+    slow === undefined
+      ? baseReader
+      : {
+          ...baseReader,
+          async fetchVersesByIds(chainId: number, verseIds: readonly bigint[]) {
+            if (verseIds.some((id) => id === slow.verseId)) {
+              await new Promise<void>((resolve) => setTimeout(resolve, slow.ms));
+            }
+            return baseReader.fetchVersesByIds(chainId, verseIds);
+          },
+        };
   const deps: RecomputeDeps = {
     config,
     pool,
     structure: {
-      reader: createGraphReader(config),
+      reader: structureReader,
       watermark: createWatermarkStore(pool),
       dirty: createDirtyStore(pool),
       ports: {
@@ -197,7 +220,7 @@ async function setupWorld(rows: FakeVerse[] = []): Promise<World> {
       headers: { 'content-type': 'application/json', 'x-recompute-token': token },
       body: typeof body === 'string' ? body : JSON.stringify(body),
     });
-  const world = { pool, graph, server, url, post };
+  const world = { deps, pool, graph, server, url, post };
   worlds.push(world);
   return world;
 }
@@ -233,6 +256,21 @@ async function metricsRow(
     [verseId.toString(), chainId],
   );
   return rows[0];
+}
+
+/** Poll until the structure and price writers have both landed the row. */
+async function waitForRow(
+  pool: Pool,
+  verseId: bigint,
+  deadlineMs = 2000,
+): Promise<MetricsRow | undefined> {
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    const row = await metricsRow(pool, verseId);
+    if (row !== undefined && row.market_cap_uasset !== null) return row;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  return metricsRow(pool, verseId);
 }
 
 async function rowCount(pool: Pool): Promise<number> {
@@ -394,6 +432,59 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     // The handler is still alive for the next request.
     const again = await world.post({ chainId: CHAIN_A, verseId: '99' });
     expect(again.status).toBe(502);
+  });
+
+  it('names the expected verseId wire type in the 400 issues', async () => {
+    const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
+
+    // A JSON number is rejected before it can be rounded (see the wire contract).
+    const numeric = await world.post({ chainId: CHAIN_A, verseId: 7 });
+    expect(numeric.status).toBe(400);
+    const numericBody = (await numeric.json()) as { ok: boolean; issues: string[] };
+    expect(numericBody.issues.join(' ')).toContain('decimal string');
+
+    const missing = await world.post({ chainId: CHAIN_A });
+    expect(missing.status).toBe(400);
+    const missingBody = (await missing.json()) as { ok: boolean; issues: string[] };
+    expect(missingBody.issues.join(' ')).toContain('decimal string');
+
+    expect(await rowCount(world.pool)).toBe(0);
+  });
+
+  it('bounds a slow recompute with a 504 and stays usable afterwards', async () => {
+    const world = await setupWorld(
+      [
+        fakeVerse({ verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+        fakeVerse({ verseId: 8n, ts: 1_700_000_200n, normal: 3n * E18 }),
+      ],
+      { timeoutMs: 25, slowRead: { verseId: 7n, ms: 500 } },
+    );
+
+    const startedAt = Date.now();
+    const timedOut = await world.post({ chainId: CHAIN_A, verseId: '7' });
+    expect(timedOut.status).toBe(504);
+    expect(await timedOut.json()).toEqual({ ok: false, error: 'timeout' });
+    // Answered at the deadline, not when the slow lane eventually finishes.
+    expect(Date.now() - startedAt).toBeLessThan(500);
+
+    // Same server, same pool: the deadline must not wedge either.
+    world.deps.config.recomputeTimeoutMs = 5_000;
+    const next = await world.post({ chainId: CHAIN_A, verseId: '8' });
+    expect(next.status).toBe(200);
+    expect(await next.json()).toEqual({ ok: true });
+    expect(await metricsRow(world.pool, 8n)).toMatchObject({
+      size_uasset: (3n * E18).toString(),
+      market_cap_uasset: (6n * E18).toString(),
+    });
+
+    // The abandoned run (no cancellation signal in the lanes) settles
+    // idempotently; poll until both writers for verse 7 have landed, so
+    // teardown never closes the pool under it.
+    const settled = await waitForRow(world.pool, 7n);
+    expect(settled).toMatchObject({
+      size_uasset: (10n * E18).toString(),
+      market_cap_uasset: (20n * E18).toString(),
+    });
   });
 
   it('listens on 127.0.0.1 only', async () => {

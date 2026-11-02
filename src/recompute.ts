@@ -6,6 +6,16 @@
 // insert-if-missing path) and then the price lane for the market cap. No metric
 // math lives here; the lanes and the derive layer stay the single writers.
 // The listener is loopback-only by design; the token never reaches the logs.
+//
+// WIRE CONTRACT (site -> worker), pinned here because it is the only source:
+//   POST /recompute
+//   headers: { 'x-recompute-token': <shared secret>, 'content-type': 'application/json' }
+//   body:    { chainId: number, verseId: string /* decimal, no prefix */ }
+//   success: 200 { ok: true }
+// verseId is a uint256 and MUST be a decimal string. JSON.parse has already
+// rounded any JSON number above 2^53 before validation can see it, so accepting
+// a number would silently recompute a different verse; the handler rejects it
+// with a "verseId must be a decimal string" issue instead.
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
@@ -73,6 +83,28 @@ export class RecomputeError extends Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Cap one request at `timeoutMs`. The lanes have no cancellation signal, so the
+ * abandoned run may still finish its idempotent writes in the background; what
+ * this guarantees is the caller is answered at the deadline with 504, never
+ * with a late `{ ok: true }`. Every DB statement goes through `pool.query`,
+ * which acquires and releases its own client per statement, so neither the
+ * completed nor the timed-out path holds a pool connection past a query.
+ */
+async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new RecomputeError('timeout', 504)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -187,8 +219,6 @@ async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: big
   if (price.written !== 1) {
     throw new RecomputeError('market cap recompute wrote no row');
   }
-
-  log.info({ chainId, verseId: verseId.toString() }, 'verse recomputed');
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +229,9 @@ const bodySchema = z.object({
   chainId: z.number().int().positive().max(0xffff_ffff),
   // uint256 identifiers travel as decimal strings: a JSON number would already
   // have been rounded by JSON.parse before validation could reject it.
-  verseId: z.string().regex(/^[0-9]{1,78}$/, 'expected a decimal uint256 string'),
+  verseId: z
+    .string({ error: 'verseId must be a decimal string' })
+    .regex(/^[0-9]{1,78}$/, 'verseId must be a decimal string'),
 });
 
 function send(res: ServerResponse, status: number, payload: unknown): void {
@@ -295,17 +327,26 @@ async function handle(
     return;
   }
 
+  const startedAt = Date.now();
   try {
-    await recomputeVerse(deps, chainId, verseId);
+    await withTimeout(recomputeVerse(deps, chainId, verseId), deps.config.recomputeTimeoutMs);
+    log.info(
+      { chainId, verseId: verseId.toString(), durationMs: Date.now() - startedAt },
+      'verse recomputed',
+    );
     send(res, 200, { ok: true });
   } catch (error) {
+    const durationMs = Date.now() - startedAt;
     if (error instanceof RecomputeError) {
-      log.warn({ chainId, verseId: verseId.toString(), error: error.message }, 'recompute failed');
+      log.warn(
+        { chainId, verseId: verseId.toString(), durationMs, error: error.message },
+        'recompute failed',
+      );
       send(res, error.status, { ok: false, error: error.message });
       return;
     }
     log.error(
-      { chainId, verseId: verseId.toString(), error: errorMessage(error) },
+      { chainId, verseId: verseId.toString(), durationMs, error: errorMessage(error) },
       'recompute failed unexpectedly',
     );
     send(res, 500, { ok: false, error: 'recompute failed' });
