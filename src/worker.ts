@@ -36,6 +36,7 @@ import {
   createTreasuryLane,
   type TreasuryBalanceReader,
   type TreasuryGovernorReader,
+  type TreasuryLane,
 } from './lanes/treasury.ts';
 import { logger as defaultLogger } from './logger.ts';
 import { buildWhitelist, type TreasuryAsset, type TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
@@ -54,6 +55,8 @@ export const HEARTBEAT_MS = 30_000;
 export const ADVISORY_LOCK_KEY = 742_119_021;
 export const READINESS_RETRY_MS = 5_000;
 export const READINESS_RETRY_MAX_MS = 5 * 60_000;
+/** dirty(treasury) rows retried per treasury tick (backfill enqueues them). */
+const TREASURY_DIRTY_LIMIT = 500;
 
 export type LaneName = 'structure' | 'price' | 'rollup' | 'treasury' | 'reconcile';
 
@@ -155,6 +158,42 @@ function treasuryWhitelist(config: Config): Record<number, readonly TreasuryAsse
     out[chainId] = buildWhitelist(chainId, config.treasuryWhitelist[chainId] ?? []);
   }
   return out;
+}
+
+/**
+ * dirty(treasury) drain (spec §8.1): backfill queues the verses whose balance
+ * read was incomplete. Only those verses are re-read — the 20-minute pass
+ * itself stays RPC-free — clearing on success and backing off on failure.
+ */
+async function drainTreasuryDirty(
+  lane: Pick<TreasuryLane, 'syncBalances'>,
+  dirty: DirtyStore,
+  log: Logger,
+): Promise<{ retried: number; failed: number }> {
+  const rows = await dirty.takeDirty('treasury', TREASURY_DIRTY_LIMIT);
+  let retried = 0;
+  let failed = 0;
+  for (const row of rows) {
+    try {
+      const result = await lane.syncBalances(row.verseId);
+      if (result.written) {
+        await dirty.clearDirty([row]);
+        retried += 1;
+        continue;
+      }
+      failed += 1;
+      const reason =
+        result.failedTokens.length > 0
+          ? `balance read failed: ${result.failedTokens.join(', ')}`
+          : 'treasury sync did not write';
+      await dirty.markDirtyFailed([row], reason);
+    } catch (error) {
+      failed += 1;
+      await dirty.markDirtyFailed([row], errorMessage(error));
+    }
+  }
+  if (failed > 0) log.warn({ retried, failed }, 'dirty(treasury) retry round had failures');
+  return { retried, failed };
 }
 
 export function startWorker(deps: WorkerDeps): Worker {
@@ -297,13 +336,14 @@ export function startWorker(deps: WorkerDeps): Worker {
         intervalMs: deps.intervals?.treasury ?? TREASURY_LANE_MS,
         run: async () => {
           const result = await treasuryLane.refreshValuation();
+          const retries = await drainTreasuryDirty(treasuryLane, deps.structure.dirty, log);
           // Health reads the unpriced tally from this record (T9's return value).
           try {
             await recordTreasurySummary(deps.pool, result);
           } catch (error) {
             log.warn({ error: errorMessage(error) }, 'could not record the treasury lane summary');
           }
-          return result;
+          return { ...result, dirtyRetried: retries.retried, dirtyFailed: retries.failed };
         },
       },
     ];

@@ -67,6 +67,7 @@ describe('synthetic seed', () => {
 
     const rows = await pool.query<{
       verse_id: string;
+      raise_asset: string;
       genesis: string;
       leverage: string;
       size: string;
@@ -77,6 +78,7 @@ describe('synthetic seed', () => {
       created_at: Date;
     }>(
       `SELECT verse_id::text AS verse_id,
+              raise_asset,
               genesis_raised::text AS genesis,
               leverage_interest::text AS leverage,
               size_uasset::text AS size,
@@ -90,6 +92,8 @@ describe('synthetic seed', () => {
     expect(rows.rowCount).toBe(60);
 
     for (const row of rows.rows) {
+      // raise_asset is the symbol contract (spec §6/§7), never an address.
+      expect(['UUSD', 'UETH', 'UBNB']).toContain(row.raise_asset);
       expect(BigInt(row.size)).toBe(BigInt(row.genesis) + BigInt(row.leverage));
       expect(row.progress).not.toBeNull();
       const verseId = BigInt(row.verse_id);

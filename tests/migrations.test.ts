@@ -72,6 +72,8 @@ const SYNC_STATE_COLUMNS: readonly ExpectedColumn[] = [
   ['scanned_through_ts', 'bigint', true, ''],
   ['scanned_through_block', 'bigint', true, ''],
   ['updated_at', 'timestamp with time zone', true, ''],
+  // migration 002: the backfill's own cursor, decoupled from the live bookmark.
+  ['backfill_cursor', 'jsonb', false, ''],
 ];
 
 const THRESHOLD_STATE_COLUMNS: readonly ExpectedColumn[] = [
@@ -249,7 +251,10 @@ describe('migrations/001_init (spec §6 schema)', () => {
 
   itDb('is repeatable in both directions', async () => {
     const applied = await migrate('up');
-    expect(applied.map((migration) => migration.name)).toEqual(['001_init']);
+    expect(applied.map((migration) => migration.name)).toEqual([
+      '001_init',
+      '002_backfill_cursor',
+    ]);
 
     const secondUp = await migrate('up');
     expect(secondUp).toEqual([]);

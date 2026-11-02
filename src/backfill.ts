@@ -1,22 +1,26 @@
 // Backfill CLI (spec §8.1 backfill row, §8.3, §15): the historical load that
 // makes the first build, or a rebuilt database, hold every verse the indexer
-// knows. It walks one chain's verses by (lastActivityAt, verseId) from the
-// shared sync_state checkpoint, so a killed run resumes instead of restarting;
-// rows are upserted with an `updated_at` version guard, so an old backfill
-// snapshot can never overwrite a row a live lane wrote later. Identity and
-// structural columns are filled exactly once per verse, dirty(price) is queued
-// for the price lane, and treasury balances are read here too — without them
-// "sort by treasury" cannot work on historical data (spec §15: one-off cost,
-// governance chain only, paced by --rate).
+// knows. It walks one chain's verses by (lastActivityAt, verseId) from its OWN
+// resumable cursor in sync_state (`backfill_cursor`), deliberately decoupled
+// from the structure lane's live bookmark: spec §16 starts the worker before
+// the backfill, so the live bookmark is already at head and reusing it would
+// make this load scan ten minutes and still declare the chain complete.
+// Rows are upserted with a `updated_at` version guard where the version is the
+// DATABASE clock read BEFORE the page arrived (the same clock live lanes write
+// with), so a page fetched before a live write can never overwrite it.
+// Identity and structural columns are filled once per verse, dirty(price) is
+// queued for the price lane, and treasury balances are read here too — without
+// them "sort by treasury" cannot work on historical data (one-off cost,
+// governance chain only, paced by --rate). A treasury failure queues a
+// dirty(treasury) retry and keeps `backfill_done` closed until it clears.
 import { pathToFileURL } from 'node:url';
 
 import { DatabaseError, Pool, type QueryResult, type QueryResultRow } from 'pg';
 import type { Logger } from 'pino';
 
 import type { Config } from './config.ts';
-import type { DirtyStore } from './ingest/dirty.ts';
+import { DIRTY_MAX_ATTEMPTS, type DirtyStore } from './ingest/dirty.ts';
 import type { GraphReader, VerseRow } from './ingest/graph.ts';
-import type { WatermarkStore } from './ingest/watermark.ts';
 import type { StructureLanePorts } from './lanes/structure.ts';
 import {
   createTreasuryLane,
@@ -27,13 +31,13 @@ import { logger } from './logger.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from './metrics/derive.ts';
 import {
   buildWhitelist,
+  createRaiseAssetResolver,
+  type RaiseAssetResolver,
   type TreasuryAsset,
   type TreasuryPriceSnapshot,
 } from './metrics/treasury-assets.ts';
 import { createRuntime } from './runtime.ts';
 
-/** Spec §8.2: the checkpoint is a bookmark; re-reading "bookmark − 10 minutes" is idempotent. */
-const LOOKBACK_SECONDS = 600n;
 const SUPPLY_CHUNK_ROWS = 500;
 
 export type BackfillDeps = {
@@ -41,7 +45,6 @@ export type BackfillDeps = {
   config: Config;
   structure: {
     reader: GraphReader;
-    watermark: WatermarkStore;
     dirty: DirtyStore;
     ports: StructureLanePorts;
   };
@@ -56,8 +59,6 @@ export type BackfillDeps = {
   limit?: number;
   /** Rows per second (spec §13 backfill default --rate); defaults to config.writeRate. */
   rate?: number;
-  /** Snapshot timestamp written as updated_at; tests pin it. */
-  now?: () => Date;
   logger?: Logger;
 };
 
@@ -70,7 +71,10 @@ export type ChainBackfillResult = {
   skipped: number;
   treasurySynced: number;
   treasuryFailed: number;
-  /** True when the chain's walk reached its end (backfill_done was set). */
+  /**
+   * True only when the walk reached its end AND every treasury read succeeded
+   * (and no retryable dirty(treasury) row remains): the auto gate's input.
+   */
   done: boolean;
 };
 
@@ -123,12 +127,83 @@ function* chunked<T>(items: readonly T[], size: number): Generator<T[]> {
 }
 
 /**
+ * The backfill cursor lives in sync_state but is a separate jsonb value; the
+ * structure lane's last_activity_ts / scanned_through_* are never read or
+ * written here. NULL/garbage means "never run" and the walk starts at 0.
+ */
+async function readBackfillCursor(pool: Pool, chainId: number): Promise<bigint> {
+  const { rows } = await pool.query<{ backfill_cursor: unknown }>(
+    'SELECT backfill_cursor FROM sync_state WHERE chain_id = $1',
+    [chainId],
+  );
+  const raw = rows[0]?.backfill_cursor;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return 0n;
+  const ts = (raw as Record<string, unknown>).lastActivityTs;
+  return typeof ts === 'string' && /^\d+$/.test(ts) ? BigInt(ts) : 0n;
+}
+
+async function writeBackfillCursor(
+  pool: Pool,
+  chainId: number,
+  lastActivityTs: bigint,
+  verseId: bigint,
+): Promise<void> {
+  // The insert arm seeds a row only where none exists (live bookmark zero, as
+  // the structure lane would seed it); the update arm touches only our cursor.
+  await query(
+    pool,
+    `INSERT INTO sync_state
+       (chain_id, backfill_done, last_activity_ts, last_activity_verse,
+        scanned_through_ts, scanned_through_block, updated_at, backfill_cursor)
+     VALUES ($1, false, 0, NULL, 0, 0, now(), $2::jsonb)
+     ON CONFLICT (chain_id) DO UPDATE SET backfill_cursor = EXCLUDED.backfill_cursor`,
+    [
+      chainId,
+      JSON.stringify({ lastActivityTs: lastActivityTs.toString(), verseId: verseId.toString() }),
+    ],
+  );
+}
+
+/**
+ * Snapshot version = the database clock, because live lanes stamp `updated_at`
+ * with `now()` on the same database. Captured before the page is fetched (see
+ * the loop) so a write that lands during the fetch is strictly newer.
+ */
+async function readDatabaseNow(pool: Pool): Promise<Date> {
+  const { rows } = await pool.query<{ now: Date }>('SELECT now() AS now');
+  const value = rows[0]?.now;
+  if (value === undefined) throw new Error('database did not report now()');
+  return value;
+}
+
+async function markBackfillDone(pool: Pool, chainId: number): Promise<void> {
+  // Only the gate flag: the live bookmark columns are not ours to touch.
+  await query(
+    pool,
+    `INSERT INTO sync_state
+       (chain_id, backfill_done, last_activity_ts, last_activity_verse,
+        scanned_through_ts, scanned_through_block, updated_at)
+     VALUES ($1, true, 0, NULL, 0, 0, now())
+     ON CONFLICT (chain_id) DO UPDATE SET backfill_done = true`,
+    [chainId],
+  );
+}
+
+async function countPendingTreasuryRetries(pool: Pool, chainId: number): Promise<number> {
+  const { rows } = await pool.query<{ count: string }>(
+    `SELECT count(*)::text AS count FROM dirty
+     WHERE chain_id = $1 AND lane = 'treasury' AND attempts < $2`,
+    [chainId, DIRTY_MAX_ATTEMPTS],
+  );
+  return Number(rows[0]?.count ?? 0);
+}
+
+/**
  * Guarded upsert: the insert arm carries identity columns on first sight; the
  * update arm refreshes only the columns this loader owns and only when the
- * stored row is older than THIS snapshot. `updated_at` is the snapshot version,
- * not the wall clock, which is what makes the guard meaningful: every live lane
- * write uses now(), which is by construction at or after the read that produced
- * it, so an old backfill replay can never clobber it.
+ * stored row is older than THIS snapshot's database timestamp. `updated_at`
+ * carries the version, not the wall clock — that is what makes the guard mean
+ * "an old snapshot never overwrites a newer row".
  */
 const UPSERT_GUARDED_SQL = `
   INSERT INTO verse_metrics (
@@ -197,6 +272,7 @@ async function backfillChain(
   log: Logger,
   chainId: number,
   whitelist: Record<number, readonly TreasuryAsset[]>,
+  raiseAssetOf: RaiseAssetResolver,
 ): Promise<ChainBackfillResult> {
   const pacer = createPacer(deps.rate ?? deps.config.writeRate);
   const treasuryLane = createTreasuryLane({
@@ -208,9 +284,15 @@ async function backfillChain(
     logger: log,
   });
 
-  let thresholds = new Map<string, bigint | null>();
+  // The RPC port keys thresholds by uAsset address; the stored column is the
+  // symbol domain, so translate once up front.
+  const thresholds = new Map<string, bigint | null>();
   try {
-    thresholds = await deps.structure.ports.readThresholds(chainId);
+    const byAddress = await deps.structure.ports.readThresholds(chainId);
+    for (const [address, value] of byAddress) {
+      const symbol = raiseAssetOf(chainId, address);
+      if (symbol !== null) thresholds.set(symbol, value);
+    }
   } catch (error) {
     log.warn(
       { chainId, error: errorMessage(error) },
@@ -218,11 +300,7 @@ async function backfillChain(
     );
   }
 
-  const watermark = await deps.structure.watermark.readWatermark(chainId);
-  const since =
-    watermark === null || watermark.lastActivityTs <= LOOKBACK_SECONDS
-      ? 0n
-      : watermark.lastActivityTs - LOOKBACK_SECONDS;
+  const startTs = await readBackfillCursor(deps.pool, chainId);
   const limit = deps.limit;
 
   let scanned = 0;
@@ -230,41 +308,52 @@ async function backfillChain(
   let skipped = 0;
   let treasurySynced = 0;
   let treasuryFailed = 0;
-  let truncated = false;
+  let walkFinished = false;
 
-  const iterator = deps.structure.reader.fetchChangedVerses(chainId, since, '');
+  const iterator = deps.structure.reader.fetchChangedVerses(chainId, startTs, '');
   while (true) {
+    // Capture the snapshot version BEFORE the page read: a live lane writing
+    // while the page is in flight stamps a strictly newer updated_at.
+    const version = await readDatabaseNow(deps.pool);
+    const versionString = version.toISOString();
     const next = await iterator.next();
-    if (next.done === true) break;
+    if (next.done === true) {
+      walkFinished = true;
+      break;
+    }
     const page = next.value;
     if (page.verses.length === 0) continue;
 
     const sorted = [...page.verses].sort(byVerseId);
     const remaining = limit === undefined ? sorted.length : Math.max(0, limit - scanned);
-    if (remaining === 0) {
-      truncated = true;
-      break;
-    }
+    if (remaining === 0) break;
     const batch = sorted.slice(0, remaining);
+    const pageConsumed = batch.length === sorted.length;
+
     const supplies = await readSupplies(
       deps,
       log,
       chainId,
       batch.filter((verse) => verse.stage === 'locked'),
     );
-    // Every row of a page shares one snapshot version: the moment the read
-    // that produced it started. Live writes are at or after it by construction.
-    const snapshotAt = deps.now?.() ?? new Date();
-    const snapshotVersion = snapshotAt.toISOString();
 
-    let lastProcessed: VerseRow | null = null;
+    let maxTs: bigint | null = null;
+    let maxVerse: bigint | null = null;
     for (const verse of batch) {
       const legs: FundraisingLegs = {
         normal: verse.genesisRaised,
         leverage: verse.leverageInterest,
         preorder: verse.preorderRaised,
       };
-      const threshold = thresholds.get(verse.uAsset.toLowerCase());
+      const resolved = raiseAssetOf(chainId, verse.uAsset);
+      if (resolved === null) {
+        log.warn(
+          { chainId, uAsset: verse.uAsset },
+          'uAsset is not in the treasury whitelist; storing the address as raise_asset',
+        );
+      }
+      const raiseAsset = resolved ?? verse.uAsset.toLowerCase();
+      const threshold = thresholds.get(raiseAsset);
       const progress = progressOf(legs, threshold === undefined ? null : threshold);
       const supply = supplies.get(verse.verseId.toString());
       const landed = verse.omnichainIds.map((chain) => Number(chain));
@@ -273,7 +362,7 @@ async function backfillChain(
           verse.verseId.toString(),
           chainId,
           verse.stage,
-          verse.uAsset.toLowerCase(),
+          raiseAsset,
           verse.flashGenesis,
           landed,
           verse.registeredAtTimestamp.toString(),
@@ -286,7 +375,7 @@ async function backfillChain(
           progress === null ? null : progress.toFixed(6),
           verse.endTime.toString(),
           verse.unlockTime.toString(),
-          snapshotVersion,
+          versionString,
         ]);
         if ((result.rowCount ?? 0) > 0) written += 1;
         else skipped += 1;
@@ -304,54 +393,62 @@ async function backfillChain(
 
       try {
         const treasury = await treasuryLane.syncBalances(verse.verseId);
-        if (treasury.written) treasurySynced += 1;
-        else treasuryFailed += 1;
+        if (treasury.written) {
+          treasurySynced += 1;
+          // A successful read settles any retry the failure path queued.
+          await deps.structure.dirty.clearDirty([
+            { chainId, verseId: verse.verseId, lane: 'treasury' },
+          ]);
+        } else {
+          treasuryFailed += 1;
+          await deps.structure.dirty.enqueueDirty(chainId, verse.verseId, 'treasury');
+          log.warn(
+            { chainId, verseId: verse.verseId.toString(), failedTokens: treasury.failedTokens },
+            'backfill treasury read incomplete; queued dirty(treasury) and keeping the gate closed',
+          );
+        }
       } catch (error) {
         treasuryFailed += 1;
+        await deps.structure.dirty.enqueueDirty(chainId, verse.verseId, 'treasury');
         log.warn(
           { chainId, verseId: verse.verseId.toString(), error: errorMessage(error) },
-          'backfill treasury sync failed for verse; balances will be retried by the lane',
+          'backfill treasury sync failed; queued dirty(treasury) and keeping the gate closed',
         );
       }
 
       scanned += 1;
-      lastProcessed = verse;
+      if (
+        maxTs === null ||
+        verse.lastActivityAt > maxTs ||
+        (verse.lastActivityAt === maxTs && verse.verseId > (maxVerse ?? 0n))
+      ) {
+        maxTs = verse.lastActivityAt;
+        maxVerse = verse.verseId;
+      }
       await pacer.pace(1);
       if (limit !== undefined && scanned >= limit) break;
     }
 
-    if (lastProcessed !== null) {
-      // The checkpoint advances only past rows this run committed, so a crash
-      // mid-page replays that page (idempotent) instead of skipping it.
-      await deps.structure.watermark.advanceWatermark(
-        chainId,
-        lastProcessed.lastActivityAt,
-        lastProcessed.verseId,
-      );
-      await deps.structure.watermark.advanceScanned(
-        chainId,
-        lastProcessed.lastActivityAt,
-        page.headBlock,
-      );
+    // A partially consumed page must NOT move the cursor: rows later in the
+    // page can carry a SMALLER lastActivityAt (pages are ordered by activity,
+    // we write in verse-id order), and resuming at the last written row's
+    // timestamp would skip them forever.
+    if (pageConsumed && maxTs !== null && maxVerse !== null) {
+      await writeBackfillCursor(deps.pool, chainId, maxTs, maxVerse);
     }
-    if (limit !== undefined && scanned >= limit) {
-      truncated = true;
-      break;
-    }
+    if (limit !== undefined && scanned >= limit) break;
   }
 
-  const done = !truncated;
+  const pendingTreasury = await countPendingTreasuryRetries(deps.pool, chainId);
+  const done = walkFinished && treasuryFailed === 0 && pendingTreasury === 0;
   if (done) {
-    // The auto gate on the site (spec §11) reads this flag: only a finished
-    // chain may claim its history is complete.
-    await query(
-      deps.pool,
-      `INSERT INTO sync_state
-         (chain_id, backfill_done, last_activity_ts, last_activity_verse,
-          scanned_through_ts, scanned_through_block, updated_at)
-       VALUES ($1, true, 0, NULL, 0, 0, now())
-       ON CONFLICT (chain_id) DO UPDATE SET backfill_done = true, updated_at = now()`,
-      [chainId],
+    await markBackfillDone(deps.pool, chainId);
+  } else if (walkFinished) {
+    // The walk is over but treasury retries are outstanding: opening the auto
+    // gate now would freeze every historical treasury at its empty snapshot.
+    log.warn(
+      { chainId, treasuryFailed, pendingTreasury },
+      'backfill walk finished but treasury retries are pending; backfill_done stays false',
     );
   }
 
@@ -374,9 +471,10 @@ export async function backfill(deps: BackfillDeps): Promise<BackfillResult> {
     throw new Error(`unknown chain ${unknown.join(', ')}: not in config/chains.json`);
   }
   const whitelist = treasuryWhitelist(deps.config);
+  const raiseAssetOf = createRaiseAssetResolver(deps.config.treasuryWhitelist);
   const results: ChainBackfillResult[] = [];
   for (const chainId of chains) {
-    results.push(await backfillChain(deps, log, chainId, whitelist));
+    results.push(await backfillChain(deps, log, chainId, whitelist, raiseAssetOf));
   }
   return { chains: results };
 }

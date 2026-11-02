@@ -334,7 +334,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
       verse_id: '7',
       chain_id: CHAIN_A,
       stage: 'genesis',
-      raise_asset: UUSD,
+      raise_asset: 'UUSD',
       genesis_raised: (10n * E18).toString(),
       leverage_interest: (4n * E18).toString(),
       size_uasset: (14n * E18).toString(), // normal + leverage, preorder excluded

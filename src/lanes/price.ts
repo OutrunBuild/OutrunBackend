@@ -26,6 +26,7 @@ import {
   type FundraisingLegs,
   type MemecoinTokenOrder,
 } from '../metrics/derive.ts';
+import { raiseAssetAddress } from '../metrics/treasury-assets.ts';
 
 /** Spec §8.2: rolling activity window that defines the candidate set. */
 export const PRICE_WINDOW_SECONDS = 3600n;
@@ -319,12 +320,15 @@ function buildVerseUpdate(write: VerseWrite): { sql: string; params: unknown[] }
  * landed set is the UNION of the verse rows' landed_chain_ids — later
  * landings carry the fresher list — so a chain in that union without a row is
  * a missing input that nulls the sum (spec §3.3: 某条落地链还没进排名表).
+ * `raise_asset` is stored as the whitelist symbol; `uAssetOf` resolves it back
+ * to the chain's uAsset address for the pool token-order comparison.
  */
 function computeVerse(
   verseId: bigint,
   rows: readonly VerseChainRow[],
   poolsByChain: ReadonlyMap<number, ReadonlyMap<string, PricePool>>,
   configuredChains: readonly number[],
+  uAssetOf: (chainId: number, raiseAsset: string) => string | null,
 ): VerseWrite {
   const landed = new Set<number>();
   for (const row of rows) {
@@ -352,7 +356,10 @@ function computeVerse(
       const pool = configuredChains.includes(chainId)
         ? poolsByChain.get(chainId)?.get(verseId.toString())
         : undefined;
-      const order = pool === undefined ? null : memecoinOrderOf(pool, row.raise_asset);
+      const assetAddress = uAssetOf(chainId, row.raise_asset);
+      const order = pool === undefined || assetAddress === null
+        ? null
+        : memecoinOrderOf(pool, assetAddress);
       if (pool !== undefined && order !== null && pool.sqrtPriceX96 !== null && row.local_supply !== null) {
         localValue = marketValueUasset(BigInt(row.local_supply), pool.sqrtPriceX96, order, {
           uAssetDecimals: UASSET_DECIMALS,
@@ -469,7 +476,9 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       continue;
     }
     try {
-      const write = computeVerse(verseId, rows, poolsByChain, deps.config.chains);
+      const write = computeVerse(verseId, rows, poolsByChain, deps.config.chains, (chainId, raiseAsset) =>
+        raiseAssetAddress(deps.config.treasuryWhitelist, chainId, raiseAsset),
+      );
       if (write.rows.length > 0) {
         const { sql, params } = buildVerseUpdate(write);
         await query(deps.pool, sql, params);

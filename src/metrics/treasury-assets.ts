@@ -105,6 +105,47 @@ export function buildWhitelist(
 /** Chainlink USD feeds quote 8 decimals; the fixed-par families use the same scale. */
 export const USD_SCALE = 100_000_000n;
 
+/** The subset of a whitelist entry the raise-asset resolution needs. */
+export type RaiseAssetEntry = { symbol: string; address: string };
+
+/** Resolves the Graph/pool uAsset address of one chain to its `raise_asset` symbol. */
+export type RaiseAssetResolver = (chainId: number, uAsset: string) => string | null;
+
+/**
+ * `verse_metrics.raise_asset` is the whitelist symbol (`UUSD|UETH|UBNB`, spec
+ * §6 column comment and §7's `WHERE raise_asset = 'UUSD'` query contract),
+ * while the Graph and the pool reads return the uAsset address. This is the
+ * single address -> symbol table, built from config/chains.json's treasury
+ * whitelist — never a second hard-coded address list.
+ */
+export function createRaiseAssetResolver(
+  whitelist: Readonly<Record<number, readonly RaiseAssetEntry[] | undefined>>,
+): RaiseAssetResolver {
+  const byChain = new Map<number, Map<string, string>>();
+  for (const [key, entries] of Object.entries(whitelist)) {
+    const map = new Map<string, string>();
+    for (const entry of entries ?? []) map.set(entry.address.toLowerCase(), entry.symbol);
+    byChain.set(Number(key), map);
+  }
+  return (chainId, uAsset) => byChain.get(chainId)?.get(uAsset.toLowerCase()) ?? null;
+}
+
+/**
+ * Reverse direction for the price lane, which compares the stored
+ * `raise_asset` against the pool's currency addresses. Rows written before the
+ * symbol ruling may still hold an address; that legacy form resolves to itself.
+ */
+export function raiseAssetAddress(
+  whitelist: Readonly<Record<number, readonly RaiseAssetEntry[] | undefined>>,
+  chainId: number,
+  raiseAsset: string,
+): string | null {
+  for (const entry of whitelist[chainId] ?? []) {
+    if (entry.symbol === raiseAsset) return entry.address.toLowerCase();
+  }
+  return /^0x[0-9a-f]{40}$/i.test(raiseAsset) ? raiseAsset.toLowerCase() : null;
+}
+
 /** 1e8 price scale -> 1e6 USD micros (the numeric(38,6) output scale). */
 const MICRO_PER_PRICE_UNIT = USD_SCALE / 1_000_000n;
 

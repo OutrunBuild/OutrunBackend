@@ -84,33 +84,38 @@ export function readChainEntries(): ChainConfigEntry[] {
  * run-time skip: the lane would silently stop maintaining that chain.
  */
 export function laneChainOptions(entries: readonly ChainConfigEntry[]): LaneChain[] {
-  return entries.map((entry) => {
-    const rpcUrl = entry.rpc.public[0];
-    if (rpcUrl === undefined) {
-      throw new Error(`chain ${entry.chainId} has no public RPC in config/chains.json`);
-    }
-    const launcher = entry.contracts.MemeverseLauncher;
-    if (launcher === undefined || !isAddress(launcher)) {
-      throw new Error(`chain ${entry.chainId} has no MemeverseLauncher in config/chains.json`);
-    }
-    const uAssets = UASSET_CONTRACT_KEYS.map((key) => entry.contracts[key])
-      .filter((value): value is string => value !== undefined && isAddress(value))
-      .map((value) => value.toLowerCase() as Address);
-    return {
-      chainId: entry.chainId,
-      rpcUrl,
-      launcher: launcher.toLowerCase() as Address,
-      uAssets,
-    };
-  });
+  return [...entries]
+    .sort((a, b) => a.chainId - b.chainId)
+    .map((entry) => {
+      const rpcUrl = entry.rpc.public[0];
+      if (rpcUrl === undefined) {
+        throw new Error(`chain ${entry.chainId} has no public RPC in config/chains.json`);
+      }
+      const launcher = entry.contracts.MemeverseLauncher;
+      if (launcher === undefined || !isAddress(launcher)) {
+        throw new Error(`chain ${entry.chainId} has no MemeverseLauncher in config/chains.json`);
+      }
+      const uAssets = UASSET_CONTRACT_KEYS.map((key) => entry.contracts[key])
+        .filter((value): value is string => value !== undefined && isAddress(value))
+        .map((value) => value.toLowerCase() as Address);
+      return {
+        chainId: entry.chainId,
+        rpcUrl,
+        launcher: launcher.toLowerCase() as Address,
+        uAssets,
+      };
+    });
 }
 
-const GOVERNOR_QUERY = `query VerseGovernor($verseId: BigInt!) {
-  verses(where: { verseId: $verseId }, first: 1) { governor }
+// Primary-key read: the Graph entity id is "{chainId}-{verseId}" (the same id
+// the ingest reader uses as its keyset cursor). Looking up by `verseId` would
+// be an unindexed filter scan on the deployed subgraph.
+const GOVERNOR_QUERY = `query VerseGovernor($id: ID!) {
+  verse(id: $id) { governor }
 }`;
 
 type GovernorBody = {
-  data?: { verses?: { governor?: string | null }[] };
+  data?: { verse?: { governor?: string | null } | null };
   errors?: { message: string }[];
 };
 
@@ -133,7 +138,10 @@ export function createGraphGovernorReader(
         response = await fetch(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ query: GOVERNOR_QUERY, variables: { verseId: verseId.toString() } }),
+          body: JSON.stringify({
+            query: GOVERNOR_QUERY,
+            variables: { id: `${chainId}-${verseId.toString()}` },
+          }),
         });
       } catch (cause) {
         throw new Error(
@@ -156,7 +164,7 @@ export function createGraphGovernorReader(
           `governor query errors on chain ${chainId}: ${body.errors.map((e) => e.message).join('; ')}`,
         );
       }
-      const governor = body.data?.verses?.[0]?.governor ?? null;
+      const governor = body.data?.verse?.governor ?? null;
       if (governor === null) return null;
       if (!isAddress(governor)) {
         throw new Error(`governor query on chain ${chainId} returned a non-address: ${governor}`);

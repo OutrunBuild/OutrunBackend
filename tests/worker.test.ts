@@ -18,6 +18,7 @@ import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { Address } from 'viem';
 
 import { loadConfig, type Config } from '../src/config.ts';
 import { health } from '../src/health.ts';
@@ -30,6 +31,7 @@ import type { TreasuryBalanceReader, TreasuryGovernorReader } from '../src/lanes
 import { startWorker, WorkerBusyError, type WorkerDeps } from '../src/worker.ts';
 
 const CHAIN_A = 421614;
+const GOVERNOR = '0x00000000000000000000000000000000000000e0' as Address;
 const silentLogger = pino({ enabled: false });
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
@@ -347,7 +349,7 @@ describe('worker main loop', () => {
     await pool.query(
       `INSERT INTO verse_metrics
          (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
-       VALUES ('1', $1, 'locked', 'uusd', false, ARRAY[$1::int],
+       VALUES ('1', $1, 'locked', 'UUSD', false, ARRAY[$1::int],
                '{"UETH":"1000000000000000000"}'::jsonb)`,
       [CHAIN_A],
     );
@@ -368,6 +370,57 @@ describe('worker main loop', () => {
       // No ETH feed in the injected snapshot: the balance stays, USD excludes it.
       expect(report.unpricedTreasuryAssets).toEqual({ UETH: 1 });
       expect(report.unpricedTreasuryAssetTotal).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('drains dirty(treasury) rows on the treasury tick', async () => {
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids)
+       VALUES ('1', $1, 'locked', 'UUSD', false, ARRAY[$1::int])`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       VALUES ($1, '1', 'treasury', 0, now())`,
+      [CHAIN_A],
+    );
+    let multicalls = 0;
+    const treasury: WorkerDeps['treasury'] = {
+      balances: {
+        async readBalances(_chainId, _holder, tokens) {
+          multicalls += 1;
+          const out = new Map<string, bigint | null>();
+          for (const token of tokens) out.set(token.address.toLowerCase(), 0n);
+          return out;
+        },
+      },
+      governors: {
+        async resolveGovernor() {
+          return GOVERNOR;
+        },
+      },
+      prices: () => ({}),
+    };
+    const worker = startWorker(
+      baseDeps({
+        treasury,
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ rows: string }>(
+          `SELECT count(*)::text AS rows FROM dirty WHERE chain_id = $1 AND lane = 'treasury'`,
+          [CHAIN_A],
+        );
+        return row.rows[0]?.rows === '0';
+      });
+      // The retry went through the lane's one multicall, not the SQL-only pass.
+      expect(multicalls).toBeGreaterThan(0);
     } finally {
       await worker.stop();
     }

@@ -24,6 +24,10 @@ import type { GraphReader, VerseRow } from '../ingest/graph.ts';
 import type { WatermarkStore } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
+import {
+  createRaiseAssetResolver,
+  type RaiseAssetResolver,
+} from '../metrics/treasury-assets.ts';
 
 /** Spec §8.2: each round rescans "bookmark − 10 minutes". */
 export const STRUCTURE_LOOKBACK_SECONDS = 600n;
@@ -331,10 +335,12 @@ type SiblingLegRow = {
 type RoundContext = {
   deps: StructureLaneDeps;
   log: Logger;
-  /** chainId -> (lowercase uAsset -> threshold | null-combo-failed) */
+  /** chainId -> (raise_asset symbol -> threshold | null-combo-failed) */
   thresholds: Map<number, Map<string, bigint | null>>;
   /** chainId -> last_activity_ts at round start (omni_as_of source). */
   syncTs: Map<number, bigint>;
+  /** uAsset address -> `raise_asset` symbol (the stored column's domain). */
+  raiseAssetOf: RaiseAssetResolver;
   pacer: { pace(rows: number): Promise<void> };
 };
 
@@ -415,7 +421,18 @@ async function writeVerse(
     preorder: verse.preorderRaised,
   };
   const size = sizeOf(legs);
-  const threshold = ctx.thresholds.get(chainId)?.get(verse.uAsset.toLowerCase());
+  // `raise_asset` is the symbol domain (spec §6/§7); the Graph hands us an
+  // address. An unmapped uAsset is a config gap: keep the run alive but make it
+  // visible instead of silently writing a value no filter can match.
+  const resolved = ctx.raiseAssetOf(chainId, verse.uAsset);
+  if (resolved === null) {
+    ctx.log.warn(
+      { chainId, uAsset: verse.uAsset },
+      'uAsset is not in the treasury whitelist; storing the address as raise_asset',
+    );
+  }
+  const raiseAsset = resolved ?? verse.uAsset.toLowerCase();
+  const threshold = ctx.thresholds.get(chainId)?.get(raiseAsset);
   const progress = progressOf(legs, threshold === undefined ? null : threshold);
 
   const landed = verse.omnichainIds.map((chain) => Number(chain));
@@ -462,7 +479,7 @@ async function writeVerse(
     verseIdStr,
     chainId,
     verse.stage,
-    verse.uAsset.toLowerCase(),
+    raiseAsset,
     verse.flashGenesis,
     landed,
     verse.registeredAtTimestamp.toString(),
@@ -581,9 +598,9 @@ async function syncThresholds(ctx: RoundContext): Promise<void> {
   );
 
   for (const chainId of ctx.deps.config.chains) {
-    let observed: Map<string, bigint | null>;
+    let observedByAddress: Map<string, bigint | null>;
     try {
-      observed = await ctx.deps.ports.readThresholds(chainId);
+      observedByAddress = await ctx.deps.ports.readThresholds(chainId);
     } catch (error) {
       ctx.log.warn(
         { chainId, error: errorMessage(error) },
@@ -591,6 +608,14 @@ async function syncThresholds(ctx: RoundContext): Promise<void> {
       );
       ctx.thresholds.set(chainId, new Map());
       continue;
+    }
+    // The RPC port keys by uAsset address (what the contract call takes); the
+    // stored column and the progress batch both live in the symbol domain.
+    const observed = new Map<string, bigint | null>();
+    for (const [address, value] of observedByAddress) {
+      const symbol = ctx.raiseAssetOf(chainId, address);
+      if (symbol === null) continue;
+      observed.set(symbol, value);
     }
     ctx.thresholds.set(chainId, observed);
     for (const [asset, value] of observed) {
@@ -748,6 +773,7 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
     log,
     thresholds: new Map(),
     syncTs: new Map(),
+    raiseAssetOf: createRaiseAssetResolver(deps.config.treasuryWhitelist),
     pacer: createPacer(deps.writeRate ?? deps.config.writeRate),
   };
   const syncRows = await query<{ chain_id: number; last_activity_ts: string }>(

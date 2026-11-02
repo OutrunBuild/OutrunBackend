@@ -205,7 +205,9 @@ async function seedVerse(
       p.verseId.toString(),
       p.chainId,
       p.stage,
-      UUSD,
+      // raise_asset is the whitelist symbol (spec §6/§7); the lane resolves it
+      // back to the chain's uAsset address for the pool comparison.
+      'UUSD',
       p.landed,
       normal.toString(),
       leverage.toString(),

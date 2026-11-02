@@ -629,7 +629,7 @@ describe('structure lane: writes', () => {
 
       const verse7 = await metricsRow(pool, 7n, CHAIN_A);
       expect(verse7?.stage).toBe('genesis');
-      expect(verse7?.raise_asset).toBe(UUSD);
+      expect(verse7?.raise_asset).toBe('UUSD');
       expect(verse7?.flash_genesis).toBe(true);
       expect(verse7?.landed_chain_ids).toEqual([CHAIN_A]);
       expect(epochOf(verse7?.created_at ?? null)).toBe(1_700_000_100 - 1_000);
@@ -904,7 +904,7 @@ describe('structure lane: writes', () => {
 
       expect(await metricsRow(pool, 10n, CHAIN_A)).toMatchObject({
         stage: 'locked', // stage tracks the lifecycle
-        raise_asset: UUSD, // first-seen value kept
+        raise_asset: 'UUSD', // first-seen value kept
         flash_genesis: true,
         landed_chain_ids: [CHAIN_A],
         local_supply: (42n * E18).toString(), // locked transition read once
@@ -995,7 +995,7 @@ describe('structure lane: writes', () => {
            (2, $1::int, 'genesis', $2, false, ARRAY[$1::int], 1, 0, 0, 1, 2),
            (3, $1::int, 'genesis', $4, false, ARRAY[$1::int], 2, 2, 0, 4, 3),
            (5, $3::int, 'genesis', $2, false, ARRAY[$3::int], 5, 5, 0, 10, 4)`,
-        [CHAIN_A, UUSD, CHAIN_B, UETH],
+        [CHAIN_A, 'UUSD', CHAIN_B, 'UETH'],
       );
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n);
       setThreshold(world.rpc, LAUNCHER_B, UUSD, 20n);
@@ -1004,8 +1004,8 @@ describe('structure lane: writes', () => {
       let result = await world.run();
       expect(result).toEqual({ scanned: 0, written: 0 });
       expect(await thresholdRows(pool)).toEqual([
-        { chain_id: CHAIN_B, u_asset: UUSD, min_total_fund: '20' },
-        { chain_id: CHAIN_A, u_asset: UUSD, min_total_fund: '20' },
+        { chain_id: CHAIN_B, u_asset: 'UUSD', min_total_fund: '20' },
+        { chain_id: CHAIN_A, u_asset: 'UUSD', min_total_fund: '20' },
       ]);
       const progressOf1 = async (verseId: string): Promise<string | null> => {
         const { rows } = await pool.query<{ progress_sort: string | null }>(
@@ -1024,8 +1024,8 @@ describe('structure lane: writes', () => {
       expect(await progressOf1('1')).toBe('40.000000'); // max(10,4) / 25 × 100
       expect(await progressOf1('2')).toBe('4.000000');
       expect(await thresholdRows(pool)).toEqual([
-        { chain_id: CHAIN_B, u_asset: UUSD, min_total_fund: '20' },
-        { chain_id: CHAIN_A, u_asset: UUSD, min_total_fund: '25' },
+        { chain_id: CHAIN_B, u_asset: 'UUSD', min_total_fund: '20' },
+        { chain_id: CHAIN_A, u_asset: 'UUSD', min_total_fund: '25' },
       ]);
       const { rows: chainB } = await pool.query<{ progress_sort: string | null }>(
         'SELECT progress_sort::text FROM verse_metrics WHERE chain_id = $1 AND verse_id = 5',
