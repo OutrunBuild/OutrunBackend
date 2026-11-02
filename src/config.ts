@@ -36,6 +36,8 @@ export type Config = {
   recomputeToken: string;
   /** USD price snapshot cache lifetime; the price lane refreshes on this cadence. */
   priceSnapshotTtlMs: number;
+  /** Treasury revaluation skips writes within this relative change (basis points). */
+  treasuryRevalueThresholdBps: number;
 };
 
 const hexAddress = z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'not a hex address');
@@ -99,6 +101,8 @@ const envSchema = z.object({
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
   // Matches the price lane's 10-minute cadence: one feed read per lane tick.
   PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
+  // 50 bps = 0.5%: a revaluation inside this band keeps the stored row version.
+  TREASURY_REVALUE_THRESHOLD_BPS: z.coerce.number().int().min(0).default(50),
 });
 
 function issueLines(error: z.ZodError): string[] {
@@ -192,6 +196,7 @@ export function loadConfig(env: Env = process.env): Config {
     recomputePort: parsedEnv.data.RECOMPUTE_PORT,
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
     priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,
+    treasuryRevalueThresholdBps: parsedEnv.data.TREASURY_REVALUE_THRESHOLD_BPS,
   };
 }
 

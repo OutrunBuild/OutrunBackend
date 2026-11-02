@@ -14,10 +14,11 @@ import { fileURLToPath } from 'node:url';
 import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Address } from 'viem';
 
 import { ConfigError, parseChainsConfig } from '../src/config.ts';
+import { health } from '../src/health.ts';
 import {
   buildWhitelist,
   createTreasuryPriceResolver,
@@ -141,7 +142,11 @@ type World = {
   lane: ReturnType<typeof createTreasuryLane>;
 };
 
-function setupWorld(prices: TreasuryPriceSnapshot, chainWhitelist = subsetWhitelist): World {
+function setupWorld(
+  prices: TreasuryPriceSnapshot,
+  chainWhitelist = subsetWhitelist,
+  options: { now?: () => number; intervalMs?: number; thresholdBps?: number } = {},
+): World {
   const pool = new Pool({ connectionString: databaseUrl });
   const ports = createFakePorts();
   const lane = createTreasuryLane({
@@ -151,6 +156,9 @@ function setupWorld(prices: TreasuryPriceSnapshot, chainWhitelist = subsetWhitel
     governors: ports.governors,
     prices: () => prices,
     logger: silentLogger,
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
+    ...(options.thresholdBps === undefined ? {} : { thresholdBps: options.thresholdBps }),
   });
   return { pool, ports, prices, lane };
 }
@@ -189,6 +197,16 @@ async function treasuryRow(pool: Pool, verseId: bigint, chainId: number): Promis
   return rows[0];
 }
 
+/** Microsecond-precise rendering so "untouched" is an exact comparison. */
+async function rowUpdatedAt(pool: Pool, verseId: bigint, chainId: number): Promise<string> {
+  const { rows } = await pool.query<{ updated_at: string }>(
+    `SELECT to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') AS updated_at
+     FROM verse_metrics WHERE verse_id = $1::numeric AND chain_id = $2`,
+    [verseId.toString(), chainId],
+  );
+  return rows[0]?.updated_at ?? '';
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -211,6 +229,10 @@ describe('treasury lane', () => {
   beforeEach(async () => {
     if (!databaseUrl) return;
     await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   afterAll(async () => {
@@ -281,9 +303,11 @@ describe('treasury lane', () => {
       await seedRow(pool, { verseId: 13n, chainId: CHAIN_A, landed: [CHAIN_A] });
 
       const first = await world.lane.refreshValuation();
-      expect(first).toEqual({
-        scanned: 6,
+      expect(first).toMatchObject({
+        candidates: 6,
         written: 6,
+        skippedStable: 0,
+        skippedUnchangedPrices: false,
         unpricedAssets: { UETH: 1, UBNB: 1 },
       });
 
@@ -317,9 +341,13 @@ describe('treasury lane', () => {
       // A new ETH price is the only input needed to move the USD scalar.
       priceTable[CHAIN_B] = { ETH: 3000n * USD_SCALE, BNB: null };
       const second = await world.lane.refreshValuation();
-      expect(second).toEqual({
-        scanned: 6,
-        written: 6,
+      // Only verse 9's value moves >0.5%; the other five are stable and keep
+      // their stored row version (updated_at untouched).
+      expect(second).toMatchObject({
+        candidates: 6,
+        written: 1,
+        skippedStable: 5,
+        skippedUnchangedPrices: false,
         unpricedAssets: { UETH: 1, UBNB: 1 },
       });
       expect((await treasuryRow(pool, 9n, CHAIN_B))?.treasury_usd).toBe('6000.000000');
@@ -475,7 +503,12 @@ describe('treasury lane', () => {
       expect(afterSync?.treasury_usd).toBe('0.000000');
 
       const refresh = await world.lane.refreshValuation();
-      expect(refresh).toEqual({ scanned: 1, written: 1, unpricedAssets: { UBNB: 1 } });
+      expect(refresh).toMatchObject({
+        candidates: 1,
+        written: 0,
+        skippedStable: 1,
+        unpricedAssets: { UBNB: 1 },
+      });
       const afterRefresh = await treasuryRow(pool, 51n, CHAIN_C);
       // The balance is a real onchain reading; only its price is missing.
       expect(afterRefresh?.treasury_assets).toEqual({ UBNB: (10n ** 18n).toString() });
@@ -496,9 +529,132 @@ describe('treasury lane', () => {
         assets: { DOGE: (1_000_000n * 10n ** 18n).toString() },
       });
       const result = await world.lane.refreshValuation();
-      expect(result).toEqual({ scanned: 1, written: 1, unpricedAssets: {} });
+      expect(result).toMatchObject({
+        candidates: 1,
+        written: 1,
+        unpricedAssets: {},
+      });
       expect((await treasuryRow(pool, 41n, CHAIN_A))?.treasury_usd).toBe('0.000000');
       expect(world.ports.multicalls).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('skips the whole pass when the price vector is unchanged, with zero SQL updates', async () => {
+    const priceTable: Record<number, TreasuryFeedPrices> = {
+      [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },
+    };
+    const world = setupWorld(priceTable);
+    try {
+      await seedRow(pool, {
+        verseId: 61n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UETH: (10n * 10n ** 18n).toString() },
+      });
+      const first = await world.lane.refreshValuation();
+      expect(first).toMatchObject({ candidates: 1, written: 1, skippedUnchangedPrices: false });
+
+      const spy = vi.spyOn(world.pool, 'query');
+      const second = await world.lane.refreshValuation();
+      expect(second).toMatchObject({
+        candidates: 0,
+        written: 0,
+        skippedUnchangedPrices: true,
+        skipped: true,
+      });
+      const updates = spy.mock.calls.filter((call) =>
+        /^\s*UPDATE\s+verse_metrics/i.test(String(call[0])),
+      );
+      expect(updates).toHaveLength(0);
+      // The stored value survives untouched (the pass never read a row).
+      expect((await treasuryRow(pool, 61n, CHAIN_A))?.treasury_usd).toBe('25000.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the stored row when a revaluation moves less than the threshold', async () => {
+    const priceTable: Record<number, TreasuryFeedPrices> = {
+      [CHAIN_A]: { ETH: 10_000n * USD_SCALE, BNB: null },
+    };
+    const world = setupWorld(priceTable);
+    try {
+      await seedRow(pool, {
+        verseId: 63n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UETH: (10n ** 18n).toString() },
+      });
+      const first = await world.lane.refreshValuation();
+      expect(first).toMatchObject({ written: 1 });
+      await pool.query(
+        `UPDATE verse_metrics SET updated_at = timestamptz '2020-01-01 00:00:00+00'
+         WHERE verse_id = '63'::numeric AND chain_id = $1`,
+        [CHAIN_A],
+      );
+      const before = await rowUpdatedAt(pool, 63n, CHAIN_A);
+
+      // +40 bps: inside the default 50 bps band, so no row version is made.
+      priceTable[CHAIN_A] = { ETH: 10_040n * USD_SCALE, BNB: null };
+      const stable = await world.lane.refreshValuation();
+      expect(stable).toMatchObject({
+        candidates: 1,
+        written: 0,
+        skippedStable: 1,
+        skippedUnchangedPrices: false,
+      });
+      const afterStable = await treasuryRow(pool, 63n, CHAIN_A);
+      expect(afterStable?.treasury_usd).toBe('10000.000000');
+      expect(await rowUpdatedAt(pool, 63n, CHAIN_A)).toBe(before);
+
+      // +100 bps: outside the band, so the row is rewritten and updated_at advances.
+      priceTable[CHAIN_A] = { ETH: 10_100n * USD_SCALE, BNB: null };
+      const moved = await world.lane.refreshValuation();
+      expect(moved).toMatchObject({ written: 1, skippedStable: 0 });
+      expect((await treasuryRow(pool, 63n, CHAIN_A))?.treasury_usd).toBe('10100.000000');
+      expect(await rowUpdatedAt(pool, 63n, CHAIN_A)).not.toBe(before);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('doubles the effective interval when a pass runs longer than its window', async () => {
+    const priceTable: Record<number, TreasuryFeedPrices> = {
+      [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },
+    };
+    // Fake clock: the pass starts at 0 and ends 25 minutes later.
+    let clock = 0;
+    const world = setupWorld(priceTable, subsetWhitelist, {
+      intervalMs: 20 * 60_000,
+      now: () => {
+        const value = clock;
+        clock += 25 * 60_000;
+        return value;
+      },
+    });
+    try {
+      await seedRow(pool, {
+        verseId: 65n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UETH: (10n ** 18n).toString() },
+      });
+      const result = await world.lane.refreshValuation();
+      expect(result.lastDurationMs).toBe(25 * 60_000);
+      // max(20 min configured, 2 × 25 min measured)
+      expect(result.intervalMs).toBe(50 * 60_000);
+
+      const report = await health({
+        pool: world.pool,
+        config: { chains: [CHAIN_A, CHAIN_B, CHAIN_C] },
+      });
+      expect(report.treasury).toMatchObject({
+        intervalMs: 50 * 60_000,
+        lastDurationMs: 25 * 60_000,
+      });
+      expect(report.treasury.freshnessSeconds).not.toBeNull();
     } finally {
       await world.pool.end();
     }

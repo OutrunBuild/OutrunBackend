@@ -124,12 +124,24 @@ export type HealthReport = {
   };
   indexer: IndexerState;
   reconcile: ReconcileState;
+  /** Treasury lane cadence/freshness, from its heartbeat note. */
+  treasury: TreasuryState;
   chains: ChainHealth[];
   laggingChains: number[];
   /** Only sort keys above the threshold (nulls > 0 and ratio > threshold). */
   sortKeyNullRatios: NullRatioEntry[];
   unpricedTreasuryAssets: Partial<Record<TreasurySymbol, number>>;
   unpricedTreasuryAssetTotal: number;
+};
+
+/** The treasury lane's self-reported pacing: effective interval and freshness. */
+export type TreasuryState = {
+  /** max(configured interval, 2 × lastDurationMs). */
+  intervalMs: number | null;
+  /** Duration of the last real revaluation pass. */
+  lastDurationMs: number | null;
+  /** Age of the last treasury lane beat (a skipped pass still counts). */
+  freshnessSeconds: number | null;
 };
 
 type HeartbeatRow = { id: string; beat_at: Date; note: string | null; age_seconds: string | number };
@@ -158,15 +170,41 @@ export async function recordIndexerReadiness(
   });
 }
 
-/** Persist the treasury lane's last pass summary (T9's unpricedAssets tally). */
+/** The pass summary the lane persists; older callers may supply only the tally. */
+export type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'> &
+  Partial<
+    Pick<
+      TreasuryRefreshResult,
+      | 'candidates'
+      | 'written'
+      | 'skippedStable'
+      | 'skippedUnchangedPrices'
+      | 'durationMs'
+      | 'priceHash'
+      | 'intervalMs'
+      | 'lastDurationMs'
+    >
+  >;
+
+/** Persist the treasury lane's last pass: the tally health reads plus pacing. */
 export async function recordTreasurySummary(
   pool: Pool,
-  result: Pick<TreasuryRefreshResult, 'unpricedAssets'>,
+  result: TreasurySummaryInput,
 ): Promise<void> {
   await beatHeartbeat(pool, {
     id: TREASURY_LANE_ID,
     note: JSON.stringify({
       unpricedAssets: result.unpricedAssets,
+      ...(result.priceHash === undefined ? {} : { priceHash: result.priceHash }),
+      ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
+      ...(result.written === undefined ? {} : { written: result.written }),
+      ...(result.skippedStable === undefined ? {} : { skippedStable: result.skippedStable }),
+      ...(result.skippedUnchangedPrices === undefined
+        ? {}
+        : { skippedUnchangedPrices: result.skippedUnchangedPrices }),
+      ...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
+      ...(result.intervalMs === undefined ? {} : { intervalMs: result.intervalMs }),
+      ...(result.lastDurationMs === undefined ? {} : { lastDurationMs: result.lastDurationMs }),
       checkedAt: new Date().toISOString(),
     }),
   });
@@ -259,22 +297,35 @@ function parseReconcile(note: string | null, beatAt: Date | null): ReconcileStat
   };
 }
 
-function parseTreasurySummary(note: string | null): Partial<Record<TreasurySymbol, number>> {
-  if (note === null) return {};
+type ParsedTreasuryNote = {
+  unpricedAssets: Partial<Record<TreasurySymbol, number>>;
+  intervalMs: number | null;
+  lastDurationMs: number | null;
+};
+
+function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
+  const empty: ParsedTreasuryNote = { unpricedAssets: {}, intervalMs: null, lastDurationMs: null };
+  if (note === null) return empty;
   try {
     const parsed: unknown = JSON.parse(note);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
-    const assets = (parsed as Record<string, unknown>).unpricedAssets;
-    if (typeof assets !== 'object' || assets === null || Array.isArray(assets)) return {};
-    const out: Partial<Record<TreasurySymbol, number>> = {};
-    for (const [symbol, count] of Object.entries(assets)) {
-      if (!isTreasurySymbol(symbol)) continue;
-      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) continue;
-      out[symbol] = count;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
+    const record = parsed as Record<string, unknown>;
+    const assets = record.unpricedAssets;
+    const unpricedAssets: Partial<Record<TreasurySymbol, number>> = {};
+    if (typeof assets === 'object' && assets !== null && !Array.isArray(assets)) {
+      for (const [symbol, count] of Object.entries(assets)) {
+        if (!isTreasurySymbol(symbol)) continue;
+        if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) continue;
+        unpricedAssets[symbol] = count;
+      }
     }
-    return out;
+    return {
+      unpricedAssets,
+      intervalMs: nullableCount(record.intervalMs),
+      lastDurationMs: nullableCount(record.lastDurationMs),
+    };
   } catch {
-    return {};
+    return empty;
   }
 }
 
@@ -314,11 +365,17 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   );
 
   const treasuryRow = heartbeats.rows.find((row) => row.id === TREASURY_LANE_ID);
-  const unpricedTreasuryAssets = parseTreasurySummary(treasuryRow?.note ?? null);
+  const treasuryNote = parseTreasurySummary(treasuryRow?.note ?? null);
+  const unpricedTreasuryAssets = treasuryNote.unpricedAssets;
   const unpricedTreasuryAssetTotal = Object.values(unpricedTreasuryAssets).reduce(
     (sum, count) => sum + (count ?? 0),
     0,
   );
+  const treasury: TreasuryState = {
+    intervalMs: treasuryNote.intervalMs,
+    lastDurationMs: treasuryNote.lastDurationMs,
+    freshnessSeconds: treasuryRow === undefined ? null : Number(treasuryRow.age_seconds),
+  };
 
   const syncRows = await deps.pool.query<SyncStateRow>(
     `SELECT chain_id, backfill_done, last_activity_ts::text AS last_activity_ts,
@@ -399,6 +456,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     heartbeat,
     indexer,
     reconcile,
+    treasury,
     chains,
     laggingChains,
     sortKeyNullRatios,

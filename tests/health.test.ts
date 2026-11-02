@@ -197,9 +197,35 @@ describe('health report', () => {
     expect(report.ok).toBe(true);
   });
 
+  it('reports the treasury lane effective interval, duration, and freshness', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    await recordTreasurySummary(pool, {
+      unpricedAssets: {},
+      intervalMs: 50 * 60_000,
+      lastDurationMs: 25 * 60_000,
+    });
+
+    const report = await health({ pool, config });
+    expect(report.treasury).toEqual({
+      intervalMs: 50 * 60_000,
+      lastDurationMs: 25 * 60_000,
+      freshnessSeconds: expect.any(Number),
+    });
+    expect(report.treasury.freshnessSeconds).toBeLessThan(60);
+  });
+
   it('reports an unknown readiness when no worker ever recorded one', async () => {
     const report = await health({ pool, config });
     expect(report.indexer).toMatchObject({ ready: null, reason: null });
+    expect(report.treasury).toEqual({
+      intervalMs: null,
+      lastDurationMs: null,
+      freshnessSeconds: null,
+    });
     expect(report.heartbeat.stale).toBe(true);
     expect(report.ok).toBe(false);
     // health is read-only: it created no heartbeat/readiness row.

@@ -42,6 +42,7 @@ describe('loadConfig', () => {
     expect(config.writeRate).toBe(500);
     expect(config.searchMaxPages).toBe(20);
     expect(config.recomputePort).toBe(4176);
+    expect(config.treasuryRevalueThresholdBps).toBe(50);
     expect(config.subgraphUrls).toEqual({
       421614: fullEnv.SUBGRAPH_URL_421614,
       84532: fullEnv.SUBGRAPH_URL_84532,
@@ -105,11 +106,19 @@ describe('loadConfig', () => {
       WRITE_RATE: '250',
       SEARCH_MAX_PAGES: '5',
       RECOMPUTE_PORT: '4180',
+      TREASURY_REVALUE_THRESHOLD_BPS: '25',
     });
 
     expect(config.priceLaneMs).toBe(300000);
     expect(config.writeRate).toBe(250);
     expect(config.searchMaxPages).toBe(5);
     expect(config.recomputePort).toBe(4180);
+    expect(config.treasuryRevalueThresholdBps).toBe(25);
+  });
+
+  it('rejects a negative treasury revaluation threshold at load', () => {
+    expect(() =>
+      loadConfig({ ...fullEnv, TREASURY_REVALUE_THRESHOLD_BPS: '-1' }),
+    ).toThrow(ConfigError);
   });
 });
