@@ -85,14 +85,21 @@ Copied once from OutrunDapp (testnet deployments of 2026-11):
   (UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB): a chain lists only the assets that
   actually exist there and whose address is verifiable. Each entry is
   `{ symbol, address, decimals, priceFamily }` with
-  `priceFamily ∈ uusd | native | stable` (UUSD and stablecoins at par, native
-  assets through that chain's USD feed). An asset absent from a chain simply has
+  `priceFamily ∈ uusd | native | stable | bnb` (UUSD and stablecoins at par;
+  `native` = ETH-family feed for UETH/WETH; `bnb` = BNB-family feed for
+  UBNB/WBNB). A native/bnb asset is priced only on a chain that lists it and
+  has that family's feed; otherwise it stays in `treasury_assets` but is
+  excluded from `treasury_usd` and reported as unpriced — a missing feed is
+  never substituted with another asset's price. The current testnet set has no
+  BNB feed, so UBNB is intentionally unpriced (not valued at the ETH price).
+  An asset absent from a chain simply has
   no entry — it is never a zero-balance placeholder. The current testnet
   entries are the three uAssets only (addresses copied verbatim from
   `OutrunDapp/deployments/*.json`, 18 decimals); USDT/WBNB do not exist on this
   chain set and USDC/WETH addresses are not in deployments, so they are
   intentionally omitted. The mainnet round adds USDC/USDT/WETH/WBNB once those
-  deployments exist.
+  deployments exist, and UBNB becomes priceable automatically once a BNB feed
+  is available (config-only change, no code change).
 
 Re-copy from those sources when deployments change; never import OutrunDapp code here.
 

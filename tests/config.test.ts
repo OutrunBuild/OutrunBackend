@@ -55,6 +55,12 @@ describe('loadConfig', () => {
         'UBNB',
       ]);
       expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.decimals)).toEqual([18, 18, 18]);
+      // UBNB is BNB-priced; no BNB feed exists on this chain set, so it stays unpriced.
+      expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.priceFamily)).toEqual([
+        'uusd',
+        'native',
+        'bnb',
+      ]);
     }
   });
 

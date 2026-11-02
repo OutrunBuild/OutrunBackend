@@ -1,5 +1,5 @@
 {
-  "$comment": "treasuryWhitelist 是按链取子集（spec §3.2）：只纳入该链真实存在且地址可核实的资产，缺失即该链没有该条目。本轮测试网三条链 = UUSD/UETH/UBNB（地址逐字抄自 OutrunDapp deployments/*.json，decimals 均为 18；priceFamily: UUSD 固定 1 / 其余走该链 native USD feed）。主网阶段补 USDC/USDT/WETH/WBNB。",
+  "$comment": "treasuryWhitelist 是按链取子集（spec §3.2）：只纳入该链真实存在且地址可核实的资产，缺失即该链没有该条目。本轮测试网三条链 = UUSD/UETH/UBNB（地址逐字抄自 OutrunDapp deployments/*.json，decimals 均为 18；priceFamily: UUSD 固定 1（uusd）、UETH 走 ETH feed（native）、UBNB 走 BNB feed（bnb））。当前三条测试网都没有 BNB feed，所以 UBNB 只保留余额、估值记为未定价，绝不用 ETH 价顶替。主网阶段 BSC 恢复后 UBNB 自动可估值（只改 feed 可用性，不改代码）；USDC/USDT/WETH/WBNB 待部署地址核实后补条目。",
   "chains": {
     "84532": {
       "chainId": 84532,
@@ -53,7 +53,7 @@
           "symbol": "UBNB",
           "address": "0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C",
           "decimals": 18,
-          "priceFamily": "native"
+          "priceFamily": "bnb"
         }
       ]
     },
@@ -109,7 +109,7 @@
           "symbol": "UBNB",
           "address": "0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C",
           "decimals": 18,
-          "priceFamily": "native"
+          "priceFamily": "bnb"
         }
       ]
     },
@@ -165,7 +165,7 @@
           "symbol": "UBNB",
           "address": "0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C",
           "decimals": 18,
-          "priceFamily": "native"
+          "priceFamily": "bnb"
         }
       ]
     }

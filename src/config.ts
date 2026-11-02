@@ -45,7 +45,7 @@ const treasuryAssetSchema = z.object({
   symbol: z.enum(WHITELIST),
   address: hexAddress,
   decimals: z.number().int().min(0).max(36),
-  priceFamily: z.enum(['uusd', 'native', 'stable']),
+  priceFamily: z.enum(['uusd', 'native', 'stable', 'bnb']),
 });
 
 /** One symbol may appear at most once per chain. */

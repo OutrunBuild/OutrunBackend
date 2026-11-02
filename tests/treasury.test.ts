@@ -20,11 +20,13 @@ import type { Address } from 'viem';
 import { ConfigError, parseChainsConfig } from '../src/config.ts';
 import {
   buildWhitelist,
+  createTreasuryPriceResolver,
   formatUsdMicros,
   treasuryUsdMicros,
   USD_SCALE,
   type TreasuryAsset,
   type TreasuryAssetEntry,
+  type TreasuryFeedPrices,
   type TreasuryPriceSnapshot,
 } from '../src/metrics/treasury-assets.ts';
 import {
@@ -65,7 +67,7 @@ const UBNB_ENTRY: TreasuryAssetEntry = {
   symbol: 'UBNB',
   address: UBNB,
   decimals: 18,
-  priceFamily: 'native',
+  priceFamily: 'bnb',
 };
 const USDC_ENTRY: TreasuryAssetEntry = {
   symbol: 'USDC',
@@ -125,11 +127,11 @@ function createFakePorts(): FakePorts {
 }
 
 // Per-chain subsets differ on purpose: A has the stablecoin, B does not, C
-// carries no USDC either (only UUSD/UETH).
+// carries UBNB but no BNB feed (and no USDC).
 const subsetWhitelist: Record<number, readonly TreasuryAsset[]> = {
   [CHAIN_A]: buildWhitelist(CHAIN_A, [UUSD_ENTRY, USDC_ENTRY, UETH_ENTRY, UBNB_ENTRY]),
   [CHAIN_B]: buildWhitelist(CHAIN_B, [UUSD_ENTRY, UETH_ENTRY]),
-  [CHAIN_C]: buildWhitelist(CHAIN_C, [UUSD_ENTRY, UETH_ENTRY]),
+  [CHAIN_C]: buildWhitelist(CHAIN_C, [UUSD_ENTRY, UETH_ENTRY, UBNB_ENTRY]),
 };
 
 type World = {
@@ -217,15 +219,15 @@ describe('treasury lane', () => {
   });
 
   it('recomputes treasury_usd from stored balances at current prices without any RPC', async () => {
-    const priceTable: Record<number, bigint | null> = {
-      [CHAIN_A]: 2500n * USD_SCALE,
-      [CHAIN_B]: 2000n * USD_SCALE,
-      [CHAIN_C]: null, // no feed on C this pass
+    const priceTable: Record<number, TreasuryFeedPrices> = {
+      [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: 600n * USD_SCALE }, // BNB feed injected (fake)
+      [CHAIN_B]: { ETH: 2000n * USD_SCALE, BNB: null },
+      [CHAIN_C]: { ETH: null, BNB: null },
     };
     const world = setupWorld(priceTable);
     try {
       // Verse 7: three landed rows holding 100 UUSD + 50 USDC + a non-whitelisted
-      // DOGE. The lowest whitelisted chain (A) carries USDC, so it counts.
+      // DOGE. The landed set includes A, which lists USDC, so it counts.
       for (const chainId of [CHAIN_A, CHAIN_B, CHAIN_C]) {
         await seedRow(pool, {
           verseId: 7n,
@@ -247,25 +249,43 @@ describe('treasury lane', () => {
           assets: { UETH: (2n * 10n ** 18n).toString() },
         });
       }
-      // Verse 11: UETH on C, where the native feed has no price -> reported, not counted.
+      // Verse 11: UETH on C, where the ETH feed has no price -> reported, not counted.
       await seedRow(pool, {
         verseId: 11n,
         chainId: CHAIN_C,
         landed: [CHAIN_C],
         assets: { UETH: (1n * 10n ** 18n).toString() },
       });
-      // Verse 15: same USDC holding as verse 7, but C's subset has only UUSD.
+      // Verse 15: same USDC holding as verse 7, but C's subset has no USDC.
       await seedRow(pool, {
         verseId: 15n,
         chainId: CHAIN_C,
         landed: [CHAIN_C],
         assets: { UUSD: (10n * 10n ** 18n).toString(), USDC: '50000000' },
       });
+      // Verse 17: UBNB on C, where there is no BNB feed -> balance stays, USD excludes it.
+      await seedRow(pool, {
+        verseId: 17n,
+        chainId: CHAIN_C,
+        landed: [CHAIN_C],
+        assets: { UBNB: (1n * 10n ** 18n).toString() },
+      });
+      // Verse 19: UBNB on A, where the fake BNB feed is available -> priced at 600.
+      await seedRow(pool, {
+        verseId: 19n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UBNB: (1n * 10n ** 18n).toString() },
+      });
       // Verse 13: no treasury snapshot at all -> not a candidate, column stays null.
       await seedRow(pool, { verseId: 13n, chainId: CHAIN_A, landed: [CHAIN_A] });
 
       const first = await world.lane.refreshValuation();
-      expect(first).toEqual({ scanned: 4, written: 4, unpricedAssets: { UETH: 1 } });
+      expect(first).toEqual({
+        scanned: 6,
+        written: 6,
+        unpricedAssets: { UETH: 1, UBNB: 1 },
+      });
 
       for (const chainId of [CHAIN_A, CHAIN_B, CHAIN_C]) {
         const row = await treasuryRow(pool, 7n, chainId);
@@ -281,18 +301,30 @@ describe('treasury lane', () => {
       expect((await treasuryRow(pool, 11n, CHAIN_C))?.treasury_usd).toBe('0.000000');
       // C's subset excludes USDC: only the 10 UUSD count here.
       expect((await treasuryRow(pool, 15n, CHAIN_C))?.treasury_usd).toBe('10.000000');
+      // No BNB feed on C: the real balance is kept, the USD sum skips it.
+      expect((await treasuryRow(pool, 17n, CHAIN_C))?.treasury_usd).toBe('0.000000');
+      expect((await treasuryRow(pool, 17n, CHAIN_C))?.treasury_assets).toEqual({
+        UBNB: (1n * 10n ** 18n).toString(),
+      });
+      // A BNB feed (injected here) makes UBNB priceable without code changes.
+      expect((await treasuryRow(pool, 19n, CHAIN_A))?.treasury_usd).toBe('600.000000');
       expect((await treasuryRow(pool, 13n, CHAIN_A))?.treasury_usd).toBeNull();
 
       // The 20-minute pass did not touch the RPC port or the governor reader.
       expect(world.ports.multicalls).toBe(0);
       expect(world.ports.governorLookups).toBe(0);
 
-      // A new native price snapshot is the only input needed to move the USD scalar.
-      priceTable[CHAIN_B] = 3000n * USD_SCALE;
+      // A new ETH price is the only input needed to move the USD scalar.
+      priceTable[CHAIN_B] = { ETH: 3000n * USD_SCALE, BNB: null };
       const second = await world.lane.refreshValuation();
-      expect(second).toEqual({ scanned: 4, written: 4, unpricedAssets: { UETH: 1 } });
+      expect(second).toEqual({
+        scanned: 6,
+        written: 6,
+        unpricedAssets: { UETH: 1, UBNB: 1 },
+      });
       expect((await treasuryRow(pool, 9n, CHAIN_B))?.treasury_usd).toBe('6000.000000');
       expect((await treasuryRow(pool, 7n, CHAIN_A))?.treasury_usd).toBe('150.000000');
+      expect((await treasuryRow(pool, 19n, CHAIN_A))?.treasury_usd).toBe('600.000000');
       expect(world.ports.multicalls).toBe(0);
     } finally {
       await world.pool.end();
@@ -300,10 +332,10 @@ describe('treasury lane', () => {
   });
 
   it('issues exactly one multicall for the target verse and reads only that chain subset', async () => {
-    const priceTable: Record<number, bigint | null> = {
-      [CHAIN_A]: 2500n * USD_SCALE,
-      [CHAIN_B]: 2000n * USD_SCALE,
-      [CHAIN_C]: null,
+    const priceTable: TreasuryPriceSnapshot = {
+      [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },
+      [CHAIN_B]: { ETH: 2000n * USD_SCALE, BNB: null },
+      [CHAIN_C]: { ETH: null, BNB: null },
     };
     const world = setupWorld(priceTable);
     try {
@@ -396,8 +428,34 @@ describe('treasury lane', () => {
     }
   });
 
+  it('keeps a bnb-family balance while leaving it out of treasury_usd without a BNB feed', async () => {
+    const world = setupWorld({ [CHAIN_C]: { ETH: null, BNB: null } });
+    try {
+      world.ports.governor = { chainId: CHAIN_C, address: GOVERNOR };
+      world.ports.balances.set(UBNB.toLowerCase(), 10n ** 18n);
+      await seedRow(pool, { verseId: 51n, chainId: CHAIN_C, landed: [CHAIN_C] });
+
+      const sync = await world.lane.syncBalances(51n);
+      expect(sync.written).toBe(true);
+      expect(world.ports.multicalls).toBe(1);
+      const afterSync = await treasuryRow(pool, 51n, CHAIN_C);
+      expect(afterSync?.treasury_assets).toEqual({ UBNB: (10n ** 18n).toString() });
+      expect(afterSync?.treasury_usd).toBe('0.000000');
+
+      const refresh = await world.lane.refreshValuation();
+      expect(refresh).toEqual({ scanned: 1, written: 1, unpricedAssets: { UBNB: 1 } });
+      const afterRefresh = await treasuryRow(pool, 51n, CHAIN_C);
+      // The balance is a real onchain reading; only its price is missing.
+      expect(afterRefresh?.treasury_assets).toEqual({ UBNB: (10n ** 18n).toString() });
+      expect(afterRefresh?.treasury_usd).toBe('0.000000');
+      expect(world.ports.multicalls).toBe(1); // the refresh pass added no RPC
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('never counts assets outside the whitelist even when they sit in treasury_assets', async () => {
-    const world = setupWorld({ [CHAIN_A]: 2500n * USD_SCALE });
+    const world = setupWorld({ [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null } });
     try {
       await seedRow(pool, {
         verseId: 41n,
@@ -416,25 +474,47 @@ describe('treasury lane', () => {
 });
 
 describe('treasury asset valuation', () => {
-  const prices: TreasuryPriceSnapshot = { [CHAIN_A]: 2500n * USD_SCALE };
+  const prices: TreasuryPriceSnapshot = {
+    [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: 600n * USD_SCALE },
+  };
 
   function value(entries: readonly TreasuryAssetEntry[], balances: Record<string, bigint>): string {
-    const valuation = treasuryUsdMicros(buildWhitelist(CHAIN_A, entries), new Map(Object.entries(balances)), prices);
+    const chainWhitelist = { [CHAIN_A]: buildWhitelist(CHAIN_A, entries) };
+    const assets = chainWhitelist[CHAIN_A]!;
+    const priceOf = createTreasuryPriceResolver([CHAIN_A], chainWhitelist, prices);
+    const valuation = treasuryUsdMicros(assets, new Map(Object.entries(balances)), priceOf);
     expect(valuation.unpriced).toEqual([]);
     return formatUsdMicros(valuation.usdMicros);
   }
 
-  it('prices the three families: uusd par, stable par, native feed at the current price', () => {
+  it('prices the four families: uusd par, stable par, ETH feed, BNB feed', () => {
     expect(value([UUSD_ENTRY], { UUSD: 10n ** 18n })).toBe('1.000000');
     expect(value([USDC_ENTRY], { USDC: 2_000_000n })).toBe('2.000000');
     expect(value([UETH_ENTRY], { UETH: 500_000_000_000_000_000n })).toBe('1250.000000'); // 0.5 x 2500
+    expect(value([UBNB_ENTRY], { UBNB: 10n ** 18n })).toBe('600.000000');
+  });
+
+  it('never prices a bnb-family asset with the ETH feed', () => {
+    // ETH feed present, BNB feed absent: UBNB stays unpriced, balance untouched.
+    const chainWhitelist = { [CHAIN_B]: buildWhitelist(CHAIN_B, [UBNB_ENTRY]) };
+    const assets = chainWhitelist[CHAIN_B]!;
+    const priceOf = createTreasuryPriceResolver([CHAIN_B], chainWhitelist, {
+      [CHAIN_B]: { ETH: 2500n * USD_SCALE, BNB: null },
+    });
+    const valuation = treasuryUsdMicros(assets, new Map([['UBNB', 10n ** 18n]]), priceOf);
+    expect(valuation.usdMicros).toBe(0n);
+    expect(valuation.unpriced).toEqual(['UBNB']);
   });
 
   it('reports a native asset with no current price instead of counting it', () => {
-    const assets = buildWhitelist(CHAIN_B, [UBNB_ENTRY]);
-    const valuation = treasuryUsdMicros(assets, new Map([['UBNB', 10n ** 18n]]), {});
+    const chainWhitelist = { [CHAIN_C]: buildWhitelist(CHAIN_C, [UETH_ENTRY]) };
+    const valuation = treasuryUsdMicros(
+      chainWhitelist[CHAIN_C]!,
+      new Map([['UETH', 10n ** 18n]]),
+      createTreasuryPriceResolver([CHAIN_C], chainWhitelist, {}),
+    );
     expect(valuation.usdMicros).toBe(0n);
-    expect(valuation.unpriced).toEqual(['UBNB']);
+    expect(valuation.unpriced).toEqual(['UETH']);
   });
 });
 
@@ -456,9 +536,18 @@ describe('config/chains.json treasury whitelist validation', () => {
   }
 
   it('accepts a per-chain subset document', () => {
-    const entries = parseChainsConfig(chainsDocument([UUSD_ENTRY, UETH_ENTRY]));
+    const entries = parseChainsConfig(chainsDocument([UUSD_ENTRY, UETH_ENTRY, UBNB_ENTRY]));
     expect(entries).toHaveLength(1);
-    expect(entries[0]?.treasuryWhitelist.map((entry) => entry.symbol)).toEqual(['UUSD', 'UETH']);
+    expect(entries[0]?.treasuryWhitelist.map((entry) => entry.symbol)).toEqual([
+      'UUSD',
+      'UETH',
+      'UBNB',
+    ]);
+    expect(entries[0]?.treasuryWhitelist.map((entry) => entry.priceFamily)).toEqual([
+      'uusd',
+      'native',
+      'bnb',
+    ]);
   });
 
   it('rejects a duplicate symbol on one chain', () => {

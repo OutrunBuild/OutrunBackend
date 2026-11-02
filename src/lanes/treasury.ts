@@ -14,10 +14,12 @@ import { createPublicClient, defineChain, erc20Abi, http, type Address, type Pub
 
 import { logger as defaultLogger } from '../logger.ts';
 import {
+  createTreasuryPriceResolver,
   formatUsdMicros,
   parseTreasuryAssets,
   treasuryUsdMicros,
   type TreasuryAsset,
+  type TreasuryAssetSpec,
   type TreasuryPriceSnapshot,
   type TreasurySymbol,
 } from '../metrics/treasury-assets.ts';
@@ -59,7 +61,7 @@ export type TreasuryLaneDeps = {
   /** The only RPC surface of the lane. */
   balances: TreasuryBalanceReader;
   governors: TreasuryGovernorReader;
-  /** Current price snapshot from the service's existing native-USD cache. */
+  /** Current ETH/BNB feed snapshot per chain, from the service's price cache. */
   prices: () => TreasuryPriceSnapshot;
   logger?: Logger;
 };
@@ -94,7 +96,12 @@ export type TreasuryLane = {
 
 type BalanceRow = { chain_id: number; landed_chain_ids: number[] };
 
-type RefreshRow = { verse_id: string; treasury_assets: unknown; chain_id: number };
+type RefreshRow = {
+  verse_id: string;
+  treasury_assets: unknown;
+  chain_id: number;
+  landed_chain_ids: number[];
+};
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -154,24 +161,48 @@ function landedChains(rows: readonly BalanceRow[]): number[] {
 
 /**
  * Refresh candidates: verses that already hold a non-empty balance snapshot.
- * Per verse, prefer the lowest landed chain that carries a whitelist subset —
- * that chain's entries (symbols, decimals, price family, native feed) are the
- * ones the stored balances were read with. Ties fall back to the lowest chain.
+ * The stored snapshot is verse-level, so the revaluation context is the
+ * verse's own landed chain set (row chain ids + landed_chain_ids); which chain
+ * contributed a row never decides an asset's price — the asset's priceFamily
+ * and the feed availability of that chain set do.
  */
 const REFRESH_PAGE_SQL = `
-  SELECT DISTINCT ON (verse_id) verse_id::text AS verse_id, treasury_assets, chain_id
+  SELECT DISTINCT ON (verse_id) verse_id::text AS verse_id, treasury_assets,
+         chain_id, landed_chain_ids
   FROM verse_metrics
   WHERE treasury_assets <> '{}'::jsonb
     AND ($1::numeric IS NULL OR verse_id > $1::numeric)
-  ORDER BY verse_id, (chain_id = ANY($3::int[])) DESC, chain_id
+  ORDER BY verse_id, chain_id
   LIMIT $2`;
 
 export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const log = deps.logger ?? defaultLogger;
-  const whitelistedChains = Object.keys(deps.whitelist)
+
+  // Symbol -> pricing facts, independent of traversal order: every chain
+  // listing a symbol must agree on decimals and price family (addresses may
+  // differ per chain). A disagreement is a config bug, not a pricing input.
+  const catalog = new Map<TreasurySymbol, TreasuryAssetSpec>();
+  for (const chainId of Object.keys(deps.whitelist)
     .map(Number)
-    .filter((chainId) => (deps.whitelist[chainId]?.length ?? 0) > 0)
-    .sort((a, b) => a - b);
+    .sort((a, b) => a - b)) {
+    for (const asset of deps.whitelist[chainId] ?? []) {
+      const existing = catalog.get(asset.symbol);
+      if (existing === undefined) {
+        catalog.set(asset.symbol, {
+          symbol: asset.symbol,
+          decimals: asset.decimals,
+          priceFamily: asset.priceFamily,
+        });
+        continue;
+      }
+      if (existing.decimals !== asset.decimals || existing.priceFamily !== asset.priceFamily) {
+        throw new Error(
+          `treasury whitelist for ${asset.symbol} disagrees across chains (decimals/priceFamily)`,
+        );
+      }
+    }
+  }
+  const catalogSpecs = [...catalog.values()];
 
   return {
     async refreshValuation() {
@@ -185,7 +216,6 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         const page: QueryResult<RefreshRow> = await query<RefreshRow>(deps.pool, REFRESH_PAGE_SQL, [
           cursor,
           REFRESH_PAGE,
-          whitelistedChains,
         ]);
         if (page.rows.length === 0) break;
         for (const row of page.rows) {
@@ -197,8 +227,18 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
             log.error({ verseId: row.verse_id }, 'treasury_assets is not a base-unit string map');
             continue;
           }
-          const assets = deps.whitelist[row.chain_id] ?? [];
-          const valuation = treasuryUsdMicros(assets, balances, prices);
+          const verseChains = [...new Set([row.chain_id, ...row.landed_chain_ids])].sort(
+            (a, b) => a - b,
+          );
+          // Whitelist discipline: an asset counts only if at least one of the
+          // verse's landed chains lists it (each chain counts its own subset).
+          const assets = catalogSpecs.filter((asset) =>
+            verseChains.some((chainId) =>
+              (deps.whitelist[chainId] ?? []).some((entry) => entry.symbol === asset.symbol),
+            ),
+          );
+          const priceOf = createTreasuryPriceResolver(verseChains, deps.whitelist, prices);
+          const valuation = treasuryUsdMicros(assets, balances, priceOf);
           for (const symbol of valuation.unpriced) {
             unpriced.set(symbol, (unpriced.get(symbol) ?? 0) + 1);
           }
@@ -297,7 +337,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         };
       }
 
-      const valuation = treasuryUsdMicros(tokens, balances, deps.prices());
+      const priceOf = createTreasuryPriceResolver([treasuryChainId], deps.whitelist, deps.prices());
+      const valuation = treasuryUsdMicros(tokens, balances, priceOf);
       const written = await writeTreasury(
         deps.pool,
         verseId,
