@@ -1,0 +1,366 @@
+// Treasury lane (spec §8.1 line 429, §8.3 line 461): the 20-minute pass is
+// SQL-only — it revalues the balances already stored in verse_metrics at the
+// current price snapshot with ZERO RPC — while syncBalances is the single RPC
+// surface (one multicall per verse against the whitelisted tokens held by that
+// verse's governor). Both write verse-level values to every landed-chain row
+// with one `WHERE verse_id = $1` statement, and this lane writes only
+// treasury_assets / treasury_usd (the sole USD column in the schema).
+//
+// treasury_assets stores base-unit integer strings, e.g. {"USDC":"123"}.
+// USD math is BigInt end to end; no value passes through Number.
+import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
+import type { Logger } from 'pino';
+import { createPublicClient, defineChain, erc20Abi, http, type Address, type PublicClient } from 'viem';
+
+import { logger as defaultLogger } from '../logger.ts';
+import {
+  formatUsdMicros,
+  parseTreasuryAssets,
+  treasuryUsdMicros,
+  WHITELIST_SPECS,
+  type TreasuryAsset,
+  type TreasuryAssetSymbol,
+  type TreasuryPriceSnapshot,
+} from '../metrics/treasury-assets.ts';
+
+/** Spec §8.3: verse-level writes are sorted and keep batches at 500. */
+const REFRESH_PAGE = 500;
+const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+
+// ---------------------------------------------------------------------------
+// Ports: the only RPC read (balances) + governor resolution (subgraph)
+// ---------------------------------------------------------------------------
+
+export type TreasuryBalanceReader = {
+  /**
+   * One multicall for the whole whitelist subset: address (lowercase) ->
+   * base-unit balance, or null when that token's read failed this call.
+   */
+  readBalances(
+    chainId: number,
+    holder: Address,
+    tokens: readonly TreasuryAsset[],
+  ): Promise<Map<string, bigint | null>>;
+};
+
+/**
+ * The verse's governor custody address on that chain (`Verse.governor` in the
+ * subgraph), null while the verse has not settled / no governor is deployed.
+ * Left as a port so the worker wiring decides where it reads from; it is not
+ * an RPC call.
+ */
+export type TreasuryGovernorReader = {
+  resolveGovernor(chainId: number, verseId: bigint): Promise<Address | null>;
+};
+
+export type TreasuryLaneDeps = {
+  pool: Pool;
+  /** Per-chain whitelist subset resolved from config/chains.json. */
+  whitelist: Readonly<Record<number, readonly TreasuryAsset[] | undefined>>;
+  /** The only RPC surface of the lane. */
+  balances: TreasuryBalanceReader;
+  governors: TreasuryGovernorReader;
+  /** Current price snapshot from the service's existing native-USD cache. */
+  prices: () => TreasuryPriceSnapshot;
+  logger?: Logger;
+};
+
+export type TreasurySyncResult = {
+  verseId: string;
+  /** Chain whose governor custodies the treasury; null when none is deployed. */
+  treasuryChainId: number | null;
+  /** False when the stored snapshot was preserved (row missing or partial read). */
+  written: boolean;
+  /** Whitelisted tokens whose balance read failed (empty on a complete read). */
+  failedTokens: TreasuryAssetSymbol[];
+};
+
+export type TreasuryRefreshResult = {
+  scanned: number;
+  written: number;
+  /** Held whitelisted assets that had no price this pass (excluded from the sum). */
+  unpricedAssets: TreasuryAssetSymbol[];
+};
+
+export type TreasuryLane = {
+  /** Event / first-row path: read the whitelist balances once, then revalue. */
+  syncBalances(verseId: bigint): Promise<TreasurySyncResult>;
+  /** 20-minute pass: revalue stored balances only. Never calls RPC. */
+  refreshValuation(): Promise<TreasuryRefreshResult>;
+};
+
+type BalanceRow = { chain_id: number; landed_chain_ids: number[] };
+
+type RefreshRow = { verse_id: string; treasury_assets: unknown };
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Spec §8.3: retry a deadlock (40P01) exactly once. */
+async function query<Row extends QueryResultRow>(
+  pool: Pool,
+  sql: string,
+  params: readonly unknown[],
+): Promise<QueryResult<Row>> {
+  try {
+    return await pool.query<Row>(sql, params as unknown[]);
+  } catch (error) {
+    if (error instanceof DatabaseError && error.code === '40P01') {
+      return await pool.query<Row>(sql, params as unknown[]);
+    }
+    throw error;
+  }
+}
+
+/**
+ * One statement, one transaction: every landed row of the verse gets the same
+ * verse-level treasury values (spec §8.3).
+ */
+async function writeTreasury(
+  pool: Pool,
+  verseId: bigint,
+  assets: Record<string, string>,
+  usd: string,
+): Promise<boolean> {
+  const result = await query(
+    pool,
+    `UPDATE verse_metrics
+     SET treasury_assets = $2::jsonb,
+         treasury_usd = $3::numeric,
+         updated_at = now()
+     WHERE verse_id = $1::numeric`,
+    [verseId.toString(), JSON.stringify(assets), usd],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/**
+ * The verse's landed chain set, from its stored rows only (no Graph sibling
+ * query, mirroring the other lanes). A chain with a row but not in any
+ * landed_chain_ids still counts: that row exists and may hold the governor.
+ */
+function landedChains(rows: readonly BalanceRow[]): number[] {
+  const chains = new Set<number>();
+  for (const row of rows) {
+    chains.add(row.chain_id);
+    for (const chainId of row.landed_chain_ids) chains.add(chainId);
+  }
+  return [...chains].sort((a, b) => a - b);
+}
+
+/** Refresh candidates: verses that already hold a non-empty balance snapshot. */
+const REFRESH_PAGE_SQL = `
+  SELECT DISTINCT ON (verse_id) verse_id::text AS verse_id, treasury_assets
+  FROM verse_metrics
+  WHERE treasury_assets <> '{}'::jsonb
+    AND ($1::numeric IS NULL OR verse_id > $1::numeric)
+  ORDER BY verse_id
+  LIMIT $2`;
+
+export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
+  const log = deps.logger ?? defaultLogger;
+
+  return {
+    async refreshValuation() {
+      const prices = deps.prices();
+      let scanned = 0;
+      let written = 0;
+      const unpriced = new Set<TreasuryAssetSymbol>();
+      let cursor: string | null = null;
+
+      while (true) {
+        const page: QueryResult<RefreshRow> = await query<RefreshRow>(deps.pool, REFRESH_PAGE_SQL, [
+          cursor,
+          REFRESH_PAGE,
+        ]);
+        if (page.rows.length === 0) break;
+        for (const row of page.rows) {
+          scanned += 1;
+          const balances = parseTreasuryAssets(row.treasury_assets);
+          if (balances === null) {
+            // Corrupt snapshot: keep the previous USD value rather than
+            // over/under-state it from a value that already lost precision.
+            log.error({ verseId: row.verse_id }, 'treasury_assets is not a base-unit string map');
+            continue;
+          }
+          const valuation = treasuryUsdMicros(WHITELIST_SPECS, balances, prices);
+          for (const symbol of valuation.unpriced) unpriced.add(symbol);
+          try {
+            await query(
+              deps.pool,
+              `UPDATE verse_metrics SET treasury_usd = $2::numeric, updated_at = now()
+               WHERE verse_id = $1::numeric`,
+              [row.verse_id, formatUsdMicros(valuation.usdMicros)],
+            );
+            written += 1;
+          } catch (error) {
+            log.error({ verseId: row.verse_id, error: errorMessage(error) }, 'treasury revaluation failed');
+          }
+        }
+        cursor = page.rows[page.rows.length - 1]!.verse_id;
+        if (page.rows.length < REFRESH_PAGE) break;
+      }
+
+      return { scanned, written, unpricedAssets: [...unpriced] };
+    },
+
+    async syncBalances(verseId) {
+      const rows = await query<BalanceRow>(
+        deps.pool,
+        `SELECT chain_id, landed_chain_ids FROM verse_metrics
+         WHERE verse_id = $1::numeric ORDER BY chain_id`,
+        [verseId.toString()],
+      );
+      if (rows.rows.length === 0) {
+        return {
+          verseId: verseId.toString(),
+          treasuryChainId: null,
+          written: false,
+          failedTokens: [],
+        };
+      }
+
+      const candidates = landedChains(rows.rows).filter(
+        (chainId) => (deps.whitelist[chainId]?.length ?? 0) > 0,
+      );
+      let treasuryChainId: number | null = null;
+      let governor: Address | null = null;
+      for (const chainId of candidates) {
+        const resolved = await deps.governors.resolveGovernor(chainId, verseId);
+        if (resolved !== null) {
+          treasuryChainId = chainId;
+          governor = resolved;
+          break;
+        }
+      }
+
+      if (governor === null || treasuryChainId === null) {
+        // No governor yet: the verse has no treasury, which is a real zero
+        // (never a null and never a partial sum), and there is nothing to read.
+        const written = await writeTreasury(deps.pool, verseId, {}, formatUsdMicros(0n));
+        return {
+          verseId: verseId.toString(),
+          treasuryChainId: null,
+          written,
+          failedTokens: [],
+        };
+      }
+
+      const tokens = deps.whitelist[treasuryChainId] ?? [];
+      // The lane's ONE RPC call: all whitelisted tokens for this verse at once.
+      const reads = await deps.balances.readBalances(treasuryChainId, governor, tokens);
+
+      const assets: Record<string, string> = {};
+      const balances = new Map<string, bigint>();
+      const failedTokens: TreasuryAssetSymbol[] = [];
+      for (const token of tokens) {
+        const amount = reads.get(token.address.toLowerCase());
+        if (amount === undefined || amount === null) {
+          failedTokens.push(token.symbol);
+          continue;
+        }
+        if (amount > 0n) {
+          assets[token.symbol] = amount.toString();
+          balances.set(token.symbol, amount);
+        }
+      }
+
+      if (failedTokens.length > 0) {
+        // A failed read is not zero: keep the last complete snapshot and let
+        // the caller's dirty retry try again.
+        log.warn(
+          { verseId: verseId.toString(), chainId: treasuryChainId, failedTokens },
+          'treasury balance read incomplete; stored snapshot preserved',
+        );
+        return {
+          verseId: verseId.toString(),
+          treasuryChainId,
+          written: false,
+          failedTokens,
+        };
+      }
+
+      const valuation = treasuryUsdMicros(tokens, balances, deps.prices());
+      const written = await writeTreasury(
+        deps.pool,
+        verseId,
+        assets,
+        formatUsdMicros(valuation.usdMicros),
+      );
+      return {
+        verseId: verseId.toString(),
+        treasuryChainId,
+        written,
+        failedTokens: [],
+      };
+    },
+  };
+}
+
+/** Convenience entry point for the 20-minute worker timer (Task 11 wiring). */
+export function runTreasuryLane(deps: TreasuryLaneDeps): Promise<TreasuryRefreshResult> {
+  return createTreasuryLane(deps).refreshValuation();
+}
+
+// ---------------------------------------------------------------------------
+// viem implementation of the balance port
+// ---------------------------------------------------------------------------
+
+export type ViemTreasuryBalanceOptions = {
+  chains: ReadonlyArray<{ chainId: number; rpcUrl: string }>;
+};
+
+/** Build the lane's RPC port from viem public clients over per-chain HTTP RPC. */
+export function createViemTreasuryBalanceReader(
+  options: ViemTreasuryBalanceOptions,
+): TreasuryBalanceReader {
+  const clients = new Map<number, PublicClient>();
+  for (const { chainId, rpcUrl } of options.chains) {
+    clients.set(
+      chainId,
+      createPublicClient({
+        chain: defineChain({
+          id: chainId,
+          name: `outrun-${chainId}`,
+          nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+          rpcUrls: { default: { http: [rpcUrl] } },
+          contracts: { multicall3: { address: CANONICAL_MULTICALL3 } },
+        }),
+        transport: http(rpcUrl),
+      }),
+    );
+  }
+  const clientFor = (chainId: number): PublicClient => {
+    const client = clients.get(chainId);
+    if (client === undefined) throw new Error(`no RPC client configured for chain ${chainId}`);
+    return client;
+  };
+
+  return {
+    async readBalances(chainId, holder, tokens) {
+      const out = new Map<string, bigint | null>();
+      if (tokens.length === 0) return out;
+      // One multicall for the whole subset; per-token failures stay isolated.
+      const results = (await clientFor(chainId).multicall({
+        contracts: tokens.map((token) => ({
+          address: token.address,
+          abi: erc20Abi,
+          functionName: 'balanceOf',
+          args: [holder],
+        })),
+        allowFailure: true,
+      })) as unknown as Array<
+        { status: 'success'; result: bigint } | { status: 'failure'; result: null }
+      >;
+      tokens.forEach((token, index) => {
+        const entry = results[index]!;
+        out.set(
+          token.address.toLowerCase(),
+          entry.status === 'success' ? entry.result : null,
+        );
+      });
+      return out;
+    },
+  };
+}
