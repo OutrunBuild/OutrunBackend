@@ -13,9 +13,10 @@
 //   treasury-lane:     { unpricedAssets: { UETH: 2, ... }, checkedAt }
 import { pathToFileURL } from 'node:url';
 
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
 
 import { loadConfig, type Config } from './config.ts';
+import { createDatabasePool } from './db.ts';
 import { beatHeartbeat } from './ingest/watermark.ts';
 import type { TreasuryRefreshResult } from './lanes/treasury.ts';
 import { logger } from './logger.ts';
@@ -412,7 +413,7 @@ export function renderHealthReport(report: HealthReport): string {
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const pool = new Pool({ connectionString: config.databaseUrl });
+  const pool = createDatabasePool(config.databaseUrl);
   try {
     const report = await health({ pool, config });
     process.stdout.write(`${renderHealthReport(report)}\n`);

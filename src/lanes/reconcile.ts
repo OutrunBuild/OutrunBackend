@@ -29,16 +29,15 @@ import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 
 import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
+import { queryLong } from '../db.ts';
 import { RECONCILE_LANE_ID } from '../health.ts';
 import type { DirtyStore } from '../ingest/dirty.ts';
 import type { GraphReader, VerseRow } from '../ingest/graph.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
-import {
-  createRaiseAssetResolver,
-  type RaiseAssetResolver,
-} from '../metrics/treasury-assets.ts';
+import { createRaiseAssetResolver, type RaiseAssetResolver } from '../metrics/treasury-assets.ts';
+import { createPacer, createSharedWritePacer, type Pacer } from '../pacing.ts';
 import type { StructureLanePorts } from './structure.ts';
 import type { TreasuryGovernorReader } from './treasury.ts';
 
@@ -186,22 +185,6 @@ type PreviousState = {
 };
 
 type SupplyPageRow = { verse_id: string; local_supply: string | null };
-
-/** Same pacing discipline as the other lanes (spec §8.2): rows per second. */
-type Pacer = { pace(rows: number): Promise<void> };
-
-function createPacer(rowsPerSecond: number): Pacer {
-  const startedAt = Date.now();
-  let rows = 0;
-  return {
-    async pace(count: number) {
-      rows += count;
-      if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return;
-      const remaining = (rows * 1000) / rowsPerSecond - (Date.now() - startedAt);
-      if (remaining > 1) await new Promise((resolve) => setTimeout(resolve, remaining));
-    },
-  };
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -710,7 +693,9 @@ async function refreshSupplies(
   // and the query never needs a NULL-cursor OR branch.
   let cursor = '-1';
   while (true) {
-    const page: QueryResult<SupplyPageRow> = await query<SupplyPageRow>(
+    // The daily supply pass walks every sealed row; it is the second known
+    // long scan and gets the elevated per-query timeout.
+    const page: QueryResult<SupplyPageRow> = await queryLong<SupplyPageRow>(
       deps.pool,
       SUPPLY_PAGE_SQL,
       [chainId, cursor, SUPPLY_BATCH],
@@ -850,7 +835,9 @@ async function countChainRows(
   state: ChainReportState,
 ): Promise<number | null> {
   try {
-    const { rows } = await query<{ count: string }>(
+    // A full-table count is one of the two documented long scans: it runs
+    // under the elevated statement timeout instead of the 5 s pool default.
+    const { rows } = await queryLong<{ count: string }>(
       deps.pool,
       'SELECT count(*)::text AS count FROM verse_metrics WHERE chain_id = $1',
       [chainId],
@@ -896,7 +883,9 @@ async function reconcileChain(
     state.coverageDays = Math.ceil(rows / sampleSize);
   }
   const thresholdRead = await readThresholds(deps, log, chainId, raiseAssetOf, state);
-  const writePacer = createPacer(deps.config.writeRate);
+  // Writes share the process-wide budget; reads are a separate row count and
+  // must not consume the write allowance.
+  const writePacer = createSharedWritePacer(deps.config.writeRate);
   const readPacer = createPacer(deps.readRate ?? deps.config.writeRate);
 
   await repairMissingRows(deps, log, chainId, thresholdRead.thresholds, raiseAssetOf, writePacer, state);

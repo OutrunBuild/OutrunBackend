@@ -538,5 +538,8 @@ describe('backfill', () => {
     expect(() => parseBackfillArgs(['--limit=0'])).toThrow(/--limit/);
     expect(() => parseBackfillArgs(['--rate=-1'])).toThrow(/--rate/);
     expect(() => parseBackfillArgs(['--nope=1'])).toThrow(/unknown argument/);
+    // A limit below one Graph page can never advance the resumable cursor.
+    expect(() => parseBackfillArgs(['--limit=999'])).toThrow(/at least 1000/);
+    expect(parseBackfillArgs(['--limit=1000'])).toEqual({ limit: 1000 });
   });
 });

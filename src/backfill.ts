@@ -20,7 +20,7 @@ import type { Logger } from 'pino';
 
 import type { Config } from './config.ts';
 import { DIRTY_MAX_ATTEMPTS, type DirtyStore } from './ingest/dirty.ts';
-import type { GraphReader, VerseRow } from './ingest/graph.ts';
+import { GRAPH_PAGE_MAX, type GraphReader, type VerseRow } from './ingest/graph.ts';
 import type { StructureLanePorts } from './lanes/structure.ts';
 import {
   createTreasuryLane,
@@ -28,6 +28,7 @@ import {
   type TreasuryGovernorReader,
 } from './lanes/treasury.ts';
 import { logger } from './logger.ts';
+import { createSharedWritePacer } from './pacing.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from './metrics/derive.ts';
 import {
   buildWhitelist,
@@ -55,7 +56,11 @@ export type BackfillDeps = {
   };
   /** One chain per run; defaults to every configured chain. */
   chain?: number;
-  /** Rows this run may process per chain; absent = walk to the end. */
+  /**
+   * Rows this run may process per chain; absent = walk to the end. The CLI
+   * rejects values below one Graph page: a partially consumed page cannot move
+   * the cursor, so a smaller limit would re-read the same rows forever.
+   */
   limit?: number;
   /** Rows per second (spec §13 backfill default --rate); defaults to config.writeRate. */
   rate?: number;
@@ -96,20 +101,6 @@ async function query<Row extends QueryResultRow>(
     }
     throw error;
   }
-}
-
-/** Spreads writes over the run: `rowsPerSecond` rows per second. */
-function createPacer(rowsPerSecond: number): { pace(rows: number): Promise<void> } {
-  const startedAt = Date.now();
-  let rows = 0;
-  return {
-    async pace(count: number) {
-      rows += count;
-      if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return;
-      const remaining = (rows * 1000) / rowsPerSecond - (Date.now() - startedAt);
-      if (remaining > 1) await new Promise((resolve) => setTimeout(resolve, remaining));
-    },
-  };
 }
 
 function errorMessage(error: unknown): string {
@@ -274,7 +265,7 @@ async function backfillChain(
   whitelist: Record<number, readonly TreasuryAsset[]>,
   raiseAssetOf: RaiseAssetResolver,
 ): Promise<ChainBackfillResult> {
-  const pacer = createPacer(deps.rate ?? deps.config.writeRate);
+  const pacer = createSharedWritePacer(deps.rate ?? deps.config.writeRate);
   const treasuryLane = createTreasuryLane({
     pool: deps.pool,
     whitelist,
@@ -493,6 +484,15 @@ export function parseBackfillArgs(argv: readonly string[]): BackfillArgs {
     }
     const value = Number(raw);
     if (!Number.isSafeInteger(value)) throw new Error(`--${name} is too large: ${raw}`);
+    // The walk advances its cursor only after a FULLY consumed page. With
+    // limit < page size every run consumes a strict prefix of the same page,
+    // never advances, and re-processes those rows forever. Page size is
+    // GRAPH_PAGE_MAX, so smaller limits are rejected instead of looping.
+    if (name === 'limit' && value < GRAPH_PAGE_MAX) {
+      throw new Error(
+        `--limit must be at least ${String(GRAPH_PAGE_MAX)} (one Graph page); a smaller limit cannot advance the cursor`,
+      );
+    }
     out[name] = value;
   }
   return out;

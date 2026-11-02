@@ -4,15 +4,24 @@
 // same deployment manifest the rest of the service validates).
 import { createServer, type Server } from 'node:http';
 
+import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { isAddress } from 'viem';
 
+import {
+  DB_CONNECTION_TIMEOUT_MS,
+  DB_LONG_STATEMENT_TIMEOUT_MS,
+  DB_STATEMENT_TIMEOUT_MS,
+  createDatabasePool,
+  queryLong,
+} from '../src/db.ts';
 import {
   createGraphGovernorReader,
   laneChainOptions,
   readChainEntries,
 } from '../src/runtime.ts';
 
+const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 const CHAIN_A = 421614;
 const GOVERNOR = '0x00000000000000000000000000000000000000e0';
 const ZERO = '0x0000000000000000000000000000000000000000';
@@ -99,6 +108,43 @@ describe('runtime lane options', () => {
       expect(chain.uAssets).toHaveLength(3);
       for (const address of chain.uAssets) expect(isAddress(address)).toBe(true);
       expect(chain.rpcUrl.startsWith('https://')).toBe(true);
+    }
+  });
+});
+
+describe('database pool timeouts (spec §3.5)', () => {
+  it('pins statement_timeout and connectionTimeoutMillis on every pool', async () => {
+    const pool = createDatabasePool('postgres:///unused?host=/var/run/postgresql', 4);
+    try {
+      expect(DB_STATEMENT_TIMEOUT_MS).toBe(5_000);
+      expect(DB_CONNECTION_TIMEOUT_MS).toBe(1_000);
+      expect(pool.options.statement_timeout).toBe(DB_STATEMENT_TIMEOUT_MS);
+      expect(pool.options.connectionTimeoutMillis).toBe(DB_CONNECTION_TIMEOUT_MS);
+      expect(pool.options.max).toBe(4);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it('grants the elevated statement timeout only inside the long-query helper', async () => {
+    if (!databaseUrl) return;
+    const pool = new Pool({ connectionString: databaseUrl });
+    try {
+      const during = await queryLong<{ timeout: string }>(
+        pool,
+        `SELECT current_setting('statement_timeout') AS timeout`,
+        [],
+      );
+      // 120000 ms is rendered by Postgres as its canonical "2min" unit.
+      expect(DB_LONG_STATEMENT_TIMEOUT_MS).toBe(120_000);
+      expect(during.rows[0]?.timeout).toBe('2min');
+      // SET LOCAL is transaction-scoped: the pooled session reverts.
+      const after = await pool.query<{ timeout: string }>(
+        `SELECT current_setting('statement_timeout') AS timeout`,
+      );
+      expect(after.rows[0]?.timeout).toBe('0');
+    } finally {
+      await pool.end();
     }
   });
 });

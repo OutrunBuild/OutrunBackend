@@ -7,7 +7,7 @@
 // tests; production defaults to the family snapshot mapped onto every chain.
 import { readFileSync } from 'node:fs';
 
-import { Pool } from 'pg';
+import type { Pool } from 'pg';
 import { createPublicClient, defineChain, http, isAddress, type Address } from 'viem';
 
 import {
@@ -17,6 +17,7 @@ import {
   type Config,
   type Env,
 } from './config.ts';
+import { createDatabasePool } from './db.ts';
 import { createDirtyStore, type DirtyStore } from './ingest/dirty.ts';
 import { createGraphReader, type GraphReader } from './ingest/graph.ts';
 import { createWatermarkStore, type WatermarkStore } from './ingest/watermark.ts';
@@ -192,7 +193,7 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
   const config = loadConfig(env);
   const entries = readChainEntries();
   const laneChains = laneChainOptions(entries);
-  const pool = new Pool({ connectionString: config.databaseUrl, max: WORKER_POOL_MAX });
+  const pool = createDatabasePool(config.databaseUrl, WORKER_POOL_MAX);
 
   const launcher: Record<number, Address> = {};
   const uAssets: Record<number, readonly Address[]> = {};
