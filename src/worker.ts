@@ -13,8 +13,8 @@
 //     "indexer not ready" state that health reports, retrying with backoff;
 //   - the recompute server is mounted with Task 10's exact dependency shape.
 // The treasury lane's 20-minute pass consumes a cached Chainlink USD snapshot
-// (refreshed by the price lane, so the pass itself is zero RPC); the daily
-// reconcile lane belongs to Task 16 and is only a slot here.
+// (refreshed by the price lane, so the pass itself is zero RPC). The daily
+// reconcile lane is supplied by main() through the `reconcile` hook.
 import { pathToFileURL } from 'node:url';
 
 import { Client, type Pool } from 'pg';
@@ -31,6 +31,7 @@ import type { GraphReader } from './ingest/graph.ts';
 import type { WatermarkStore } from './ingest/watermark.ts';
 import { beatHeartbeat } from './ingest/watermark.ts';
 import { runPriceLane, type PriceGraphReader } from './lanes/price.ts';
+import { runReconcile } from './lanes/reconcile.ts';
 import { createRollupGraphReader, runRollupLane } from './lanes/rollup.ts';
 import { probeIndexerReadiness, runStructureLane, type StructureLanePorts } from './lanes/structure.ts';
 import {
@@ -107,9 +108,8 @@ export type WorkerDeps = {
   /** First readiness-retry delay; doubles to READINESS_RETRY_MAX_MS. */
   readinessRetryMs?: number;
   /**
-   * Task 16 hook: the reconcile lane has no implementation in this task. When a
-   * `runReconcile` function is supplied it is mounted on RECONCILE_LANE_MS;
-   * otherwise the slot stays empty and its status is all zeros.
+   * Daily reconcile lane (Task 16). main() supplies runReconcile; tests may
+   * inject a fake. Without it the slot stays empty and its status is all zeros.
    */
   reconcile?: () => Promise<unknown>;
   /** Recompute endpoint port; 0 = ephemeral (tests), false = do not mount. */
@@ -359,8 +359,8 @@ export function startWorker(deps: WorkerDeps): Worker {
         },
       },
     ];
-    // Task 16 owns the daily reconcile lane. Its slot is mounted only when the
-    // caller supplies runReconcile; no reconcile logic lives in this file.
+    // The daily reconcile lane is mounted when the caller supplies runReconcile
+    // (main() does); no reconcile logic lives in this file.
     if (deps.reconcile !== undefined) {
       specs.push({
         name: 'reconcile',
@@ -539,7 +539,22 @@ export function startWorker(deps: WorkerDeps): Worker {
 
 async function main(): Promise<void> {
   const runtime = createRuntime();
-  const worker = startWorker({ ...runtime, closePool: true });
+  const worker = startWorker({
+    ...runtime,
+    closePool: true,
+    // The daily reconcile lane reuses the structure lane's Graph reader/RPC
+    // ports and the treasury lane's governor resolver: no new external surface.
+    reconcile: () =>
+      runReconcile({
+        pool: runtime.pool,
+        config: runtime.config,
+        reader: runtime.structure.reader,
+        ports: runtime.structure.ports,
+        dirty: runtime.structure.dirty,
+        governors: runtime.treasury.governors,
+        logger: defaultLogger,
+      }),
+  });
 
   const shutdown = (signal: string): void => {
     defaultLogger.info({ signal }, 'shutting down worker');
