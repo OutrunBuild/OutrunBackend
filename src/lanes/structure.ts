@@ -232,7 +232,12 @@ const READINESS_QUERY = `query IndexerReadiness {
   verses(first: 1, orderBy: lastActivityAt, orderDirection: desc) { lastActivityAt }
 }`;
 
-async function probeIndexerReadiness(endpoint: string): Promise<string | null> {
+/**
+ * The indexer readiness probe, exported so the worker's startup self-check
+ * applies exactly the same rule as the lane (the lane re-checks at round start;
+ * the worker uses this to refuse to write at all until the indexer is ready).
+ */
+export async function probeIndexerReadiness(endpoint: string): Promise<string | null> {
   let response: Response;
   try {
     response = await fetch(endpoint, {

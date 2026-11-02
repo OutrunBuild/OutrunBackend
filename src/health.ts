@@ -264,6 +264,10 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
       };
     }
     const ts = BigInt(row.last_activity_ts);
+    // Relative lag: a chain whose watermark trails the newest configured chain
+    // by more than the window has not ingested the same activity. An idle chain
+    // (no new verses for a long time) can look lagging this way — the signal is
+    // deliberately conservative; watermarkAgeSeconds carries the raw age.
     const lagging = maxTs > 0n && maxTs - ts > BigInt(lagSeconds);
     if (lagging) laggingChains.push(chainId);
     return {
