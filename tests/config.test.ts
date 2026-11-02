@@ -43,6 +43,7 @@ describe('loadConfig', () => {
     expect(config.searchMaxPages).toBe(20);
     expect(config.recomputePort).toBe(4176);
     expect(config.treasuryRevalueThresholdBps).toBe(300);
+    expect(config.treasuryTargetCycleSeconds).toBe(3600);
     expect(config.reconcileCoverageDays).toBe(30);
     expect(config.subgraphUrls).toEqual({
       421614: fullEnv.SUBGRAPH_URL_421614,
@@ -108,6 +109,7 @@ describe('loadConfig', () => {
       SEARCH_MAX_PAGES: '5',
       RECOMPUTE_PORT: '4180',
       TREASURY_REVALUE_THRESHOLD_BPS: '250',
+      TREASURY_TARGET_CYCLE_SECONDS: '7200',
       RECONCILE_COVERAGE_DAYS: '7',
     });
 
@@ -116,6 +118,7 @@ describe('loadConfig', () => {
     expect(config.searchMaxPages).toBe(5);
     expect(config.recomputePort).toBe(4180);
     expect(config.treasuryRevalueThresholdBps).toBe(250);
+    expect(config.treasuryTargetCycleSeconds).toBe(7200);
     expect(config.reconcileCoverageDays).toBe(7);
   });
 
@@ -124,6 +127,14 @@ describe('loadConfig', () => {
       expect(() => loadConfig({ ...fullEnv, RECONCILE_COVERAGE_DAYS: value })).toThrow(
         ConfigError,
       );
+    }
+  });
+
+  it('rejects a non-positive treasury target cycle at load', () => {
+    for (const value of ['0', '-3600']) {
+      expect(() =>
+        loadConfig({ ...fullEnv, TREASURY_TARGET_CYCLE_SECONDS: value }),
+      ).toThrow(ConfigError);
     }
   });
 

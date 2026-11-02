@@ -228,8 +228,35 @@ describe('health report', () => {
       intervalMs: 50 * 60_000,
       lastDurationMs: 25 * 60_000,
       freshnessSeconds: expect.any(Number),
+      targetCycleSeconds: null,
+      measuredCycleSeconds: null,
+      budgetPerSecond: null,
+      cursor: null,
     });
     expect(report.treasury.freshnessSeconds).toBeLessThan(60);
+  });
+
+  it('reports the treasury rolling cycle, budget, and cursor', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    await recordTreasurySummary(pool, {
+      unpricedAssets: {},
+      targetCycleSeconds: 3600,
+      budgetPerSecond: 278,
+      measuredCycleSeconds: 3598,
+      cursor: '1001',
+    });
+
+    const report = await health({ pool, config });
+    expect(report.treasury).toMatchObject({
+      targetCycleSeconds: 3600,
+      budgetPerSecond: 278,
+      measuredCycleSeconds: 3598,
+      cursor: '1001',
+    });
   });
 
   it('reports an unknown readiness when no worker ever recorded one', async () => {
@@ -239,6 +266,10 @@ describe('health report', () => {
       intervalMs: null,
       lastDurationMs: null,
       freshnessSeconds: null,
+      targetCycleSeconds: null,
+      measuredCycleSeconds: null,
+      budgetPerSecond: null,
+      cursor: null,
     });
     expect(report.heartbeat.stale).toBe(true);
     expect(report.ok).toBe(false);

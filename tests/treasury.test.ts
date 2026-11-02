@@ -32,6 +32,7 @@ import {
 } from '../src/metrics/treasury-assets.ts';
 import {
   createTreasuryLane,
+  treasuryBudgetPerSecond,
   type TreasuryBalanceReader,
   type TreasuryGovernorReader,
 } from '../src/lanes/treasury.ts';
@@ -566,8 +567,19 @@ describe('treasury lane', () => {
         if (text.includes('count(*)::text AS rows FROM verse_totals')) {
           return { rows: [{ rows: '3' }], rowCount: 1 };
         }
-        if (text.includes('AS candidates')) {
-          return { rows: [{ candidates: '3', unpriced: {} }], rowCount: 1 };
+        if (text.includes('AS window_rows')) {
+          return {
+            rows: [
+              {
+                window_rows: '3',
+                last_verse_id: '3',
+                has_more: false,
+                candidates: '3',
+                unpriced: {},
+              },
+            ],
+            rowCount: 1,
+          };
         }
         if (/UPDATE\s+verse_totals/i.test(text)) return { rows: [], rowCount: 2 };
         return { rows: [], rowCount: 0 };
@@ -603,12 +615,12 @@ describe('treasury lane', () => {
     expect(updates).toHaveLength(1);
     expect(updates[0]!.text).toMatch(/RETURNING 1/i);
     expect(updates[0]!.text).toMatch(
-      /abs\(v\.usd - t\.treasury_usd\) \* 10000 > t\.treasury_usd \* \$3::numeric/,
+      /abs\(v\.usd - t\.treasury_usd\) \* 10000 > t\.treasury_usd \* \$5::numeric/,
     );
     // No per-verse SELECT: the pass is one count, one window aggregate, and one
     // UPDATE (each windowed by LIMIT, never one query per verse).
     expect(recorded.some((entry) => /WHERE\s+verse_id\s*=\s*\$1/i.test(entry.text))).toBe(false);
-    expect(recorded.filter((entry) => /verse_totals/i.test(entry.text))).toHaveLength(2);
+    expect(recorded.filter((entry) => /verse_totals/i.test(entry.text))).toHaveLength(3);
   });
 
   it('does not rewrite an unchanged UUSD-only value when the feed moves', async () => {
@@ -802,6 +814,73 @@ describe('treasury lane', () => {
     }
   });
 
+  it('derives the refresh budget from the row count and target cycle', () => {
+    // ceil(rows / targetSeconds), with a floor of 10 for small tables.
+    expect(treasuryBudgetPerSecond(10_000, 100)).toBe(100);
+    expect(treasuryBudgetPerSecond(1_000_000, 3600)).toBe(278);
+    expect(treasuryBudgetPerSecond(5, 3600)).toBe(10);
+    expect(treasuryBudgetPerSecond(0, 3600)).toBe(10);
+  });
+
+  it('rolls a 10k-row table exactly once per cycle at a constant rate', async () => {
+    const rows = 10_000;
+    const targetCycleSeconds = 100;
+    const budget = 100;
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       SELECT g, $1, 'locked' FROM generate_series(1, $2::int) AS g`,
+      [CHAIN_A, rows],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, treasury_assets)
+       SELECT g, 'UUSD', ARRAY[$1::int], '{"UETH":"1000000000000000000"}'::jsonb
+       FROM generate_series(1, $2::int) AS g`,
+      [CHAIN_A, rows],
+    );
+
+    // A fresh price vector every round defeats the unchanged-price skip; the
+    // stored usd is NULL, so every processed verse is written exactly once.
+    let round = 0;
+    const ports = createFakePorts();
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      targetCycleSeconds,
+      logger: silentLogger,
+    });
+    let writtenTotal = 0;
+      for (let index = 0; index < rows / budget; index += 1) {
+        round += 1;
+        const result = await lane.refreshValuation();
+        expect(result.budgetPerSecond).toBe(budget);
+        expect(result.measuredCycleSeconds).toBe(rows / budget);
+        expect(result.targetCycleSeconds).toBe(targetCycleSeconds);
+        expect(result.written).toBe(budget);
+        writtenTotal += result.written;
+        const expectedCursor = index === rows / budget - 1 ? '0' : String((index + 1) * budget + 1);
+        expect(result.cursor).toBe(expectedCursor);
+      }
+      expect(writtenTotal).toBe(rows);
+      const { rows: nullRows } = await pool.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
+      );
+      expect(nullRows[0]?.count).toBe('0');
+
+      const report = await health({
+        pool,
+        config: { chains: [CHAIN_A, CHAIN_B, CHAIN_C] },
+      });
+      expect(report.treasury).toMatchObject({
+        targetCycleSeconds,
+        budgetPerSecond: budget,
+        measuredCycleSeconds: rows / budget,
+        cursor: '0',
+      });
+  });
 });
 
 describe('treasury asset valuation', () => {

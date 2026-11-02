@@ -157,6 +157,14 @@ export type TreasuryState = {
   lastDurationMs: number | null;
   /** Age of the last treasury lane beat (a skipped pass still counts). */
   freshnessSeconds: number | null;
+  /** Target period for one full pass over verse_totals, seconds. */
+  targetCycleSeconds: number | null;
+  /** ceil(rows / budgetPerSecond): the measured full-cycle period, seconds. */
+  measuredCycleSeconds: number | null;
+  /** Verses refreshed per second by the rolling window. */
+  budgetPerSecond: number | null;
+  /** Decimal string of the rotation cursor (0 = wrapped to the start). */
+  cursor: string | null;
 };
 
 type HeartbeatRow = { id: string; beat_at: Date; note: string | null; age_seconds: string | number };
@@ -198,6 +206,10 @@ export type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'>
       | 'priceHash'
       | 'intervalMs'
       | 'lastDurationMs'
+      | 'targetCycleSeconds'
+      | 'budgetPerSecond'
+      | 'measuredCycleSeconds'
+      | 'cursor'
     >
   >;
 
@@ -220,6 +232,16 @@ export async function recordTreasurySummary(
       ...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
       ...(result.intervalMs === undefined ? {} : { intervalMs: result.intervalMs }),
       ...(result.lastDurationMs === undefined ? {} : { lastDurationMs: result.lastDurationMs }),
+      ...(result.targetCycleSeconds === undefined
+        ? {}
+        : { targetCycleSeconds: result.targetCycleSeconds }),
+      ...(result.budgetPerSecond === undefined
+        ? {}
+        : { budgetPerSecond: result.budgetPerSecond }),
+      ...(result.measuredCycleSeconds === undefined
+        ? {}
+        : { measuredCycleSeconds: result.measuredCycleSeconds }),
+      ...(result.cursor === undefined ? {} : { cursor: result.cursor }),
       checkedAt: new Date().toISOString(),
     }),
   });
@@ -316,13 +338,25 @@ type ParsedTreasuryNote = {
   unpricedAssets: Partial<Record<TreasurySymbol, number>>;
   intervalMs: number | null;
   lastDurationMs: number | null;
+  targetCycleSeconds: number | null;
+  measuredCycleSeconds: number | null;
+  budgetPerSecond: number | null;
+  cursor: string | null;
 };
+
+function decimalCursor(value: unknown): string | null {
+  return typeof value === 'string' && /^\d+$/.test(value) ? value : null;
+}
 
 function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
   const empty: ParsedTreasuryNote = {
     unpricedAssets: {},
     intervalMs: null,
     lastDurationMs: null,
+    targetCycleSeconds: null,
+    measuredCycleSeconds: null,
+    budgetPerSecond: null,
+    cursor: null,
   };
   if (note === null) return empty;
   try {
@@ -342,6 +376,10 @@ function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
       unpricedAssets,
       intervalMs: nullableCount(record.intervalMs),
       lastDurationMs: nullableCount(record.lastDurationMs),
+      targetCycleSeconds: nullableCount(record.targetCycleSeconds),
+      measuredCycleSeconds: nullableCount(record.measuredCycleSeconds),
+      budgetPerSecond: nullableCount(record.budgetPerSecond),
+      cursor: decimalCursor(record.cursor),
     };
   } catch {
     return empty;
@@ -394,6 +432,10 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     intervalMs: treasuryNote.intervalMs,
     lastDurationMs: treasuryNote.lastDurationMs,
     freshnessSeconds: treasuryRow === undefined ? null : Number(treasuryRow.age_seconds),
+    targetCycleSeconds: treasuryNote.targetCycleSeconds,
+    measuredCycleSeconds: treasuryNote.measuredCycleSeconds,
+    budgetPerSecond: treasuryNote.budgetPerSecond,
+    cursor: treasuryNote.cursor,
   };
 
   const syncRows = await deps.pool.query<SyncStateRow>(

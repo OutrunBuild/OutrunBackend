@@ -338,6 +338,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       governors: deps.treasury.governors,
       prices: deps.treasury.prices,
       thresholdBps: deps.config.treasuryRevalueThresholdBps,
+      targetCycleSeconds: deps.config.treasuryTargetCycleSeconds,
       // The adaptive interval is reported against the interval this worker
       // actually schedules, not the lane's built-in 20-minute fallback.
       intervalMs: treasuryIntervalMs,

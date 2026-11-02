@@ -6,8 +6,11 @@
 // multicall per verse against the whitelisted tokens held by that verse's
 // governor). Each statement touches exactly one row per verse.
 //
-// The pass revalues every stored verse snapshot in one SQL aggregate + one
-// UPDATE, then the next price change repeats it.
+// The pass is a rolling window, not a full-table scan: each round reads a
+// contiguous verse_id range after a persisted cursor, sized as
+// budget-per-second × round-seconds with budget = ceil(rows / targetCycle).
+// One full cycle therefore covers every verse once at a constant rate, whatever
+// the table size; the cursor lives in the lane's heartbeat note.
 //
 // treasury_assets stores base-unit integer strings, e.g. {"USDC":"123"}.
 // USD math is BigInt end to end; no value passes through Number.
@@ -39,6 +42,10 @@ const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 const DEFAULT_TREASURY_INTERVAL_MS = 20 * 60_000;
 /** 300 bps = 3%: smaller relative moves do not justify a new row version. */
 const DEFAULT_REVALUE_THRESHOLD_BPS = 300;
+/** One full pass over the table per hour by default. */
+const DEFAULT_TARGET_CYCLE_SECONDS = 3600;
+/** Floor for the per-second budget: small tables still get a workable window. */
+const MIN_BUDGET_PER_SECOND = 10;
 
 // ---------------------------------------------------------------------------
 // Ports: the only RPC read (balances) + governor resolution (subgraph)
@@ -79,6 +86,13 @@ export type TreasuryLaneDeps = {
   thresholdBps?: number;
   /** Configured lane cadence; the reported effective interval is never below it. */
   intervalMs?: number;
+  /** Target period for one full table pass, seconds (default 3600). */
+  targetCycleSeconds?: number;
+  /**
+   * Seconds one round is sized to cover (defaults to intervalMs rounded down
+   * to whole seconds, at least 1). The window is budgetPerSecond × this.
+   */
+  roundSeconds?: number;
   /** Clock seam for the pass-duration measurement (milliseconds). */
   now?: () => number;
   logger?: Logger;
@@ -95,7 +109,7 @@ export type TreasurySyncResult = {
 };
 
 export type TreasuryRefreshResult = {
-  /** Verses with a stored (non-empty) snapshot. */
+  /** Verses in this round's window with a stored (non-empty) snapshot. */
   candidates: number;
   written: number;
   /** Candidates whose revaluation moved less than the threshold; no row version. */
@@ -117,12 +131,20 @@ export type TreasuryRefreshResult = {
   lastDurationMs: number;
   /** True when the pass examined no rows because the price vector was unchanged. */
   skipped?: boolean;
+  /** Target period for one full cycle, seconds. */
+  targetCycleSeconds: number;
+  /** Verses refreshed per second (ceil(rows / targetCycleSeconds), min 10). */
+  budgetPerSecond: number;
+  /** ceil(rows / budgetPerSecond): the measured full-cycle period, seconds. */
+  measuredCycleSeconds: number | null;
+  /** Decimal string of the rotation cursor after this pass (0 = wrapped). */
+  cursor: string;
 };
 
 export type TreasuryLane = {
   /** Event / first-row path: read the whitelist balances once, then revalue. */
   syncBalances(verseId: bigint): Promise<TreasurySyncResult>;
-  /** 20-minute pass: revalue every stored balance snapshot. Never calls RPC. */
+  /** 20-minute pass: revalue a rolling window of stored balances only. Never calls RPC. */
   refreshValuation(): Promise<TreasuryRefreshResult>;
 };
 
@@ -196,11 +218,26 @@ export function treasuryPriceHash(prices: TreasuryPriceSnapshot): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
+/**
+ * Verses refreshed per second so one full table pass takes the target cycle.
+ * The floor keeps small tables cheap; the result is exact for large tables
+ * (ceil, so the cycle is never longer than the target).
+ */
+export function treasuryBudgetPerSecond(rows: number, targetCycleSeconds: number): number {
+  const cycle = Math.max(1, Math.floor(targetCycleSeconds));
+  if (!Number.isFinite(rows) || rows <= 0) return MIN_BUDGET_PER_SECOND;
+  return Math.max(MIN_BUDGET_PER_SECOND, Math.ceil(rows / cycle));
+}
+
 type TreasuryLaneNote = {
   priceHash: string | null;
   intervalMs: number | null;
   lastDurationMs: number | null;
   unpricedAssets: Partial<Record<TreasurySymbol, number>>;
+  cursor: bigint | null;
+  targetCycleSeconds: number | null;
+  budgetPerSecond: number | null;
+  measuredCycleSeconds: number | null;
 };
 
 const EMPTY_NOTE: TreasuryLaneNote = {
@@ -208,10 +245,19 @@ const EMPTY_NOTE: TreasuryLaneNote = {
   intervalMs: null,
   lastDurationMs: null,
   unpricedAssets: {},
+  cursor: null,
+  targetCycleSeconds: null,
+  budgetPerSecond: null,
+  measuredCycleSeconds: null,
 };
 
 function optionalCount(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function optionalCursor(value: unknown): bigint | null {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return null;
+  return BigInt(value);
 }
 
 function parseLaneNote(note: string | null): TreasuryLaneNote {
@@ -236,6 +282,10 @@ function parseLaneNote(note: string | null): TreasuryLaneNote {
     intervalMs: optionalCount(record.intervalMs),
     lastDurationMs: optionalCount(record.lastDurationMs),
     unpricedAssets,
+    cursor: optionalCursor(record.cursor),
+    targetCycleSeconds: optionalCount(record.targetCycleSeconds),
+    budgetPerSecond: optionalCount(record.budgetPerSecond),
+    measuredCycleSeconds: optionalCount(record.measuredCycleSeconds),
   };
 }
 
@@ -302,7 +352,9 @@ function parseUnpricedAssets(value: unknown): Partial<Record<TreasurySymbol, num
 }
 
 /**
- * The valuation over every stored verse snapshot, as SQL. Every money value
+ * The valuation over one rolling window, as SQL. `page` is the cursor window
+ * plus one probe row so "window exhausted" is distinguishable from "exactly
+ * full"; only `window_page` (at most the budget) is valued. Every money value
  * is numeric: balances are base-unit integers, prices are the ×1e8 feed value,
  * and `div()` truncates each asset's contribution to whole micros before the
  * SUM — exactly the BigInt `(balance * price) / (10^decimals * 100)` per-asset
@@ -312,11 +364,21 @@ function parseUnpricedAssets(value: unknown): Partial<Record<TreasurySymbol, num
  * makes the whole verse NULL; it is never silently dropped from the sum.
  */
 const VALUATION_WINDOW_CTES = `
-  WITH candidate_verses AS (
-    SELECT t.verse_id, t.treasury_assets
-    FROM verse_totals t
-    WHERE t.treasury_assets <> '{}'::jsonb
-      AND EXISTS (SELECT 1 FROM verse_metrics m WHERE m.verse_id = t.verse_id)
+  WITH page AS (
+    SELECT verse_id, treasury_assets
+    FROM verse_totals
+    WHERE verse_id >= $3::numeric
+    ORDER BY verse_id
+    LIMIT ($4::bigint + 1)
+  ),
+  window_page AS (
+    SELECT verse_id, treasury_assets FROM page ORDER BY verse_id LIMIT $4::bigint
+  ),
+  candidate_verses AS (
+    SELECT w.verse_id, w.treasury_assets
+    FROM window_page w
+    WHERE w.treasury_assets <> '{}'::jsonb
+      AND EXISTS (SELECT 1 FROM verse_metrics m WHERE m.verse_id = w.verse_id)
   ),
   verse_rows AS (
     SELECT DISTINCT ON (m.verse_id) m.verse_id, m.chain_id, t.landed_chain_ids
@@ -395,11 +457,15 @@ const VALUATION_WINDOW_CTES = `
   )`;
 
 /**
- * Stats and the unpriced tally ride one cheap aggregate: `candidates` counts
- * verses with a stored snapshot.
+ * Window stats and the unpriced tally ride one cheap aggregate over the same
+ * window: `candidates` counts verses with a stored snapshot in the window, and
+ * `has_more` tells the caller whether the cursor advances or wraps.
  */
 const TREASURY_STATS_SQL = `${VALUATION_WINDOW_CTES}
   SELECT
+    (SELECT count(*)::text FROM window_page) AS window_rows,
+    (SELECT max(verse_id)::text FROM window_page) AS last_verse_id,
+    ((SELECT count(*) FROM page) > $4::bigint) AS has_more,
     (SELECT count(*)::text FROM candidate_verses) AS candidates,
     COALESCE((
       SELECT jsonb_object_agg(held.symbol, held.n)
@@ -414,7 +480,7 @@ const TREASURY_STATS_SQL = `${VALUATION_WINDOW_CTES}
     ), '{}'::jsonb) AS unpriced`;
 
 /**
- * The whole pass: value, threshold, and write in one UPDATE.
+ * The whole pass: value, threshold, and write in one UPDATE over the window.
  * A verse that already holds the exact value (including NULL) is not rewritten;
  * a NULL transition (unpriced asset appeared/disappeared) always is.
  */
@@ -443,7 +509,7 @@ const TREASURY_UPDATE_SQL = `${VALUATION_WINDOW_CTES},
         v.usd IS NOT NULL
         AND (
           t.treasury_usd IS NULL
-          OR abs(v.usd - t.treasury_usd) * 10000 > t.treasury_usd * $3::numeric
+          OR abs(v.usd - t.treasury_usd) * 10000 > t.treasury_usd * $5::numeric
         )
       )
     )
@@ -469,11 +535,19 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const log = deps.logger ?? defaultLogger;
   const thresholdBps = deps.thresholdBps ?? DEFAULT_REVALUE_THRESHOLD_BPS;
   const configuredIntervalMs = deps.intervalMs ?? DEFAULT_TREASURY_INTERVAL_MS;
+  const targetCycleSeconds = Math.max(
+    1,
+    Math.floor(deps.targetCycleSeconds ?? DEFAULT_TARGET_CYCLE_SECONDS),
+  );
+  const roundSeconds = Math.max(
+    1,
+    Math.floor(deps.roundSeconds ?? configuredIntervalMs / 1000),
+  );
   const now = deps.now ?? (() => Date.now());
 
   // The note is this lane's own state: the price hash decides whether the next
-  // pass scans at all, and the duration drives the effective interval health
-  // reports. A read/write failure
+  // pass scans at all, the cursor is the rolling window position, and the
+  // duration drives the effective interval health reports. A read/write failure
   // is logged and never blocks a pass.
   async function recordPass(result: TreasuryRefreshResult): Promise<void> {
     try {
@@ -490,6 +564,10 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           intervalMs: result.intervalMs,
           lastDurationMs: result.lastDurationMs,
           skipped: result.skipped === true,
+          targetCycleSeconds: result.targetCycleSeconds,
+          budgetPerSecond: result.budgetPerSecond,
+          measuredCycleSeconds: result.measuredCycleSeconds,
+          cursor: result.cursor,
           checkedAt: new Date().toISOString(),
         }),
       });
@@ -571,6 +649,10 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           intervalMs,
           lastDurationMs,
           skipped: true,
+          targetCycleSeconds,
+          budgetPerSecond: previous.budgetPerSecond ?? 0,
+          measuredCycleSeconds: previous.measuredCycleSeconds,
+          cursor: (previous.cursor ?? 0n).toString(),
         };
         await recordPass(skipped);
         return skipped;
@@ -579,13 +661,32 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       const pricesParam = pricesJson(prices);
       const whitelistParam = whitelistJson(deps.whitelist);
 
-      // One aggregate for the stats; the revaluation below is one UPDATE.
-      // Neither statement transfers per-verse rows to Node.
-      const stats = await queryLongOnce<{ candidates: string; unpriced: unknown }>(
+      // The budget is derived from the table size once per pass; the window is
+      // budget × round seconds, so the rate stays constant as rows grow.
+      const counted = await queryLongOnce<{ rows: string }>(
         deps.pool,
-        TREASURY_STATS_SQL,
-        [pricesParam, whitelistParam],
+        'SELECT count(*)::text AS rows FROM verse_totals',
+        [],
       );
+      const rows = Number(counted.rows[0]?.rows ?? 0);
+      const budgetPerSecond = treasuryBudgetPerSecond(rows, targetCycleSeconds);
+      const windowSize = Math.max(1, budgetPerSecond * roundSeconds);
+
+      const cursor = previous.cursor ?? 0n;
+      // One window aggregate for the stats; the revaluation below is one UPDATE.
+      // Neither statement transfers per-verse rows to Node.
+      const stats = await queryLongOnce<{
+        window_rows: string;
+        last_verse_id: string | null;
+        has_more: boolean;
+        candidates: string;
+        unpriced: unknown;
+      }>(deps.pool, TREASURY_STATS_SQL, [
+        pricesParam,
+        whitelistParam,
+        cursor.toString(),
+        windowSize.toString(),
+      ]);
       const statsRow = stats.rows[0];
       const candidates = Number(statsRow?.candidates ?? 0);
       const unpricedAssets = parseUnpricedAssets(statsRow?.unpriced);
@@ -594,12 +695,19 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       const update = await queryLongOnce(
         deps.pool,
         TREASURY_UPDATE_SQL,
-        [pricesParam, whitelistParam, thresholdBps],
+        [pricesParam, whitelistParam, cursor.toString(), windowSize.toString(), thresholdBps],
       );
       const written = update.rowCount ?? 0;
       // Same unit on both sides: candidates counts verses, written is the
       // UPDATE's rowCount, so the remainder is the stable/corrupt/NULL-skip.
       const skippedStable = Math.max(0, candidates - written);
+
+      const windowRows = Number(statsRow?.window_rows ?? 0);
+      const lastVerseId = statsRow?.last_verse_id ?? null;
+      const nextCursor =
+        statsRow?.has_more === true && windowRows > 0 && lastVerseId !== null
+          ? BigInt(lastVerseId) + 1n
+          : 0n;
 
       const durationMs = Math.max(0, now() - startedAt);
       const intervalMs = Math.max(configuredIntervalMs, durationMs * 2);
@@ -614,6 +722,11 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         priceHash,
         intervalMs,
         lastDurationMs: durationMs,
+        targetCycleSeconds,
+        budgetPerSecond,
+        measuredCycleSeconds:
+          rows > 0 && budgetPerSecond > 0 ? Math.ceil(rows / budgetPerSecond) : null,
+        cursor: nextCursor.toString(),
       };
       await recordPass(result);
       return result;

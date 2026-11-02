@@ -38,6 +38,8 @@ export type Config = {
   priceSnapshotTtlMs: number;
   /** Treasury revaluation skips writes within this relative change (basis points). */
   treasuryRevalueThresholdBps: number;
+  /** Target period for one full treasury refresh cycle (seconds). */
+  treasuryTargetCycleSeconds: number;
   /** Reconcile aims to verify the whole table once per this many rounds (days). */
   reconcileCoverageDays: number;
 };
@@ -105,6 +107,9 @@ const envSchema = z.object({
   PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
   // 300 bps = 3%: a revaluation inside this band keeps the stored row version.
   TREASURY_REVALUE_THRESHOLD_BPS: z.coerce.number().int().min(0).default(300),
+  // One full treasury cycle: the rolling pass derives its per-second write
+  // budget as ceil(rows / this), so the cycle stays constant as the table grows.
+  TREASURY_TARGET_CYCLE_SECONDS: z.coerce.number().int().positive().default(3600),
   // The daily sample size is max(100, ceil(rows / RECONCILE_COVERAGE_DAYS)).
   RECONCILE_COVERAGE_DAYS: z.coerce.number().int().positive().default(30),
 });
@@ -201,6 +206,7 @@ export function loadConfig(env: Env = process.env): Config {
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
     priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,
     treasuryRevalueThresholdBps: parsedEnv.data.TREASURY_REVALUE_THRESHOLD_BPS,
+    treasuryTargetCycleSeconds: parsedEnv.data.TREASURY_TARGET_CYCLE_SECONDS,
     reconcileCoverageDays: parsedEnv.data.RECONCILE_COVERAGE_DAYS,
   };
 }
