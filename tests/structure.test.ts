@@ -136,8 +136,9 @@ function keysetPage(dataset: FakeVerse[], variables: Record<string, unknown>): F
       .slice(0, first);
   }
   const since = BigInt(String(variables.since));
+  const afterId = String(variables.afterId ?? '');
   return dataset
-    .filter((row) => BigInt(row.lastActivityAt) >= since)
+    .filter((row) => BigInt(row.lastActivityAt) >= since && row.id > afterId)
     .sort(byKeyset)
     .slice(0, first);
 }
