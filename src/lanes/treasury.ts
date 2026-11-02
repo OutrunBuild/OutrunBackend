@@ -15,6 +15,7 @@ import type { Logger } from 'pino';
 import { createPublicClient, defineChain, erc20Abi, http, type Address, type PublicClient } from 'viem';
 
 import { TREASURY_LANE_ID } from '../health.ts';
+import { queryLong } from '../db.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
@@ -29,14 +30,12 @@ import {
   type TreasurySymbol,
 } from '../metrics/treasury-assets.ts';
 
-/** Spec §8.3: verse-level writes are sorted and keep batches at 500. */
-const REFRESH_PAGE = 500;
+/** Spec §8.3: verse-level writes stay sorted; the page is gone (one statement). */
 const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 /** Spec §8.1: the treasury lane ticks every 20 minutes. */
 const DEFAULT_TREASURY_INTERVAL_MS = 20 * 60_000;
 /** 50 bps = 0.5%: smaller relative moves do not justify a new row version. */
 const DEFAULT_REVALUE_THRESHOLD_BPS = 50;
-const MICROS_PER_USD = 1_000_000n;
 
 // ---------------------------------------------------------------------------
 // Ports: the only RPC read (balances) + governor resolution (subgraph)
@@ -131,14 +130,6 @@ type BalanceRow = {
   treasury_usd: string | null;
 };
 
-type RefreshRow = {
-  verse_id: string;
-  treasury_assets: unknown;
-  treasury_usd: string | null;
-  chain_id: number;
-  landed_chain_ids: number[];
-};
-
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);
 }
@@ -197,29 +188,6 @@ export function treasuryPriceHash(prices: TreasuryPriceSnapshot): string {
     })
     .join('|');
   return createHash('sha256').update(canonical).digest('hex');
-}
-
-/** numeric(38,6) text -> USD micros; null for an absent or unexpected value. */
-function parseUsdMicros(value: string | null): bigint | null {
-  if (value === null) return null;
-  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(value.trim());
-  if (match === null) return null;
-  const whole = BigInt(match[1]!);
-  const fraction = BigInt((match[2] ?? '').padEnd(6, '0'));
-  return whole * MICROS_PER_USD + fraction;
-}
-
-/**
- * Whether `next` may keep the stored row: exact equality always may, and any
- * move up to `thresholdBps` of the previous value counts as stable. A zero
- * previous value has no meaningful relative change, so it is only stable when
- * exactly equal.
- */
-function isStableValue(next: bigint, previous: bigint, thresholdBps: number): boolean {
-  if (next === previous) return true;
-  if (previous <= 0n || thresholdBps <= 0) return false;
-  const delta = next > previous ? next - previous : previous - next;
-  return delta * 10_000n <= previous * BigInt(thresholdBps);
 }
 
 type TreasuryLaneNote = {
@@ -292,21 +260,199 @@ function landedChains(rows: readonly BalanceRow[]): number[] {
   return [...chains].sort((a, b) => a - b);
 }
 
+/** Prices as JSON, BigInt rendered as decimal strings so no precision is lost. */
+function pricesJson(prices: TreasuryPriceSnapshot): string {
+  const out: Record<string, { ETH: string | null; BNB: string | null }> = {};
+  for (const [chainId, feeds] of Object.entries(prices)) {
+    out[chainId] = {
+      ETH: feeds?.ETH?.toString() ?? null,
+      BNB: feeds?.BNB?.toString() ?? null,
+    };
+  }
+  return JSON.stringify(out);
+}
+
+/** Per-chain whitelist facts the SQL valuation needs (decimals + price family). */
+function whitelistJson(whitelist: TreasuryLaneDeps['whitelist']): string {
+  const out: Record<string, Array<{ symbol: string; decimals: number | null; family: string }>> = {};
+  for (const [chainId, assets] of Object.entries(whitelist)) {
+    out[chainId] = (assets ?? []).map((asset) => ({
+      symbol: asset.symbol,
+      decimals: Number.isInteger(asset.decimals) ? asset.decimals : null,
+      family: asset.priceFamily,
+    }));
+  }
+  return JSON.stringify(out);
+}
+
+function parseUnpricedAssets(value: unknown): Partial<Record<TreasurySymbol, number>> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {};
+  const out: Partial<Record<TreasurySymbol, number>> = {};
+  for (const [symbol, count] of Object.entries(value)) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) continue;
+    out[symbol as TreasurySymbol] = count;
+  }
+  return out;
+}
+
 /**
- * Refresh candidates: verses that already hold a non-empty balance snapshot.
- * The stored snapshot is verse-level, so the revaluation context is the
- * verse's own landed chain set (row chain ids + landed_chain_ids); which chain
- * contributed a row never decides an asset's price — the asset's priceFamily
- * and the feed availability of that chain set do.
+ * The whole valuation as SQL. Every money value is numeric: balances are
+ * base-unit integers, prices are the ×1e8 feed value, and `div()` truncates
+ * each asset's contribution to whole micros before the SUM — exactly the
+ * BigInt `(balance * price) / (10^decimals * 100)` per-asset truncation in
+ * treasuryUsdMicros. Never float.
+ *
+ * A held (balance > 0) whitelisted asset whose family has no positive price
+ * makes the whole verse NULL; it is never silently dropped from the sum.
  */
-const REFRESH_PAGE_SQL = `
-  SELECT DISTINCT ON (verse_id) verse_id::text AS verse_id, treasury_assets,
-         treasury_usd::text AS treasury_usd, chain_id, landed_chain_ids
-  FROM verse_metrics
-  WHERE treasury_assets <> '{}'::jsonb
-    AND ($1::numeric IS NULL OR verse_id > $1::numeric)
-  ORDER BY verse_id, chain_id
-  LIMIT $2`;
+const VALUATION_CTES = `
+  WITH whitelist AS (
+    SELECT (chain.key)::int AS chain_id,
+           (entry.value ->> 'symbol') AS symbol,
+           (entry.value ->> 'decimals')::int AS decimals,
+           (entry.value ->> 'family') AS family
+    FROM jsonb_each($2::jsonb) AS chain(key, value)
+    CROSS JOIN LATERAL jsonb_array_elements(chain.value) AS entry(value)
+  ),
+  prices AS (
+    SELECT (chain.key)::int AS chain_id,
+           (chain.value ->> 'ETH')::numeric AS eth,
+           (chain.value ->> 'BNB')::numeric AS bnb
+    FROM jsonb_each($1::jsonb) AS chain(key, value)
+  ),
+  candidate_verses AS (
+    SELECT DISTINCT ON (verse_id) verse_id, chain_id, landed_chain_ids, treasury_assets
+    FROM verse_metrics
+    WHERE treasury_assets <> '{}'::jsonb
+    ORDER BY verse_id, chain_id
+  ),
+  verse_chains AS (
+    SELECT DISTINCT c.verse_id, landed.chain_id
+    FROM candidate_verses c
+    CROSS JOIN LATERAL unnest(ARRAY[c.chain_id] || c.landed_chain_ids) AS landed(chain_id)
+  ),
+  verse_assets AS (
+    SELECT DISTINCT vc.verse_id, w.symbol, w.decimals, w.family
+    FROM verse_chains vc
+    JOIN whitelist w ON w.chain_id = vc.chain_id
+  ),
+  symbol_prices AS (
+    SELECT va.verse_id, va.symbol, va.decimals,
+           CASE
+             WHEN va.family IN ('uusd', 'stable') THEN 100000000::numeric
+             WHEN va.decimals IS NULL THEN NULL
+             ELSE (
+               SELECT CASE WHEN va.family = 'native' THEN p.eth ELSE p.bnb END
+               FROM verse_chains vc
+               JOIN whitelist w2 ON w2.chain_id = vc.chain_id AND w2.symbol = va.symbol
+               JOIN prices p ON p.chain_id = vc.chain_id
+               WHERE vc.verse_id = va.verse_id
+                 AND COALESCE(CASE WHEN va.family = 'native' THEN p.eth ELSE p.bnb END, 0) > 0
+               ORDER BY vc.chain_id
+               LIMIT 1
+             )
+           END AS price8
+    FROM verse_assets va
+  ),
+  holdings AS (
+    SELECT c.verse_id, e.key AS symbol, (e.value #>> '{}') AS raw,
+           (jsonb_typeof(e.value) = 'string' AND (e.value #>> '{}') ~ '^[0-9]+$') AS valid
+    FROM candidate_verses c
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof(c.treasury_assets) = 'object'
+           THEN c.treasury_assets ELSE '{}'::jsonb END
+    ) AS e
+  ),
+  corrupt AS (
+    SELECT DISTINCT verse_id FROM holdings WHERE NOT valid
+    UNION
+    SELECT verse_id FROM candidate_verses WHERE jsonb_typeof(treasury_assets) <> 'object'
+  ),
+  valued AS (
+    SELECT h.verse_id,
+           SUM(div((h.raw)::numeric * sp.price8,
+                   power(10::numeric, sp.decimals) * 100)) AS usd_micros,
+           count(*) FILTER (
+             WHERE sp.price8 IS NULL OR sp.decimals IS NULL
+           ) AS unpriced
+    FROM holdings h
+    JOIN symbol_prices sp ON sp.verse_id = h.verse_id AND sp.symbol = h.symbol
+    WHERE h.valid AND (h.raw)::numeric > 0
+    GROUP BY h.verse_id
+  )`;
+
+/**
+ * Stats ride one cheap aggregate: `candidates` counts already-stored rows
+ * (the same unit as `written`, which is Postgres' rowCount), and the unpriced
+ * tally is the per-symbol number of verses holding an unpriceable asset.
+ */
+const TREASURY_STATS_SQL = `${VALUATION_CTES}
+  SELECT
+    (SELECT count(*)::text FROM verse_metrics WHERE treasury_assets <> '{}'::jsonb) AS candidates,
+    COALESCE((
+      SELECT jsonb_object_agg(held.symbol, held.n)
+      FROM (
+        SELECT h.symbol, count(*) AS n
+        FROM holdings h
+        JOIN symbol_prices sp ON sp.verse_id = h.verse_id AND sp.symbol = h.symbol
+        WHERE h.valid AND (h.raw)::numeric > 0
+          AND (sp.price8 IS NULL OR sp.decimals IS NULL)
+        GROUP BY h.symbol
+      ) AS held
+    ), '{}'::jsonb) AS unpriced`;
+
+/**
+ * The whole pass: value, threshold, and write in one UPDATE. The outer join is
+ * on verse_id, so every landed-chain row of the verse receives the same value.
+ * A verse that already holds the exact value (including NULL) is not rewritten;
+ * a NULL transition (unpriced asset appeared/disappeared) always is.
+ */
+const TREASURY_UPDATE_SQL = `${VALUATION_CTES},
+  valuation AS (
+    SELECT c.verse_id,
+           CASE
+             WHEN corrupt_verses.verse_id IS NOT NULL THEN NULL
+             WHEN COALESCE(v.unpriced, 0) > 0 THEN NULL
+             ELSE COALESCE(v.usd_micros, 0) / 1000000
+           END AS usd,
+           (corrupt_verses.verse_id IS NOT NULL) AS corrupt
+    FROM candidate_verses c
+    LEFT JOIN valued v ON v.verse_id = c.verse_id
+    LEFT JOIN corrupt corrupt_verses ON corrupt_verses.verse_id = c.verse_id
+  )
+  UPDATE verse_metrics m
+  SET treasury_usd = v.usd,
+      updated_at = now()
+  FROM valuation v
+  WHERE m.verse_id = v.verse_id
+    AND NOT v.corrupt
+    AND (
+      (v.usd IS NULL AND m.treasury_usd IS NOT NULL)
+      OR (
+        v.usd IS NOT NULL
+        AND (
+          m.treasury_usd IS NULL
+          OR abs(v.usd - m.treasury_usd) * 10000 > m.treasury_usd * $3::numeric
+        )
+      )
+    )
+  RETURNING 1`;
+
+/** Spec §8.3: retry a deadlock (40P01) exactly once on the long statements. */
+async function queryLongOnce<Row extends QueryResultRow>(
+  pool: Pool,
+  sql: string,
+  params: readonly unknown[],
+): Promise<QueryResult<Row>> {
+  try {
+    return await queryLong<Row>(pool, sql, params);
+  } catch (error) {
+    if (error instanceof DatabaseError && error.code === '40P01') {
+      return await queryLong<Row>(pool, sql, params);
+    }
+    throw error;
+  }
+}
 
 export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const log = deps.logger ?? defaultLogger;
@@ -380,7 +526,6 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       }
     }
   }
-  const catalogSpecs = [...catalog.values()];
 
   return {
     async refreshValuation() {
@@ -419,65 +564,30 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         return skipped;
       }
 
-      let candidates = 0;
-      let written = 0;
-      let skippedStable = 0;
-      const unpriced = new Map<TreasurySymbol, number>();
-      let cursor: string | null = null;
+      const pricesParam = pricesJson(prices);
+      const whitelistParam = whitelistJson(deps.whitelist);
 
-      while (true) {
-        const page: QueryResult<RefreshRow> = await query<RefreshRow>(deps.pool, REFRESH_PAGE_SQL, [
-          cursor,
-          REFRESH_PAGE,
-        ]);
-        if (page.rows.length === 0) break;
-        for (const row of page.rows) {
-          candidates += 1;
-          const balances = parseTreasuryAssets(row.treasury_assets);
-          if (balances === null) {
-            // Corrupt snapshot: keep the previous USD value rather than
-            // over/under-state it from a value that already lost precision.
-            log.error({ verseId: row.verse_id }, 'treasury_assets is not a base-unit string map');
-            continue;
-          }
-          const verseChains = [...new Set([row.chain_id, ...row.landed_chain_ids])].sort(
-            (a, b) => a - b,
-          );
-          // Whitelist discipline: an asset counts only if at least one of the
-          // verse's landed chains lists it (each chain counts its own subset).
-          const assets = catalogSpecs.filter((asset) =>
-            verseChains.some((chainId) =>
-              (deps.whitelist[chainId] ?? []).some((entry) => entry.symbol === asset.symbol),
-            ),
-          );
-          const priceOf = createTreasuryPriceResolver(verseChains, deps.whitelist, prices);
-          const valuation = treasuryUsdMicros(assets, balances, priceOf);
-          for (const symbol of valuation.unpriced) {
-            unpriced.set(symbol, (unpriced.get(symbol) ?? 0) + 1);
-          }
-          const stored = parseUsdMicros(row.treasury_usd);
-          if (stored !== null && isStableValue(valuation.usdMicros, stored, thresholdBps)) {
-            // A sub-threshold move is not worth a new row version: the stored
-            // value and updated_at stay as they are (spec: refreshed_at is a
-            // change marker, not a liveness marker).
-            skippedStable += 1;
-            continue;
-          }
-          try {
-            await query(
-              deps.pool,
-              `UPDATE verse_metrics SET treasury_usd = $2::numeric, updated_at = now()
-               WHERE verse_id = $1::numeric`,
-              [row.verse_id, formatUsdMicros(valuation.usdMicros)],
-            );
-            written += 1;
-          } catch (error) {
-            log.error({ verseId: row.verse_id, error: errorMessage(error) }, 'treasury revaluation failed');
-          }
-        }
-        cursor = page.rows[page.rows.length - 1]!.verse_id;
-        if (page.rows.length < REFRESH_PAGE) break;
-      }
+      // One cheap aggregate for the stats; the revaluation below is one UPDATE.
+      // Neither statement transfers per-verse rows to Node.
+      const stats = await queryLongOnce<{ candidates: string; unpriced: unknown }>(
+        deps.pool,
+        TREASURY_STATS_SQL,
+        [pricesParam, whitelistParam],
+      );
+      const candidates = Number(stats.rows[0]?.candidates ?? 0);
+      const unpricedAssets = parseUnpricedAssets(stats.rows[0]?.unpriced);
+
+      // Value + threshold + write all happen in Postgres. `written` is the
+      // actual row count (each landed-chain row of an updated verse).
+      const update = await queryLongOnce(
+        deps.pool,
+        TREASURY_UPDATE_SQL,
+        [pricesParam, whitelistParam, thresholdBps],
+      );
+      const written = update.rowCount ?? 0;
+      // Same row unit on both sides: candidates counts stored rows, written is
+      // the UPDATE's rowCount, so the remainder is the stable/corrupt/NULL-skip.
+      const skippedStable = Math.max(0, candidates - written);
 
       const durationMs = Math.max(0, now() - startedAt);
       const intervalMs = Math.max(configuredIntervalMs, durationMs * 2);
@@ -488,7 +598,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         skippedStable,
         skippedUnchangedPrices: false,
         durationMs,
-        unpricedAssets: Object.fromEntries(unpriced),
+        unpricedAssets,
         priceHash,
         intervalMs,
         lastDurationMs: durationMs,

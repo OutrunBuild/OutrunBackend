@@ -79,6 +79,9 @@ const USDC_ENTRY: TreasuryAssetEntry = {
 
 const silentLogger = pino({ enabled: false });
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
+// The valuation SQL is wide enough that Postgres' cost-based JIT adds ~0.7 s
+// per statement on a tiny test table. Disable JIT for the test sessions only.
+const poolConfig = { connectionString: databaseUrl, options: '-c jit=off' };
 
 // ---------------------------------------------------------------------------
 // Fake ports: balances (the only RPC surface) + governor resolution (Graph)
@@ -147,7 +150,7 @@ function setupWorld(
   chainWhitelist = subsetWhitelist,
   options: { now?: () => number; intervalMs?: number; thresholdBps?: number } = {},
 ): World {
-  const pool = new Pool({ connectionString: databaseUrl });
+  const pool = new Pool(poolConfig);
   const ports = createFakePorts();
   const lane = createTreasuryLane({
     pool,
@@ -216,7 +219,7 @@ describe('treasury lane', () => {
 
   beforeAll(async () => {
     if (!databaseUrl) return;
-    pool = new Pool({ connectionString: databaseUrl });
+    pool = new Pool(poolConfig);
     await runner({
       databaseUrl,
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
@@ -303,10 +306,12 @@ describe('treasury lane', () => {
       await seedRow(pool, { verseId: 13n, chainId: CHAIN_A, landed: [CHAIN_A] });
 
       const first = await world.lane.refreshValuation();
+      // candidates counts stored rows (9), written is the UPDATE's rowCount:
+      // verses 11/17 compute NULL and are already NULL, so they are not rewritten.
       expect(first).toMatchObject({
-        candidates: 6,
-        written: 6,
-        skippedStable: 0,
+        candidates: 9,
+        written: 7,
+        skippedStable: 2,
         skippedUnchangedPrices: false,
         unpricedAssets: { UETH: 1, UBNB: 1 },
       });
@@ -322,11 +327,12 @@ describe('treasury lane', () => {
       }
       expect((await treasuryRow(pool, 9n, CHAIN_B))?.treasury_usd).toBe('4000.000000');
       expect((await treasuryRow(pool, 9n, CHAIN_C))?.treasury_usd).toBe('4000.000000');
-      expect((await treasuryRow(pool, 11n, CHAIN_C))?.treasury_usd).toBe('0.000000');
+      // An unpriced held asset makes the whole verse NULL, never a partial sum.
+      expect((await treasuryRow(pool, 11n, CHAIN_C))?.treasury_usd).toBeNull();
       // C's subset excludes USDC: only the 10 UUSD count here.
       expect((await treasuryRow(pool, 15n, CHAIN_C))?.treasury_usd).toBe('10.000000');
-      // No BNB feed on C: the real balance is kept, the USD sum skips it.
-      expect((await treasuryRow(pool, 17n, CHAIN_C))?.treasury_usd).toBe('0.000000');
+      // No BNB feed on C: the real balance is kept, the verse value is NULL.
+      expect((await treasuryRow(pool, 17n, CHAIN_C))?.treasury_usd).toBeNull();
       expect((await treasuryRow(pool, 17n, CHAIN_C))?.treasury_assets).toEqual({
         UBNB: (1n * 10n ** 18n).toString(),
       });
@@ -341,12 +347,12 @@ describe('treasury lane', () => {
       // A new ETH price is the only input needed to move the USD scalar.
       priceTable[CHAIN_B] = { ETH: 3000n * USD_SCALE, BNB: null };
       const second = await world.lane.refreshValuation();
-      // Only verse 9's value moves >0.5%; the other five are stable and keep
-      // their stored row version (updated_at untouched).
+      // Only verse 9 moves >0.5% (two rows); 11/17 stay NULL and the rest keep
+      // their stored row version.
       expect(second).toMatchObject({
-        candidates: 6,
-        written: 1,
-        skippedStable: 5,
+        candidates: 9,
+        written: 2,
+        skippedStable: 7,
         skippedUnchangedPrices: false,
         unpricedAssets: { UETH: 1, UBNB: 1 },
       });
@@ -505,14 +511,15 @@ describe('treasury lane', () => {
       const refresh = await world.lane.refreshValuation();
       expect(refresh).toMatchObject({
         candidates: 1,
-        written: 0,
-        skippedStable: 1,
+        written: 1,
+        skippedStable: 0,
         unpricedAssets: { UBNB: 1 },
       });
       const afterRefresh = await treasuryRow(pool, 51n, CHAIN_C);
-      // The balance is a real onchain reading; only its price is missing.
+      // The balance is a real onchain reading; only its price is missing, so
+      // the verse value is NULL rather than a partial (zero) sum.
       expect(afterRefresh?.treasury_assets).toEqual({ UBNB: (10n ** 18n).toString() });
-      expect(afterRefresh?.treasury_usd).toBe('0.000000');
+      expect(afterRefresh?.treasury_usd).toBeNull();
       expect(world.ports.multicalls).toBe(1); // the refresh pass added no RPC
     } finally {
       await world.pool.end();
@@ -536,6 +543,131 @@ describe('treasury lane', () => {
       });
       expect((await treasuryRow(pool, 41n, CHAIN_A))?.treasury_usd).toBe('0.000000');
       expect(world.ports.multicalls).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('revalues and thresholds in one UPDATE with no per-row SELECT', async () => {
+    const recorded: Array<{ text: string; params: unknown[] }> = [];
+    const fakePool = {
+      async query(text: string, params: unknown[] = []) {
+        recorded.push({ text, params });
+        if (text.includes('service_heartbeat')) return { rows: [], rowCount: 0 };
+        if (text.includes('AS candidates')) {
+          return { rows: [{ candidates: '3', unpriced: {} }], rowCount: 1 };
+        }
+        if (/UPDATE\s+verse_metrics/i.test(text)) return { rows: [], rowCount: 2 };
+        return { rows: [], rowCount: 0 };
+      },
+      async connect() {
+        return {
+          query: (text: string, params?: unknown[]) => fakePool.query(text, params ?? []),
+          release() {},
+        };
+      },
+    };
+    const lane = createTreasuryLane({
+      pool: fakePool as unknown as Pool,
+      whitelist: subsetWhitelist,
+      balances: {
+        async readBalances() {
+          return new Map<string, bigint | null>();
+        },
+      },
+      governors: {
+        async resolveGovernor() {
+          return null;
+        },
+      },
+      prices: () => ({ [CHAIN_A]: { ETH: 2_500n * USD_SCALE, BNB: null } }),
+      logger: silentLogger,
+    });
+
+    const result = await lane.refreshValuation();
+    expect(result).toMatchObject({ candidates: 3, written: 2, skippedStable: 1 });
+
+    const updates = recorded.filter((entry) => /UPDATE\s+verse_metrics/i.test(entry.text));
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.text).toMatch(/RETURNING 1/i);
+    expect(updates[0]!.text).toMatch(
+      /abs\(v\.usd - m\.treasury_usd\) \* 10000 > m\.treasury_usd \* \$3::numeric/,
+    );
+    // The old implementation issued one SELECT ... LIMIT page per 500 verses.
+    // The new pass sends exactly two verse_metrics statements: one stats
+    // aggregate and one UPDATE, neither transferring per-verse rows.
+    expect(recorded.some((entry) => /LIMIT \$/i.test(entry.text))).toBe(false);
+    expect(recorded.some((entry) => /IS NULL OR verse_id >/i.test(entry.text))).toBe(false);
+    expect(recorded.filter((entry) => /verse_metrics/i.test(entry.text))).toHaveLength(2);
+  });
+
+  it('does not rewrite an unchanged UUSD-only value when the feed moves', async () => {
+    const priceTable: Record<number, TreasuryFeedPrices> = {
+      [CHAIN_A]: { ETH: 2_500n * USD_SCALE, BNB: null },
+    };
+    const world = setupWorld(priceTable);
+    try {
+      await seedRow(pool, {
+        verseId: 67n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UUSD: (100n * 10n ** 18n).toString() },
+      });
+      const first = await world.lane.refreshValuation();
+      expect(first).toMatchObject({ candidates: 1, written: 1 });
+      await pool.query(
+        `UPDATE verse_metrics SET updated_at = timestamptz '2020-01-01 00:00:00+00'
+         WHERE verse_id = '67'::numeric AND chain_id = $1`,
+        [CHAIN_A],
+      );
+      const before = await rowUpdatedAt(pool, 67n, CHAIN_A);
+
+      // A different feed vector forces a real pass; the UUSD value is exactly
+      // unchanged (par), so the row is not rewritten.
+      priceTable[CHAIN_A] = { ETH: 2_600n * USD_SCALE, BNB: null };
+      const second = await world.lane.refreshValuation();
+      expect(second).toMatchObject({
+        candidates: 1,
+        written: 0,
+        skippedStable: 1,
+        skippedUnchangedPrices: false,
+      });
+      expect((await treasuryRow(pool, 67n, CHAIN_A))?.treasury_usd).toBe('100.000000');
+      expect(await rowUpdatedAt(pool, 67n, CHAIN_A)).toBe(before);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('truncates fractional micros per asset exactly like treasuryUsdMicros', async () => {
+    // USDC has 6 decimals; priced by the native feed at $1.50, 3 base units
+    // are 4.5 micro-USD. BigInt division truncates to 4; numeric division in
+    // SQL must do the same (rounding would write 5).
+    const fractional = buildWhitelist(CHAIN_A, [{ ...USDC_ENTRY, priceFamily: 'native' }]);
+    const chainWhitelist = { [CHAIN_A]: fractional };
+    const prices: TreasuryPriceSnapshot = {
+      [CHAIN_A]: { ETH: 150_000_000n, BNB: null },
+    };
+    const world = setupWorld(prices, chainWhitelist);
+    try {
+      await seedRow(pool, {
+        verseId: 69n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { USDC: '3' },
+      });
+      const result = await world.lane.refreshValuation();
+      expect(result).toMatchObject({ candidates: 1, written: 1 });
+
+      const expected = formatUsdMicros(
+        treasuryUsdMicros(
+          fractional,
+          new Map([['USDC', 3n]]),
+          createTreasuryPriceResolver([CHAIN_A], chainWhitelist, prices),
+        ).usdMicros,
+      );
+      expect(expected).toBe('0.000004');
+      expect((await treasuryRow(pool, 69n, CHAIN_A))?.treasury_usd).toBe(expected);
     } finally {
       await world.pool.end();
     }
@@ -596,8 +728,8 @@ describe('treasury lane', () => {
       );
       const before = await rowUpdatedAt(pool, 63n, CHAIN_A);
 
-      // +40 bps: inside the default 50 bps band, so no row version is made.
-      priceTable[CHAIN_A] = { ETH: 10_040n * USD_SCALE, BNB: null };
+      // +30 bps: inside the default 50 bps band, so no row version is made.
+      priceTable[CHAIN_A] = { ETH: 10_030n * USD_SCALE, BNB: null };
       const stable = await world.lane.refreshValuation();
       expect(stable).toMatchObject({
         candidates: 1,
