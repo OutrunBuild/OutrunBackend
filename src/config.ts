@@ -21,6 +21,8 @@ export class ConfigError extends Error {
 export type Config = {
   databaseUrl: string;
   chains: number[];
+  /** Resolved subgraph endpoint per chain id (env SUBGRAPH_URL_<CHAINID> wins). */
+  subgraphUrls: Readonly<Record<number, string>>;
   priceLaneMs: number;
   writeRate: number;
   searchMaxPages: number;
@@ -75,6 +77,38 @@ function loadChainsFile(): { [chainId: string]: z.infer<typeof chainEntrySchema>
   return parsed.data.chains;
 }
 
+/**
+ * Resolve each chain's subgraph endpoint: the SUBGRAPH_URL_<CHAINID> env key
+ * overrides the config/chains.json placeholder (which ships empty by design).
+ * A chain with neither is a ConfigError — the ingest layer cannot start
+ * against an unspecified endpoint.
+ */
+function resolveSubgraphUrls(
+  env: Env,
+  chainsFile: { [chainId: string]: z.infer<typeof chainEntrySchema> },
+): { [chainId: number]: string } {
+  const issues: string[] = [];
+  const resolved: { [chainId: number]: string } = {};
+  for (const entry of Object.values(chainsFile)) {
+    const envKey = `SUBGRAPH_URL_${entry.chainId}`;
+    const candidate = (env[envKey] ?? '').trim() || entry.subgraphUrl.trim();
+    const parsedUrl = z.string().url().safeParse(candidate);
+    if (!parsedUrl.success) {
+      issues.push(
+        candidate.length === 0
+          ? `${envKey}: no subgraph endpoint configured (set the env key or fill config/chains.json subgraphUrl)`
+          : `${envKey}: not a valid URL`,
+      );
+      continue;
+    }
+    resolved[entry.chainId] = parsedUrl.data;
+  }
+  if (issues.length > 0) {
+    throw new ConfigError('subgraph endpoint resolution failed', issues);
+  }
+  return resolved;
+}
+
 /** Validate ENV + config/chains.json and return the effective configuration (pure w.r.t. env). */
 export function loadConfig(env: Env = process.env): Config {
   const parsedEnv = envSchema.safeParse(env);
@@ -85,11 +119,13 @@ export function loadConfig(env: Env = process.env): Config {
   const chains = Object.keys(chainsFile)
     .map(Number)
     .sort((a, b) => a - b);
+  const subgraphUrls = resolveSubgraphUrls(env, chainsFile);
 
   return {
     databaseUrl: parsedEnv.data.DATABASE_URL,
     recomputeToken: parsedEnv.data.RECOMPUTE_TOKEN,
     chains,
+    subgraphUrls,
     priceLaneMs: parsedEnv.data.PRICE_LANE_MS,
     writeRate: parsedEnv.data.WRITE_RATE,
     searchMaxPages: parsedEnv.data.SEARCH_MAX_PAGES,

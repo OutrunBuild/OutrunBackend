@@ -2,9 +2,22 @@ import { describe, expect, it } from 'vitest';
 
 import { ConfigError, loadConfig } from '../src/config.ts';
 
+function captureConfigError(load: () => unknown): ConfigError | null {
+  try {
+    load();
+    return null;
+  } catch (error) {
+    expect(error).toBeInstanceOf(ConfigError);
+    return error as ConfigError;
+  }
+}
+
 const fullEnv = {
   DATABASE_URL: 'postgres://outrun:outrun@localhost:5433/outrun',
   RECOMPUTE_TOKEN: 'recompute-token',
+  SUBGRAPH_URL_421614: 'https://api.thegraph.com/subgraphs/name/outrun-arb-sepolia',
+  SUBGRAPH_URL_84532: 'https://api.thegraph.com/subgraphs/name/outrun-base-sepolia',
+  SUBGRAPH_URL_11155111: 'https://api.thegraph.com/subgraphs/name/outrun-eth-sepolia',
 };
 
 describe('loadConfig', () => {
@@ -29,6 +42,45 @@ describe('loadConfig', () => {
     expect(config.writeRate).toBe(500);
     expect(config.searchMaxPages).toBe(20);
     expect(config.recomputePort).toBe(4176);
+    expect(config.subgraphUrls).toEqual({
+      421614: fullEnv.SUBGRAPH_URL_421614,
+      84532: fullEnv.SUBGRAPH_URL_84532,
+      11155111: fullEnv.SUBGRAPH_URL_11155111,
+    });
+  });
+
+  it('throws ConfigError listing every chain without a subgraph endpoint', () => {
+    // config/chains.json ships empty-string placeholders, so omitting the env
+    // keys must fail validation per chain.
+    const error = captureConfigError(() =>
+      loadConfig({
+        DATABASE_URL: fullEnv.DATABASE_URL,
+        RECOMPUTE_TOKEN: fullEnv.RECOMPUTE_TOKEN,
+      }),
+    );
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('SUBGRAPH_URL_421614');
+    expect(error?.message).toContain('SUBGRAPH_URL_84532');
+    expect(error?.message).toContain('SUBGRAPH_URL_11155111');
+  });
+
+  it('throws ConfigError when only some chains resolve endpoints', () => {
+    const error = captureConfigError(() =>
+      loadConfig({
+        ...fullEnv,
+        SUBGRAPH_URL_84532: '',
+      }),
+    );
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('SUBGRAPH_URL_84532');
+    expect(error?.message).not.toContain('SUBGRAPH_URL_421614');
+  });
+
+  it('rejects a subgraph endpoint that is not a URL', () => {
+    const error = captureConfigError(() =>
+      loadConfig({ ...fullEnv, SUBGRAPH_URL_11155111: 'not a url' }),
+    );
+    expect(error).toBeInstanceOf(ConfigError);
   });
 
   it('honors explicit environment overrides over the defaults', () => {
