@@ -13,7 +13,8 @@ import {
 const E18 = 10n ** 18n;
 
 // A realistic 18-decimal leg set: preorder is deliberately the largest leg so any
-// leakage into size / progress / genesis market cap fails the assertion loudly.
+// leakage into size / progress fails the assertion loudly; the genesis market cap
+// adds it unscaled, so its expectations below spell out the split explicitly.
 const legs: FundraisingLegs = {
   normal: 100n * E18,
   leverage: 40n * E18,
@@ -118,8 +119,25 @@ describe('marketValueUasset', () => {
 });
 
 describe('chainMarketCap', () => {
-  it('genesis chain contributes (normal + leverage) × 2 — preorder excluded', () => {
-    expect(chainMarketCap('genesis', legs, null)).toBe(280n * E18);
+  const noPreorder: FundraisingLegs = { normal: 20_000n * E18, leverage: 1_000n * E18, preorder: 0n };
+
+  it('genesis chain contributes 0.7 × (normal + leverage) — the pool bootstrap ratio', () => {
+    expect(chainMarketCap('genesis', noPreorder, null)).toBe(14_700n * E18); // 0.7 × 21,000
+  });
+
+  it('adds preorder unscaled on top of 0.7 × (normal + leverage)', () => {
+    const withPreorder: FundraisingLegs = { ...noPreorder, preorder: 5_000n * E18 };
+    expect(chainMarketCap('genesis', withPreorder, null)).toBe(19_700n * E18); // 14,700 + 5,000
+  });
+
+  it('floors after multiplying by 7, never rounds the ratio first', () => {
+    const tiny: FundraisingLegs = { normal: 3n, leverage: 0n, preorder: 0n };
+    expect(chainMarketCap('genesis', tiny, null)).toBe(2n); // 3 × 7 / 10 = 2.1 → 2
+  });
+
+  it('adds a preorder-only genesis chain as-is', () => {
+    const preorderOnly: FundraisingLegs = { normal: 0n, leverage: 0n, preorder: 123n };
+    expect(chainMarketCap('genesis', preorderOnly, null)).toBe(123n);
   });
 
   it('locked and unlocked chains contribute their marketValueUasset as-is', () => {
@@ -143,13 +161,13 @@ describe('sumMarketCap', () => {
   const lockedRow: ChainContributionRow = { stage: 'locked', legs, valueOrNull: 1_234_567_890n };
 
   it('sums a genesis chain and a locked chain correctly', () => {
-    // genesis (140 × 2 = 280 E18) + locked 1234567890
-    expect(sumMarketCap([genesisRow, lockedRow])).toBe(280n * E18 + 1_234_567_890n);
+    // genesis (140 × 7/10 = 98, plus 999 preorder = 1097 E18) + locked 1234567890
+    expect(sumMarketCap([genesisRow, lockedRow])).toBe(1_097n * E18 + 1_234_567_890n);
   });
 
   it('counts a mixed genesis + locked + refund verse with the refund chain at 0', () => {
     const refundRow: ChainContributionRow = { stage: 'refund', legs, valueOrNull: null };
-    expect(sumMarketCap([genesisRow, lockedRow, refundRow])).toBe(280n * E18 + 1_234_567_890n);
+    expect(sumMarketCap([genesisRow, lockedRow, refundRow])).toBe(1_097n * E18 + 1_234_567_890n);
   });
 
   it('returns null when any locked/unlocked chain value is missing', () => {

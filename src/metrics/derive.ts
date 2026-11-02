@@ -16,7 +16,9 @@ export type FundraisingLegs = {
   normal: bigint;
   /** Leveraged interest leg (leverage_interest). */
   leverage: bigint;
-  /** Preorder leg (preorder_raised) — its own display slot, never in size/progress/market cap. */
+  /** Preorder leg (preorder_raised) — its own display slot, never in size/progress;
+   *  the genesis market cap adds it unscaled because preorder settles into the same
+   *  pool at the same price. */
   preorder: bigint;
 };
 
@@ -41,7 +43,7 @@ const Q192 = Q96 * Q96; // 2^192, the fixed-point denominator of sqrtPriceX96²
 const PROGRESS_SCALE = 1_000_000n;
 
 /** Raised (cumulative funding) = normal + leverage. Preorder is its own slot and
- *  never enters size, progress, or market cap. */
+ *  never enters size or progress. */
 export function sizeOf(legs: FundraisingLegs): bigint {
   return legs.normal + legs.leverage;
 }
@@ -76,9 +78,19 @@ export function marketValueUasset(
 }
 
 /** One chain's contribution to the verse-wide market cap, by that chain's own stage:
- *  genesis = (normal + leverage) × 2; locked/unlocked = its marketValueUasset (null
- *  when the price/supply read is missing — the whole-verse sum must then be null);
- *  refund = 0. */
+ *  genesis = 0.7 × (normal + leverage) + preorder; locked/unlocked = its
+ *  marketValueUasset (null when the price/supply read is missing — the whole-verse
+ *  sum must then be null); refund = 0.
+ *
+ *  Genesis FDV comes from the pool bootstrap, not an estimate. At lock the main pool
+ *  is funded with `mainPoolUAssetBudget = totalGenesisFunds × 7 / 10` uAsset and
+ *  `mainPoolMemecoinBudget = mainPoolUAssetBudget × fundBasedAmount` memecoin
+ *  (MemeverseLiquidityImpl.sol:57,69-70), so the initial pool price is exactly
+ *  `fundBasedAmount` memecoin per uAsset (InitialPriceCalculator). The memecoin
+ *  supply behind that pool is `mainPoolMemecoinBudget / fundBasedAmount =
+ *  mainPoolUAssetBudget`, hence FDV = supply / fundBasedAmount = 0.7 ×
+ *  totalGenesisFunds when preorder is zero. Preorder settles into the same pool at
+ *  that same price (k unchanged), so it is added once, unscaled. */
 export function chainMarketCap(
   chainStage: ChainStage,
   legs: FundraisingLegs,
@@ -86,7 +98,7 @@ export function chainMarketCap(
 ): bigint | null {
   switch (chainStage) {
     case 'genesis':
-      return (legs.normal + legs.leverage) * 2n;
+      return ((legs.normal + legs.leverage) * 7n) / 10n + legs.preorder;
     case 'locked':
     case 'unlocked':
       return valueOrNull;

@@ -345,8 +345,8 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
       local_holders: 3,
     });
     expect(row?.created_at?.getTime()).toBe(1_700_000_100 * 1000 - 1_000_000);
-    // Genesis market cap = (normal + leverage) × 2, non-null on the first call.
-    expect(row?.market_cap_uasset).toBe((28n * E18).toString());
+    // Genesis market cap = 0.7 × (normal + leverage), non-null on the first call.
+    expect(row?.market_cap_uasset).toBe((9_800_000_000_000_000_000n).toString()); // 14e18 × 7/10
 
     // Targeted: the recompute path never walks the chain's change stream —
     // the timed structure lane owns that watermark.
@@ -482,7 +482,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(await next.json()).toEqual({ ok: true });
     expect(await metricsRow(world.pool, 8n)).toMatchObject({
       size_uasset: (3n * E18).toString(),
-      market_cap_uasset: (6n * E18).toString(),
+      market_cap_uasset: (2_100_000_000_000_000_000n).toString(), // 3e18 × 7/10
     });
 
     // The abandoned run (no cancellation signal in the lanes) settles
@@ -491,7 +491,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     const settled = await waitForRow(world.pool, 7n);
     expect(settled).toMatchObject({
       size_uasset: (10n * E18).toString(),
-      market_cap_uasset: (20n * E18).toString(),
+      market_cap_uasset: (7n * E18).toString(),
     });
   });
 

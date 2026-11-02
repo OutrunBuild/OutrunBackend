@@ -358,7 +358,7 @@ describe('price lane', () => {
     const world = await setupWorld();
     try {
       // Verse 7 landed on A+B+C: A and B locked with pools at price 4 (one on
-      // each token-order branch), C still genesis contributing (6+4) x 2.
+      // each token-order branch), C still genesis contributing 0.7 × (6+4).
       await seedVerse(pool, { verseId: 7n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], normal: 5n * E18, supply: 400n * E18 });
       await seedVerse(pool, { verseId: 7n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], leverage: 5n * E18, supply: 25n * E18 });
       await seedVerse(pool, { verseId: 7n, chainId: CHAIN_C, stage: 'genesis', landed: [CHAIN_A, CHAIN_B, CHAIN_C], normal: 6n * E18, leverage: 4n * E18 });
@@ -382,7 +382,7 @@ describe('price lane', () => {
       expect(result).toEqual({ scanned: 3, written: 2, staleKept: 0 }); // 7, 9, 99; 99 has no rows to write
 
       // The verse-level cap is identical on every landed row; per-chain columns differ.
-      const expectedCap = (220n * E18).toString(); // 100 + 100 + (6+4) x 2
+      const expectedCap = (207n * E18).toString(); // 100 + 100 + (6+4) × 7/10
       expect(await marketRow(pool, 7n, CHAIN_A)).toEqual({
         local_market_value_uasset: (100n * E18).toString(),
         chain_market_cap_uasset: (100n * E18).toString(),
@@ -395,7 +395,7 @@ describe('price lane', () => {
       });
       expect(await marketRow(pool, 7n, CHAIN_C)).toEqual({
         local_market_value_uasset: null, // genesis chain: no pool, no local price value
-        chain_market_cap_uasset: (20n * E18).toString(),
+        chain_market_cap_uasset: (7n * E18).toString(),
         market_cap_uasset: expectedCap,
       });
       // Three landed rows, one verse-level write: market_cap has one version.
@@ -685,7 +685,7 @@ describe('price lane', () => {
       const result = await world.run();
       expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
 
-      const expectedCap = (120n * E18).toString(); // A: 100, B: (6+4) x 2
+      const expectedCap = (107n * E18).toString(); // A: 100, B: (6+4) × 7/10
       expect(await marketRow(pool, 42n, CHAIN_A)).toEqual({
         local_market_value_uasset: (100n * E18).toString(),
         chain_market_cap_uasset: (100n * E18).toString(),
@@ -693,7 +693,7 @@ describe('price lane', () => {
       });
       expect(await marketRow(pool, 42n, CHAIN_B)).toEqual({
         local_market_value_uasset: null,
-        chain_market_cap_uasset: (20n * E18).toString(),
+        chain_market_cap_uasset: (7n * E18).toString(),
         market_cap_uasset: expectedCap,
       });
       expect(await updatedAtOf(pool, 42n, CHAIN_A)).not.toBe(OLD_UPDATED_AT);
