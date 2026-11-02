@@ -27,12 +27,14 @@ import type { PriceGraphReader } from '../src/lanes/price.ts';
 import type { StructureLanePorts } from '../src/lanes/structure.ts';
 import type { TreasuryGovernorReader } from '../src/lanes/treasury.ts';
 import {
+  DEFAULT_RECONCILE_COVERAGE_DAYS,
   DEFAULT_RECONCILE_SAMPLE_SIZE,
   RECONCILE_LANE_ID,
   RECONCILE_LANE_MS,
   RECONCILE_STALE_MS,
   ROTATION_SQL,
   SUPPLY_PAGE_SQL,
+  reconcileSampleSize,
   runReconcile,
   type ReconcileDeps,
   type ReconcileResult,
@@ -783,6 +785,59 @@ describe('reconcile lane', () => {
     }
   });
 
+  it('scales the sample with table size instead of a constant 100', () => {
+    expect(reconcileSampleSize(3_000, 100, 30)).toBe(100);
+    expect(reconcileSampleSize(300_000, 100, 30)).toBe(10_000);
+    // A non-positive floor still disables sampling (omni-only rounds).
+    expect(reconcileSampleSize(300_000, 0, 30)).toBe(0);
+  });
+
+  it('keeps the 100-row floor and the target coverage on a small table', async () => {
+    const world = await setupWorld([], { omniLimit: 0 });
+    try {
+      await pool.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids)
+         SELECT g, $1, 'genesis', 'UUSD', false, ARRAY[$1::int]
+         FROM generate_series(1, $2) AS g`,
+        [CHAIN_A, 3_000],
+      );
+
+      await world.run();
+
+      const note = await reconcileNote(pool);
+      const chain = note?.chains.find((entry) => entry.chainId === CHAIN_A);
+      expect(chain?.rows).toBe(3_000);
+      expect(chain?.sampled).toBe(100); // max(100, ceil(3000/30)) = 100
+      expect(chain?.coverageDays).toBe(30);
+      expect(note?.coverageDays).toBe(30);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('grows the sample to ceil(rows / coverageDays) on a large table', async () => {
+    const world = await setupWorld([], { omniLimit: 0 });
+    try {
+      await pool.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids)
+         SELECT g, $1, 'genesis', 'UUSD', false, ARRAY[$1::int]
+         FROM generate_series(1, $2) AS g`,
+        [CHAIN_A, 300_000],
+      );
+
+      await world.run();
+
+      const note = await reconcileNote(pool);
+      const chain = note?.chains.find((entry) => entry.chainId === CHAIN_A);
+      expect(chain?.rows).toBe(300_000);
+      // max(100, ceil(300000/30)) = 10000: a full cycle in 30 rounds, not 3000.
+      expect(chain?.sampled).toBe(10_000);
+      expect(chain?.coverageDays).toBe(30);
+    } finally {
+      await world.pool.end();
+    }
+  }, 120_000);
+
   it('re-reads totalSupply daily and updates local_supply for a dormant sealed verse', async () => {
     const graphRow = verse({
       chainId: CHAIN_A,
@@ -1252,6 +1307,7 @@ describe('reconcile lane', () => {
 
   it('keeps the defaults the brief pins', () => {
     expect(DEFAULT_RECONCILE_SAMPLE_SIZE).toBe(100);
+    expect(DEFAULT_RECONCILE_COVERAGE_DAYS).toBe(30);
     expect(RECONCILE_STALE_MS).toBe(7 * DAY_MS);
   });
 });

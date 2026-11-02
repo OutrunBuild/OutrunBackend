@@ -44,8 +44,10 @@ import type { TreasuryGovernorReader } from './treasury.ts';
 
 export { RECONCILE_LANE_ID };
 
-/** Spec §8.1: the daily lane samples 100 rows per chain. */
+/** Spec §8.1: the daily lane samples at least 100 rows per chain. */
 export const DEFAULT_RECONCILE_SAMPLE_SIZE = 100;
+/** Target whole-table verification period, in rounds/days. */
+export const DEFAULT_RECONCILE_COVERAGE_DAYS = 30;
 /** The cadence the worker mounts and the self-gate enforces. */
 export const RECONCILE_LANE_MS = 24 * 60 * 60_000;
 /** The old stale cutoff, now only used to label examined rows in the report. */
@@ -62,7 +64,10 @@ const MAX_REPORTED_MISMATCHES = 100;
 
 export type ReconcileDeps = {
   pool: Pool;
-  config: Pick<Config, 'chains' | 'treasuryWhitelist' | 'writeRate'>;
+  config: Pick<Config, 'chains' | 'treasuryWhitelist' | 'writeRate'> & {
+    /** Target days for one full-table cycle (defaults to 30). */
+    reconcileCoverageDays?: number;
+  };
   reader: GraphReader;
   /** The structure lane's RPC port (totalSupply + threshold reads). */
   ports: Pick<StructureLanePorts, 'readThresholds' | 'readTotalSupplies'>;
@@ -70,7 +75,11 @@ export type ReconcileDeps = {
   /** `Verse.governor` from the subgraph — decides whether a treasury exists. */
   governors: TreasuryGovernorReader;
   logger?: Logger;
-  /** Rows sampled per chain per round (default 100). */
+  /**
+   * Minimum rows sampled per chain per round (default 100). The effective
+   * sample grows to ceil(rows / coverageDays) so a large table still completes
+   * a full cycle on the target cadence.
+   */
   sampleSize?: number;
   /** Label threshold for the informational `stale` count (default 7 days). */
   staleAfterMs?: number;
@@ -850,11 +859,29 @@ async function countChainRows(
   }
 }
 
+/**
+ * Effective rows examined per chain per round. The floor keeps small tables
+ * cheap; for large tables the sample grows to ceil(rows / coverageDays) so a
+ * full cycle finishes on the target cadence instead of spanning years. A
+ * non-positive floor disables sampling (reconcile rounds that only run the
+ * omni-backfill channel).
+ */
+export function reconcileSampleSize(
+  rows: number,
+  floor: number,
+  coverageDays: number,
+): number {
+  if (floor <= 0) return floor;
+  if (!Number.isFinite(rows) || rows <= 0 || coverageDays <= 0) return floor;
+  return Math.max(floor, Math.ceil(rows / coverageDays));
+}
+
 async function reconcileChain(
   deps: ReconcileDeps,
   log: Logger,
   chainId: number,
   sampleSize: number,
+  coverageDays: number,
   staleAfterMs: number,
   omniLimit: number,
   cursor: { sample: bigint; omni: bigint },
@@ -880,8 +907,12 @@ async function reconcileChain(
   };
   const rows = await countChainRows(deps, log, chainId, state);
   state.rows = rows;
+  // Scale this chain's window with its row count. Counting first is what makes
+  // coverageDays the target instead of ceil(rows / constant).
+  let effectiveSampleSize = sampleSize;
   if (rows !== null && sampleSize > 0) {
-    state.coverageDays = Math.ceil(rows / sampleSize);
+    effectiveSampleSize = reconcileSampleSize(rows, sampleSize, coverageDays);
+    state.coverageDays = Math.ceil(rows / effectiveSampleSize);
   }
   const thresholdRead = await readThresholds(deps, log, chainId, raiseAssetOf, state);
   // Writes share the process-wide budget; reads are a separate row count and
@@ -902,7 +933,7 @@ async function reconcileChain(
       log,
       chainId,
       sampleCursor,
-      sampleSize,
+      effectiveSampleSize,
       staleAfterMs,
       state,
     );
@@ -952,6 +983,7 @@ async function reconcileChain(
 export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult> {
   const log = deps.logger ?? defaultLogger;
   const sampleSize = deps.sampleSize ?? DEFAULT_RECONCILE_SAMPLE_SIZE;
+  const coverageDays = deps.config.reconcileCoverageDays ?? DEFAULT_RECONCILE_COVERAGE_DAYS;
   const staleAfterMs = deps.staleAfterMs ?? RECONCILE_STALE_MS;
   const omniLimit = deps.omniLimit ?? DEFAULT_RECONCILE_OMNI_LIMIT;
   const runIntervalMs = deps.runIntervalMs ?? RECONCILE_LANE_MS;
@@ -976,6 +1008,7 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
         log,
         chainId,
         sampleSize,
+        coverageDays,
         staleAfterMs,
         omniLimit,
         cursor,

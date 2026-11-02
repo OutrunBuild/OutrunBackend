@@ -38,6 +38,8 @@ export type Config = {
   priceSnapshotTtlMs: number;
   /** Treasury revaluation skips writes within this relative change (basis points). */
   treasuryRevalueThresholdBps: number;
+  /** Reconcile aims to verify the whole table once per this many rounds (days). */
+  reconcileCoverageDays: number;
 };
 
 const hexAddress = z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'not a hex address');
@@ -103,6 +105,8 @@ const envSchema = z.object({
   PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
   // 50 bps = 0.5%: a revaluation inside this band keeps the stored row version.
   TREASURY_REVALUE_THRESHOLD_BPS: z.coerce.number().int().min(0).default(50),
+  // The daily sample size is max(100, ceil(rows / RECONCILE_COVERAGE_DAYS)).
+  RECONCILE_COVERAGE_DAYS: z.coerce.number().int().positive().default(30),
 });
 
 function issueLines(error: z.ZodError): string[] {
@@ -197,6 +201,7 @@ export function loadConfig(env: Env = process.env): Config {
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
     priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,
     treasuryRevalueThresholdBps: parsedEnv.data.TREASURY_REVALUE_THRESHOLD_BPS,
+    reconcileCoverageDays: parsedEnv.data.RECONCILE_COVERAGE_DAYS,
   };
 }
 

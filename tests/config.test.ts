@@ -43,6 +43,7 @@ describe('loadConfig', () => {
     expect(config.searchMaxPages).toBe(20);
     expect(config.recomputePort).toBe(4176);
     expect(config.treasuryRevalueThresholdBps).toBe(50);
+    expect(config.reconcileCoverageDays).toBe(30);
     expect(config.subgraphUrls).toEqual({
       421614: fullEnv.SUBGRAPH_URL_421614,
       84532: fullEnv.SUBGRAPH_URL_84532,
@@ -107,6 +108,7 @@ describe('loadConfig', () => {
       SEARCH_MAX_PAGES: '5',
       RECOMPUTE_PORT: '4180',
       TREASURY_REVALUE_THRESHOLD_BPS: '25',
+      RECONCILE_COVERAGE_DAYS: '7',
     });
 
     expect(config.priceLaneMs).toBe(300000);
@@ -114,6 +116,15 @@ describe('loadConfig', () => {
     expect(config.searchMaxPages).toBe(5);
     expect(config.recomputePort).toBe(4180);
     expect(config.treasuryRevalueThresholdBps).toBe(25);
+    expect(config.reconcileCoverageDays).toBe(7);
+  });
+
+  it('rejects a non-positive reconcile coverage window at load', () => {
+    for (const value of ['0', '-3']) {
+      expect(() => loadConfig({ ...fullEnv, RECONCILE_COVERAGE_DAYS: value })).toThrow(
+        ConfigError,
+      );
+    }
   });
 
   it('rejects a negative treasury revaluation threshold at load', () => {
