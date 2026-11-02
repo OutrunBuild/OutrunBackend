@@ -1,0 +1,108 @@
+// Metric derivation for verse_metrics: pure bigint functions, no I/O.
+// All fundraising legs are uAsset base-unit integers. Money-path math is BigInt
+// end to end — multiply first, one final integer division, never through Number
+// (sqrtPriceX96 carries ~160 bits; a double detour drops digits).
+/** A chain's own lifecycle stage (per-row; no cross-chain stage reduction). */
+export type ChainStage = 'genesis' | 'locked' | 'unlocked' | 'refund';
+
+/** Which side of the pool the memecoin occupies (v4 currency0/currency1); the
+ *  uAsset is the other side. */
+export type MemecoinTokenOrder = 'currency0' | 'currency1';
+
+/** The three fundraising legs, all uAsset base-unit integers (uAsset is assumed
+ *  18 decimals across chains, so legs and market values add up directly). */
+export type FundraisingLegs = {
+  /** Normal genesis leg (genesis_raised). */
+  normal: bigint;
+  /** Leveraged interest leg (leverage_interest). */
+  leverage: bigint;
+  /** Preorder leg (preorder_raised) — its own display slot, never in size/progress/market cap. */
+  preorder: bigint;
+};
+
+export type PoolTokenDecimals = {
+  uAssetDecimals: number;
+  memecoinDecimals: number;
+};
+
+/** One landed chain's inputs to the verse-wide market cap. */
+export type ChainContributionRow = {
+  stage: ChainStage;
+  legs: FundraisingLegs;
+  /** This chain's marketValueUasset; used by locked/unlocked rows, null = unresolvable. */
+  valueOrNull: bigint | null;
+};
+
+const Q96 = 1n << 96n;
+const Q192 = Q96 * Q96; // 2^192, the fixed-point denominator of sqrtPriceX96²
+
+// progress_sort persists as numeric(18,6): compute the percentage in integer space
+// scaled by 10^6, convert to Number exactly once at the end.
+const PROGRESS_SCALE = 1_000_000n;
+
+/** Raised (cumulative funding) = normal + leverage. Preorder is its own slot and
+ *  never enters size, progress, or market cap. */
+export function sizeOf(legs: FundraisingLegs): bigint {
+  return legs.normal + legs.leverage;
+}
+
+/** Genesis progress = max(normal, leverage) / threshold × 100, unclamped (>100 stays).
+ *  Threshold missing or ≤ 0 → null; a real zero (no raised funds) is 0, not null.
+ *  Truncates at 6 decimals via the single integer division. */
+export function progressOf(legs: FundraisingLegs, threshold: bigint | null): number | null {
+  if (threshold === null || threshold <= 0n) return null;
+  const peak = legs.normal >= legs.leverage ? legs.normal : legs.leverage;
+  const scaled = (peak * 100n * PROGRESS_SCALE) / threshold;
+  return Number(scaled) / 1_000_000;
+}
+
+/** Value in uAsset base units of `supplyBase` memecoin base units at a v4 pool price.
+ *  Raw price (token1 per token0) = (sqrtPriceX96 / 2^96)², so with the memecoin on
+ *  currency0: supply × sqrtPrice² × 10^decU ÷ (2^192 × 10^decM). With the memecoin on
+ *  currency1 the sqrtPrice quotes the memecoin side, so take the reciprocal — same
+ *  shape, still exactly one final integer division. */
+export function marketValueUasset(
+  supplyBase: bigint,
+  sqrtPriceX96: bigint,
+  tokenOrder: MemecoinTokenOrder,
+  decimals: PoolTokenDecimals,
+): bigint {
+  const uAssetPow = 10n ** BigInt(decimals.uAssetDecimals);
+  const memecoinPow = 10n ** BigInt(decimals.memecoinDecimals);
+  if (tokenOrder === 'currency0') {
+    return (supplyBase * sqrtPriceX96 * sqrtPriceX96 * uAssetPow) / (Q192 * memecoinPow);
+  }
+  return (supplyBase * Q192 * uAssetPow) / (sqrtPriceX96 * sqrtPriceX96 * memecoinPow);
+}
+
+/** One chain's contribution to the verse-wide market cap, by that chain's own stage:
+ *  genesis = (normal + leverage) × 2; locked/unlocked = its marketValueUasset (null
+ *  when the price/supply read is missing — the whole-verse sum must then be null);
+ *  refund = 0. */
+export function chainMarketCap(
+  chainStage: ChainStage,
+  legs: FundraisingLegs,
+  valueOrNull: bigint | null,
+): bigint | null {
+  switch (chainStage) {
+    case 'genesis':
+      return (legs.normal + legs.leverage) * 2n;
+    case 'locked':
+    case 'unlocked':
+      return valueOrNull;
+    case 'refund':
+      return 0n;
+  }
+}
+
+/** Σ per-chain contributions. A single unresolvable chain yields null — never a
+ *  partial sum (spec: 部分链缺失一律 null). */
+export function sumMarketCap(rows: readonly ChainContributionRow[]): bigint | null {
+  let sum = 0n;
+  for (const row of rows) {
+    const contribution = chainMarketCap(row.stage, row.legs, row.valueOrNull);
+    if (contribution === null) return null;
+    sum += contribution;
+  }
+  return sum;
+}
