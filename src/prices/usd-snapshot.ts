@@ -91,14 +91,18 @@ export type UsdSnapshotReader = {
   current(): UsdSnapshot;
 };
 
-/**
- * Normalize a Chainlink answer to the 8-decimal price unit. `answer <= 0` is
- * the aggregator's "invalid/uninitialized" convention (and a stale round can
- * report it too), so it reads as null — never as a zero price.
- */
-export function normalizeFeedAnswer(answer: bigint, decimals: number): bigint | null {
-  if (answer <= 0n) return null;
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > MAX_FEED_DECIMALS) return null;
+/** Why an otherwise-decoded answer is not a usable price. */
+type FeedAnswerRejection = 'non-positive' | 'invalid-decimals' | 'below-precision';
+
+type FeedAnswerEvaluation =
+  | { price: bigint; rejection: null }
+  | { price: null; rejection: FeedAnswerRejection };
+
+function evaluateFeedAnswer(answer: bigint, decimals: number): FeedAnswerEvaluation {
+  if (answer <= 0n) return { price: null, rejection: 'non-positive' };
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > MAX_FEED_DECIMALS) {
+    return { price: null, rejection: 'invalid-decimals' };
+  }
   const scaled =
     decimals === FEED_PRICE_DECIMALS
       ? answer
@@ -106,7 +110,16 @@ export function normalizeFeedAnswer(answer: bigint, decimals: number): bigint | 
         ? answer * 10n ** BigInt(FEED_PRICE_DECIMALS - decimals)
         : answer / 10n ** BigInt(decimals - FEED_PRICE_DECIMALS);
   // A price below the 8-decimal unit would truncate to a fake zero.
-  return scaled > 0n ? scaled : null;
+  return scaled > 0n ? { price: scaled, rejection: null } : { price: null, rejection: 'below-precision' };
+}
+
+/**
+ * Normalize a Chainlink answer to the 8-decimal price unit. `answer <= 0` is
+ * the aggregator's "invalid/uninitialized" convention (and a stale round can
+ * report it too), so it reads as null — never as a zero price.
+ */
+export function normalizeFeedAnswer(answer: bigint, decimals: number): bigint | null {
+  return evaluateFeedAnswer(answer, decimals).price;
 }
 
 /**
@@ -162,14 +175,20 @@ export function createUsdSnapshotReader(deps: UsdSnapshotDeps): UsdSnapshotReade
       );
       return null;
     }
-    const price = normalizeFeedAnswer(answer, feedDecimals);
-    if (price === null) {
+    const evaluation = evaluateFeedAnswer(answer, feedDecimals);
+    if (evaluation.price === null) {
+      const message =
+        evaluation.rejection === 'invalid-decimals'
+          ? 'native usd feed decimals are outside the Chainlink scale; the native family stays unpriced'
+          : evaluation.rejection === 'below-precision'
+            ? 'native usd feed answer is below the 8-decimal price unit; the native family stays unpriced'
+            : 'native usd feed answer is non-positive; the native family stays unpriced';
       log.warn(
-        { feed, answer: answer.toString() },
-        'native usd feed answer is non-positive; the native family stays unpriced',
+        { feed, answer: answer.toString(), decimals: feedDecimals, reason: evaluation.rejection },
+        message,
       );
     }
-    return price;
+    return evaluation.price;
   }
 
   return {

@@ -18,7 +18,15 @@ import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import type { Address } from 'viem';
+import {
+  createPublicClient,
+  custom,
+  defineChain,
+  encodeAbiParameters,
+  toFunctionSelector,
+  type Address,
+  type Hex,
+} from 'viem';
 
 import { loadConfig, type Config } from '../src/config.ts';
 import { health } from '../src/health.ts';
@@ -28,10 +36,22 @@ import { createWatermarkStore } from '../src/ingest/watermark.ts';
 import type { PriceGraphReader } from '../src/lanes/price.ts';
 import type { StructureLanePorts } from '../src/lanes/structure.ts';
 import type { TreasuryBalanceReader, TreasuryGovernorReader } from '../src/lanes/treasury.ts';
+import { USD_SCALE } from '../src/metrics/treasury-assets.ts';
+import {
+  createUsdSnapshotReader,
+  toTreasuryPriceSnapshot,
+  type UsdSnapshotReader,
+} from '../src/prices/usd-snapshot.ts';
 import { startWorker, WorkerBusyError, type WorkerDeps } from '../src/worker.ts';
 
 const CHAIN_A = 421614;
 const GOVERNOR = '0x00000000000000000000000000000000000000e0' as Address;
+const FEED_CHAIN = 11_155_111;
+const FEED = '0x694AA1769357215DE4FAC081bf1f309aDC325306' as Address;
+const DECIMALS_SELECTOR = toFunctionSelector('function decimals() view returns (uint8)');
+const ROUND_SELECTOR = toFunctionSelector(
+  'function latestRoundData() view returns (uint80, int256, uint256, uint256, uint80)',
+);
 const silentLogger = pino({ enabled: false });
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
@@ -123,6 +143,75 @@ function idleTreasury(): WorkerDeps['treasury'] {
     },
   };
   return { balances, governors, prices: () => ({}) };
+}
+
+type FakeFeed = {
+  reader: UsdSnapshotReader;
+  decimalsCalls: number;
+  roundCalls: number;
+};
+
+/**
+ * A real snapshot reader over a fake viem transport. Call counters prove the
+ * treasury pass never touches the feed; the optional delay exercises the
+ * startup race between the first price tick and the first treasury pass.
+ */
+function createFakeFeed(
+  options: { answer?: bigint; readDelayMs?: number; ttlMs?: number } = {},
+): FakeFeed {
+  const state: FakeFeed = {
+    reader: undefined as unknown as UsdSnapshotReader,
+    decimalsCalls: 0,
+    roundCalls: 0,
+  };
+  const answer = options.answer ?? 2_000n * USD_SCALE;
+  const readDelayMs = options.readDelayMs ?? 0;
+  const updatedAt = BigInt(Math.floor(Date.now() / 1_000) - 60);
+  const client = createPublicClient({
+    chain: defineChain({
+      id: FEED_CHAIN,
+      name: 'ethereum-sepolia',
+      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+      rpcUrls: { default: { http: ['http://127.0.0.1:1'] } },
+    }),
+    transport: custom(
+      {
+        async request({ method, params }) {
+          if (method !== 'eth_call') throw new Error(`unexpected method ${method}`);
+          if (readDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, readDelayMs));
+          const data = (params as [{ data: Hex }])[0].data;
+          const selector = data.slice(0, 10);
+          if (selector === DECIMALS_SELECTOR) {
+            state.decimalsCalls += 1;
+            return encodeAbiParameters([{ type: 'uint8' }], [8]);
+          }
+          if (selector === ROUND_SELECTOR) {
+            state.roundCalls += 1;
+            return encodeAbiParameters(
+              [
+                { type: 'uint80' },
+                { type: 'int256' },
+                { type: 'uint256' },
+                { type: 'uint256' },
+                { type: 'uint80' },
+              ],
+              [1n, answer, 0n, updatedAt, 1n],
+            );
+          }
+          throw new Error(`unexpected selector ${selector}`);
+        },
+      },
+      // No viem retries: the counter must reflect the reader's own reads.
+      { retryCount: 0 },
+    ),
+  });
+  state.reader = createUsdSnapshotReader({
+    client,
+    nativeUsdFeed: FEED,
+    ttlMs: options.ttlMs ?? 600_000,
+    logger: silentLogger,
+  });
+  return state;
 }
 
 type SlowPorts = {
@@ -370,6 +459,103 @@ describe('worker main loop', () => {
       // No ETH feed in the injected snapshot: the balance stays, USD excludes it.
       expect(report.unpricedTreasuryAssets).toEqual({ UETH: 1 });
       expect(report.unpricedTreasuryAssetTotal).toBe(1);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('primes the usd snapshot before lanes and keeps later treasury passes feed-free', async () => {
+    // TTL 0 makes every read() hit the feed, so the counters expose exactly who
+    // refreshed the cache: the startup prime and the price lane, never treasury.
+    const feed = createFakeFeed({ ttlMs: 0 });
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
+       VALUES ('5', $1, 'locked', 'UUSD', false, ARRAY[$1::int],
+               '{"UETH":"1000000000000000000"}'::jsonb)`,
+      [CHAIN_A],
+    );
+    const treasury: WorkerDeps['treasury'] = {
+      ...idleTreasury(),
+      prices: () => toTreasuryPriceSnapshot(feed.reader.current(), config.chains),
+    };
+    const worker = startWorker(
+      baseDeps({
+        usdSnapshot: feed.reader,
+        treasury,
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      // The prime ran before any tick, so the cache already carries the price.
+      expect(feed.reader.current().priceFamily.native).toBe(2_000n * USD_SCALE);
+      expect(feed.roundCalls).toBeGreaterThanOrEqual(1);
+
+      // One price-lane round refreshes the cache (decimals() stays cached).
+      await waitFor(() => worker.status().lanes.price.lastFinishedAt !== null);
+      const afterPriceTick = feed.roundCalls;
+      expect(afterPriceTick).toBe(2);
+      expect(feed.decimalsCalls).toBe(1);
+      expect(feed.reader.current().priceFamily.native).toBe(2_000n * USD_SCALE);
+
+      // Treasury rounds only read the cache: no additional feed RPC.
+      await waitFor(async () => {
+        const row = await pool.query<{ id: string }>(
+          `SELECT id FROM service_heartbeat WHERE id = 'treasury-lane'`,
+        );
+        return row.rows.length === 1;
+      });
+      await waitFor(() => worker.status().lanes.treasury.runs >= 2);
+      expect(feed.roundCalls).toBe(afterPriceTick);
+
+      const row = await pool.query<{ treasury_usd: string }>(
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_metrics
+         WHERE verse_id = '5'::numeric AND chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(row.rows[0]?.treasury_usd).toBe('2000.000000');
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('values the first treasury pass with UETH even when the feed read is slow', async () => {
+    // The prime must complete before lanes start: a slow feed cannot let the
+    // first treasury pass write an empty-snapshot (UETH-unpriced) total.
+    const feed = createFakeFeed({ readDelayMs: 150 });
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
+       VALUES ('7', $1, 'locked', 'UUSD', false, ARRAY[$1::int],
+               '{"UETH":"1000000000000000000"}'::jsonb)`,
+      [CHAIN_A],
+    );
+    const treasury: WorkerDeps['treasury'] = {
+      ...idleTreasury(),
+      prices: () => toTreasuryPriceSnapshot(feed.reader.current(), config.chains),
+    };
+    const worker = startWorker(
+      baseDeps({
+        usdSnapshot: feed.reader,
+        treasury,
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ id: string }>(
+          `SELECT id FROM service_heartbeat WHERE id = 'treasury-lane'`,
+        );
+        return row.rows.length === 1;
+      });
+      const row = await pool.query<{ treasury_usd: string }>(
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_metrics
+         WHERE verse_id = '7'::numeric AND chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(row.rows[0]?.treasury_usd).toBe('2000.000000');
     } finally {
       await worker.stop();
     }

@@ -392,6 +392,22 @@ export function startWorker(deps: WorkerDeps): Worker {
       log.info({ port: recomputePort }, 'recompute endpoint listening');
     }
 
+    // Prime the USD snapshot before any lane tick. Ticks start concurrently and
+    // the treasury tick may run first; without this await it would value the
+    // first pass against the empty snapshot and leave native assets unpriced
+    // until the next 20-minute round. The reader never throws, but an injected
+    // one may: a failed prime must not block startup.
+    if (deps.usdSnapshot !== undefined) {
+      try {
+        await deps.usdSnapshot.read();
+      } catch (error) {
+        log.warn(
+          { error: errorMessage(error) },
+          'usd snapshot prime failed; lanes start with the previous snapshot',
+        );
+      }
+    }
+
     const specs = buildLaneSpecs(treasuryWhitelist(deps.config));
     lanesRunning = true;
     beat();
