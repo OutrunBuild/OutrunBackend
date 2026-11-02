@@ -327,6 +327,7 @@ type ExistingVerseRow = {
 type SiblingLegRow = {
   verse_id: string;
   chain_id: number;
+  landed_chain_ids: number[];
   genesis_raised: string;
   leverage_interest: string;
   local_holders: number | null;
@@ -373,13 +374,15 @@ const UPSERT_VERSE_SQL = `
     unlocks_at = EXCLUDED.unlocks_at,
     updated_at = now()`;
 
-// Verse-level omni write: one statement covers every landed chain's row (the
-// value is a verse-level truth). Chain ids are uint32, so Number() is exact.
+// Verse-level omni write: the value is a verse-level truth, so one statement
+// covers EVERY stored row of the verse regardless of which chain's row carried
+// the changed landed set (spec §8.3: `WHERE verse_id = $1`). Chain ids are
+// uint32, so Number() is exact.
 const OMNI_COMPLETE_SQL = `
   UPDATE verse_metrics
   SET omni_raised = $2::numeric, omni_holders = $3, omni_complete = true,
       omni_as_of = to_timestamp($4::double precision), updated_at = now()
-  WHERE verse_id = $1::numeric AND chain_id = ANY($5)`;
+  WHERE verse_id = $1::numeric`;
 
 // Partial coverage, never-complete rows: null, never a partial sum. Rows that
 // already hold a complete value keep it (spec §8.1: 保留旧值).
@@ -387,7 +390,7 @@ const OMNI_NULL_SQL = `
   UPDATE verse_metrics
   SET omni_raised = NULL, omni_holders = NULL, omni_complete = false, omni_as_of = NULL,
       updated_at = now()
-  WHERE verse_id = $1::numeric AND chain_id = ANY($2) AND NOT omni_complete`;
+  WHERE verse_id = $1::numeric AND NOT omni_complete`;
 
 // Threshold-change batch path (spec §8.1: one of the 9 combos changed ->
 // refresh progress for all rows of that (chain, asset)). The modulo form keeps
@@ -435,25 +438,49 @@ async function writeVerse(
   const threshold = ctx.thresholds.get(chainId)?.get(raiseAsset);
   const progress = progressOf(legs, threshold === undefined ? null : threshold);
 
-  const landed = verse.omnichainIds.map((chain) => Number(chain));
-  const landedOthers = landed.filter((chain) => chain !== chainId);
+  // The verse's landed set is the UNION of this row's Graph answer and every
+  // sibling row's stored set: a chain that landed later may not be reflected
+  // in an older row yet, and using only the current row's insert-time list
+  // would mark a partial sum complete. Chain ids are uint32 (Number is exact).
+  const landed = new Set<number>(verse.omnichainIds.map((chain) => Number(chain)));
+  landed.add(chainId);
   const siblingByChain = new Map(siblingRows?.map((row) => [row.chain_id, row]) ?? []);
-  const complete = landedOthers.every((chain) => siblingByChain.has(chain));
+  for (const sibling of siblingRows ?? []) {
+    for (const chain of sibling.landed_chain_ids) landed.add(chain);
+  }
+  const landedChains = [...landed].sort((a, b) => a - b);
+
+  // Complete means every landed chain has a stored row AND a known holder
+  // count. A null local_holders is a missing input, not a zero: substituting
+  // zero would publish a partial holder sum as complete.
+  const missing = landedChains.filter((chain) => {
+    if (chain === chainId) return false; // this row is being written with verse.participantCount
+    const sibling = siblingByChain.get(chain);
+    return sibling === undefined || sibling.local_holders === null;
+  });
+  const complete = missing.length === 0;
 
   let omniCompleteWrite: { raised: string; holders: number; asOfSec: string | null } | null = null;
   let omniNullWrite = false;
   if (complete) {
     let omniRaised = size;
     let omniHolders = verse.participantCount;
-    for (const chain of landedOthers) {
+    for (const chain of landedChains) {
+      if (chain === chainId) continue;
       const sibling = siblingByChain.get(chain)!;
       omniRaised += BigInt(sibling.genesis_raised) + BigInt(sibling.leverage_interest);
-      omniHolders += sibling.local_holders ?? 0;
+      omniHolders += sibling.local_holders!;
     }
+    // omni_as_of = min watermark across the landed chains; a chain with no
+    // watermark yet makes the as-of unknown rather than silently newer.
     let asOf: bigint | null = null;
-    for (const chain of landed) {
+    for (const chain of landedChains) {
       const ts = ctx.syncTs.get(chain);
-      if (ts !== undefined && (asOf === null || ts < asOf)) asOf = ts;
+      if (ts === undefined) {
+        asOf = null;
+        break;
+      }
+      if (asOf === null || ts < asOf) asOf = ts;
     }
     omniCompleteWrite = {
       raised: omniRaised.toString(),
@@ -465,9 +492,9 @@ async function writeVerse(
       {
         chainId,
         verseId: verse.verseId.toString(),
-        missing: landedOthers.filter((chain) => !siblingByChain.has(chain)),
+        missing,
       },
-      'omni incomplete: sibling chain rows missing, keeping last complete omni values',
+      'omni incomplete: landed chain rows or holder counts missing, keeping last complete omni values',
     );
   } else {
     omniNullWrite = true;
@@ -481,7 +508,7 @@ async function writeVerse(
     verse.stage,
     raiseAsset,
     verse.flashGenesis,
-    landed,
+    landedChains,
     verse.registeredAtTimestamp.toString(),
     verse.genesisRaised.toString(),
     verse.leverageInterest.toString(),
@@ -500,10 +527,9 @@ async function writeVerse(
       omniCompleteWrite.raised,
       omniCompleteWrite.holders,
       omniCompleteWrite.asOfSec,
-      landed,
     ]);
   } else if (omniNullWrite) {
-    await query(ctx.deps.pool, OMNI_NULL_SQL, [verseIdStr, landed]);
+    await query(ctx.deps.pool, OMNI_NULL_SQL, [verseIdStr]);
   }
 
   await ctx.deps.dirty.enqueueDirty(chainId, verse.verseId, 'price');
@@ -537,7 +563,8 @@ async function processVerses(
     for (const row of selfRows.rows) existing.set(row.verse_id, row);
     const legRows = await query<SiblingLegRow>(
       pool,
-      `SELECT verse_id, chain_id, genesis_raised, leverage_interest, local_holders
+      `SELECT verse_id, chain_id, landed_chain_ids, genesis_raised, leverage_interest,
+              local_holders
        FROM verse_metrics WHERE verse_id = ANY($1::numeric[])`,
       [chunk],
     );

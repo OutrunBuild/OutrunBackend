@@ -323,13 +323,6 @@ const INSERT_MISSING_SQL = `
     to_timestamp($15::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO NOTHING`;
 
-function sameLanded(stored: readonly number[], expected: readonly number[]): boolean {
-  if (stored.length !== expected.length) return false;
-  const left = [...stored].sort((a, b) => a - b);
-  const right = [...expected].sort((a, b) => a - b);
-  return left.every((value, index) => value === right[index]);
-}
-
 function treasuryMissing(row: CandidateRow): boolean {
   if (row.treasury_usd !== null) return false;
   const assets = row.treasury_assets;
@@ -356,9 +349,9 @@ function diffStructure(
     raiseAssetOf(graphRow.chainId, graphRow.uAsset) ?? graphRow.uAsset.toLowerCase();
   if (row.raise_asset !== raiseAsset) fields.push('raise_asset');
   if (row.flash_genesis !== graphRow.flashGenesis) fields.push('flash_genesis');
-  if (!sameLanded(row.landed_chain_ids, graphRow.omnichainIds.map((chain) => Number(chain)))) {
-    fields.push('landed_chain_ids');
-  }
+  // landed_chain_ids is first-insert identity (spec §8.3): no lane refreshes
+  // it, so diffing it would re-flag the same verse forever. The structure lane
+  // unions stored sibling sets when it computes omni_* instead.
   if (row.created_at_epoch !== graphRow.registeredAtTimestamp.toString()) fields.push('created_at');
   if (row.genesis_raised !== graphRow.genesisRaised.toString()) fields.push('genesis_raised');
   if (row.leverage_interest !== graphRow.leverageInterest.toString()) {

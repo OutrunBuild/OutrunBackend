@@ -856,6 +856,88 @@ describe('structure lane: writes', () => {
     }
   });
 
+  it('unions sibling landed sets so a stale row cannot publish a partial omni sum', async () => {
+    // Chain B's Graph row still reports landed=[B] (its insert-time list), but
+    // A's stored row already knows the verse also landed on B. Using only the
+    // current row's set would mark B's own legs complete and leave A stale.
+    const world = await setupWorld(
+      [],
+      [
+        fakeVerse({
+          chainId: CHAIN_B,
+          verseId: 50n,
+          ts: 1_700_000_900n,
+          normal: 5n * E18,
+          holders: 3,
+          landed: [CHAIN_B],
+        }),
+      ],
+    );
+    try {
+      await pool.query(
+        `INSERT INTO verse_metrics (
+           verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+           genesis_raised, leverage_interest, local_holders, size_uasset, omni_complete)
+         VALUES ('50', $1, 'genesis', 'UUSD', false, ARRAY[$1::int, $2::int],
+                 $3::numeric, 0, 7, $3::numeric, false)`,
+        [CHAIN_A, CHAIN_B, (10n * E18).toString()],
+      );
+
+      await world.run();
+
+      // A legs 10 + B legs 5; holders 7 + 3 — on BOTH rows, written verse-wide.
+      for (const chainId of [CHAIN_A, CHAIN_B]) {
+        expect(await metricsRow(pool, 50n, chainId)).toMatchObject({
+          omni_raised: (15n * E18).toString(),
+          omni_holders: 10,
+          omni_complete: true,
+        });
+      }
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps omni incomplete when a landed sibling has no stored holder count', async () => {
+    const world = await setupWorld(
+      [],
+      [
+        fakeVerse({
+          chainId: CHAIN_B,
+          verseId: 51n,
+          ts: 1_700_000_950n,
+          normal: 5n * E18,
+          holders: 4,
+          landed: [CHAIN_A, CHAIN_B],
+        }),
+      ],
+    );
+    try {
+      // local_holders NULL is a missing input, not a zero: a partial holder
+      // sum marked complete would publish a wrong number.
+      await pool.query(
+        `INSERT INTO verse_metrics (
+           verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+           genesis_raised, leverage_interest, local_holders, size_uasset, omni_complete)
+         VALUES ('51', $1, 'genesis', 'UUSD', false, ARRAY[$1::int, $2::int],
+                 $3::numeric, 0, NULL, $3::numeric, false)`,
+        [CHAIN_A, CHAIN_B, (10n * E18).toString()],
+      );
+
+      await world.run();
+
+      for (const chainId of [CHAIN_A, CHAIN_B]) {
+        expect(await metricsRow(pool, 51n, chainId)).toMatchObject({
+          omni_raised: null,
+          omni_holders: null,
+          omni_complete: false,
+        });
+      }
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('reads totalSupply once per lock transition and never re-reads a stored supply', async () => {
     const verse = fakeVerse({
       chainId: CHAIN_A,

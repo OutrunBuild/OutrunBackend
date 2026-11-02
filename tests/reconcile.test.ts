@@ -686,6 +686,31 @@ describe('reconcile lane', () => {
     }
   });
 
+  it('does not diff landed_chain_ids, which is insert-only identity', async () => {
+    // The structure lane writes landed_chain_ids once at first sight and the
+    // spec gives no lane ownership for refreshing it. Diffing it would queue
+    // the same verse every rotation without any writer able to converge.
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 42n,
+      normal: 10n * E18,
+      holders: 3,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, { landed: [CHAIN_A] });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0 });
+      expect(await dirtyRows(pool)).toEqual([]);
+      const note = await reconcileNote(pool);
+      expect(note?.mismatches).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('compares progress_sort when a threshold exists (address -> symbol mapping)', async () => {
     const wrong = verse({ chainId: CHAIN_A, verseId: 40n, normal: 10n * E18 });
     const right = verse({ chainId: CHAIN_A, verseId: 41n, normal: 10n * E18 });
