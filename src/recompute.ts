@@ -1,0 +1,370 @@
+// Local recompute endpoint: POST /recompute { chainId, verseId } with a shared
+// token header. It exists for write-after-write visibility (spec §7.4): a verse
+// the site just registered must land a row — and a market cap — before the
+// 5-minute structure lane reaches it, so the endpoint first drains a forced
+// dirty(structure) entry through the REAL structure lane (its upsert arm is the
+// insert-if-missing path) and then the price lane for the market cap. No metric
+// math lives here; the lanes and the derive layer stay the single writers.
+// The listener is loopback-only by design; the token never reaches the logs.
+import { timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+
+import type { Pool } from 'pg';
+import type { Logger } from 'pino';
+import { z } from 'zod';
+
+import type { Config } from './config.ts';
+import type { DirtyLane, DirtyRow, DirtyStore } from './ingest/dirty.ts';
+import type { GraphReader, VersePage } from './ingest/graph.ts';
+import type { WatermarkStore } from './ingest/watermark.ts';
+import { runPriceLane, type PriceGraphReader } from './lanes/price.ts';
+import { runStructureLane, type StructureLanePorts } from './lanes/structure.ts';
+import { logger as defaultLogger } from './logger.ts';
+
+/** The only route this server answers. */
+export const RECOMPUTE_PATH = '/recompute';
+
+/** Loopback only — the endpoint is an internal same-host trigger (spec §13). */
+const LOOPBACK_HOST = '127.0.0.1';
+
+/** A recompute body is two short fields; anything larger is not our client. */
+const MAX_BODY_BYTES = 4096;
+
+const UINT256_MAX = 1n << 256n;
+
+export type RecomputeDeps = {
+  config: Config;
+  pool: Pool;
+  /**
+   * Structure-lane collaborators, shared with the timer-driven lane. The lane
+   * owns the identity insert and the structural metric columns; this endpoint
+   * only forces one verse through it.
+   */
+  structure: {
+    reader: GraphReader;
+    watermark: WatermarkStore;
+    dirty: DirtyStore;
+    ports: StructureLanePorts;
+  };
+  /** Price-graph reader (main pool prices) for the market-cap step. */
+  priceReader: PriceGraphReader;
+  logger?: Logger;
+};
+
+export type RecomputeServer = {
+  /** Listen on 127.0.0.1. Defaults to config.recomputePort; resolves the bound port. */
+  start(port?: number): Promise<number>;
+  /** Stop accepting work and drop open connections. */
+  close(): Promise<void>;
+  /** Bound address while listening, null otherwise. */
+  address(): { address: string; port: number } | null;
+};
+
+/** Raised for recompute failures that map to a specific HTTP status. */
+export class RecomputeError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 502) {
+    super(message);
+    this.name = 'RecomputeError';
+    this.status = status;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Constant-time token comparison. Lengths differ for any wrong token of the
+ * wrong size, so the comparison is skipped rather than padded.
+ */
+function tokenMatches(provided: string | string[] | undefined, expected: string): boolean {
+  if (typeof provided !== 'string') return false;
+  const candidate = Buffer.from(provided, 'utf8');
+  const target = Buffer.from(expected, 'utf8');
+  return candidate.length === target.length && timingSafeEqual(candidate, target);
+}
+
+/**
+ * The endpoint is one verse wide: the structure lane's ambient change walk is
+ * suppressed so a recompute never touches the shared scan watermark. The by-id
+ * read (the dirty drain path) stays live.
+ */
+function singleVerseReader(reader: GraphReader): GraphReader {
+  return {
+    fetchVersesByIds(chainId, verseIds) {
+      return reader.fetchVersesByIds(chainId, verseIds);
+    },
+    async *fetchChangedVerses(): AsyncGenerator<VersePage, void, unknown> {},
+  };
+}
+
+/** Same targeting for price: only the forced dirty(price) candidate, no hour sweep. */
+function singleVersePriceReader(reader: PriceGraphReader): PriceGraphReader {
+  return {
+    async fetchActiveVerseIds() {
+      return [];
+    },
+    fetchMainPools(chainId, verseIds) {
+      return reader.fetchMainPools(chainId, verseIds);
+    },
+  };
+}
+
+/**
+ * Restrict a lane's queue view to one verse. The forced row is returned even
+ * when it is inside a retry backoff (a user-triggered recompute is an explicit
+ * retry), while every other due row is left in place for the timed lane.
+ */
+function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): DirtyStore {
+  const forcedRow = (lane: DirtyLane): DirtyRow => ({
+    chainId,
+    verseId,
+    lane,
+    attempts: 0,
+    nextAttemptAt: new Date(0),
+    lastError: null,
+  });
+
+  return {
+    enqueueDirty(nextChainId, nextVerseId, lane) {
+      return base.enqueueDirty(nextChainId, nextVerseId, lane);
+    },
+    async takeDirty(lane, limit) {
+      if (limit <= 0) return [];
+      const due = await base.takeDirty(lane, limit);
+      const match = due.find(
+        (row) => row.chainId === chainId && row.verseId === verseId && row.lane === lane,
+      );
+      return [match ?? forcedRow(lane)];
+    },
+    markDirtyFailed(rows, error) {
+      return base.markDirtyFailed(rows, error);
+    },
+    clearDirty(rows) {
+      return base.clearDirty(rows);
+    },
+  };
+}
+
+/**
+ * One verse through both writers: structure (identity insert-if-missing +
+ * structural metrics, which also enqueues dirty(price)) then price (market
+ * cap). Both runs are scoped to the requested verse; a run that processes
+ * nothing is an error, never a silent ok.
+ */
+async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: bigint): Promise<void> {
+  const log = deps.logger ?? defaultLogger;
+  const dirty = scopedDirtyStore(deps.structure.dirty, chainId, verseId);
+  // Narrow the structure lane to the requested chain: readiness/threshold work
+  // for other chains would only add latency and failure modes.
+  const scopedConfig: Config = { ...deps.config, chains: [chainId] };
+
+  await dirty.enqueueDirty(chainId, verseId, 'structure');
+  const structure = await runStructureLane({
+    pool: deps.pool,
+    config: scopedConfig,
+    reader: singleVerseReader(deps.structure.reader),
+    watermark: deps.structure.watermark,
+    dirty,
+    ports: deps.structure.ports,
+    logger: log,
+  });
+  if (structure.written !== 1) {
+    throw new RecomputeError(
+      'structure recompute wrote no row (verse not found in the subgraph yet?)',
+    );
+  }
+
+  const price = await runPriceLane({
+    pool: deps.pool,
+    config: deps.config,
+    reader: singleVersePriceReader(deps.priceReader),
+    dirty,
+    logger: log,
+  });
+  if (price.written !== 1) {
+    throw new RecomputeError('market cap recompute wrote no row');
+  }
+
+  log.info({ chainId, verseId: verseId.toString() }, 'verse recomputed');
+}
+
+// ---------------------------------------------------------------------------
+// HTTP surface
+// ---------------------------------------------------------------------------
+
+const bodySchema = z.object({
+  chainId: z.number().int().positive().max(0xffff_ffff),
+  // uint256 identifiers travel as decimal strings: a JSON number would already
+  // have been rounded by JSON.parse before validation could reject it.
+  verseId: z.string().regex(/^[0-9]{1,78}$/, 'expected a decimal uint256 string'),
+});
+
+function send(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.statusCode = status;
+  res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('content-length', Buffer.byteLength(body));
+  res.end(body);
+}
+
+class BodyError extends Error {}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rejected = false;
+    req.on('data', (chunk: Buffer) => {
+      if (rejected) return; // keep draining without buffering past the limit
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        rejected = true;
+        reject(new BodyError('request body too large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', (error) => reject(error));
+  });
+}
+
+async function handle(
+  deps: RecomputeDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const log = deps.logger ?? defaultLogger;
+  const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+  if (path !== RECOMPUTE_PATH) {
+    send(res, 404, { ok: false, error: 'not found' });
+    return;
+  }
+  if (req.method !== 'POST') {
+    send(res, 405, { ok: false, error: 'method not allowed' });
+    return;
+  }
+  if (!tokenMatches(req.headers['x-recompute-token'], deps.config.recomputeToken)) {
+    send(res, 401, { ok: false, error: 'unauthorized' });
+    return;
+  }
+
+  let raw: string;
+  try {
+    raw = await readBody(req);
+  } catch (error) {
+    if (error instanceof BodyError) {
+      send(res, 413, { ok: false, error: error.message });
+      return;
+    }
+    send(res, 400, { ok: false, error: 'unreadable body' });
+    return;
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(raw);
+  } catch {
+    send(res, 400, { ok: false, error: 'invalid JSON body' });
+    return;
+  }
+
+  const parsed = bodySchema.safeParse(parsedBody);
+  if (!parsed.success) {
+    send(res, 400, {
+      ok: false,
+      error: 'invalid body',
+      issues: parsed.error.issues.map(
+        (issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`,
+      ),
+    });
+    return;
+  }
+
+  const { chainId } = parsed.data;
+  const verseId = BigInt(parsed.data.verseId);
+  if (verseId >= UINT256_MAX) {
+    send(res, 400, { ok: false, error: 'invalid body', issues: ['verseId: exceeds uint256'] });
+    return;
+  }
+  if (!deps.config.chains.includes(chainId)) {
+    send(res, 400, { ok: false, error: `unknown chain ${chainId}` });
+    return;
+  }
+
+  try {
+    await recomputeVerse(deps, chainId, verseId);
+    send(res, 200, { ok: true });
+  } catch (error) {
+    if (error instanceof RecomputeError) {
+      log.warn({ chainId, verseId: verseId.toString(), error: error.message }, 'recompute failed');
+      send(res, error.status, { ok: false, error: error.message });
+      return;
+    }
+    log.error(
+      { chainId, verseId: verseId.toString(), error: errorMessage(error) },
+      'recompute failed unexpectedly',
+    );
+    send(res, 500, { ok: false, error: 'recompute failed' });
+  }
+}
+
+/**
+ * Build the endpoint without binding it. Task 11's worker mounts it on
+ * config.recomputePort; tests start it on an ephemeral port.
+ */
+export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {
+  const log = deps.logger ?? defaultLogger;
+  const server = createServer((req, res) => {
+    handle(deps, req, res).catch((error: unknown) => {
+      log.error({ error: errorMessage(error) }, 'recompute request crashed');
+      if (!res.headersSent) send(res, 500, { ok: false, error: 'internal error' });
+      else res.end();
+    });
+  });
+
+  return {
+    async start(port = deps.config.recomputePort) {
+      if (server.listening) {
+        const current = server.address();
+        if (current !== null && typeof current !== 'string') return current.port;
+        return port;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          server.off('listening', onListening);
+          reject(error);
+        };
+        const onListening = (): void => {
+          server.off('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, LOOPBACK_HOST);
+      });
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        throw new Error('recompute server did not report its bound address');
+      }
+      return address.port;
+    },
+
+    async close() {
+      if (!server.listening) return;
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error === undefined ? resolve() : reject(error)));
+        server.closeAllConnections();
+      });
+    },
+
+    address() {
+      const address = server.address();
+      if (address === null || typeof address === 'string') return null;
+      return { address: address.address, port: address.port };
+    },
+  };
+}
