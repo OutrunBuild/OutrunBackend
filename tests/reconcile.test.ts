@@ -1206,7 +1206,7 @@ describe('reconcile lane', () => {
     }
   });
 
-  it('keeps the rotation and supply scans on the PK with no Sort', async () => {
+  it('keeps the rotation and supply scans on an index with no Sort', async () => {
     await pool.query(
       `INSERT INTO verse_metrics
          (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
@@ -1229,13 +1229,19 @@ describe('reconcile lane', () => {
       ['supply', supply],
     ] as const) {
       const nodes = flattenPlan(plan);
+      // 004's stage-scoped verse_id index is a valid (and smaller) path for the
+      // supply page, whose predicate matches that index exactly.
+      const allowedIndexes =
+        name === 'rotation'
+          ? ['verse_metrics_pkey']
+          : ['verse_metrics_pkey', 'verse_metrics_stage_verse'];
       expect(
         nodes.some(
           (node) =>
             (node['Node Type'] === 'Index Scan' || node['Node Type'] === 'Index Only Scan') &&
-            node['Index Name'] === 'verse_metrics_pkey',
+            allowedIndexes.includes(node['Index Name'] ?? ''),
         ),
-        `${name} must use verse_metrics_pkey`,
+        `${name} must use ${allowedIndexes.join(' or ')}`,
       ).toBe(true);
       expect(
         nodes.some((node) => node['Node Type'] === 'Sort'),

@@ -170,6 +170,46 @@ async function primaryKeyOf(pool: Pool, table: string): Promise<string[]> {
   return rows.map((row) => row.definition);
 }
 
+type ExplainNode = {
+  'Node Type': string;
+  'Index Name'?: string;
+  Plans?: ExplainNode[];
+};
+
+function flattenPlan(node: ExplainNode): ExplainNode[] {
+  return [node, ...(node.Plans ?? []).flatMap((child) => flattenPlan(child))];
+}
+
+// The home page's deployed-economy count; pinned here so the plan test follows
+// the production SQL text rather than a paraphrase.
+const HOME_AGGREGATE_SQL =
+  `SELECT count(DISTINCT verse_id) FROM verse_metrics WHERE stage IN ('locked', 'unlocked')`;
+
+/** EXPLAIN (FORMAT JSON) with seq scans disabled, matching the reconcile plan tests. */
+async function explainPlan(pool: Pool, sql: string): Promise<ExplainNode> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL enable_seqscan = off');
+    const { rows } = await client.query<{ 'QUERY PLAN': unknown }>(
+      `EXPLAIN (FORMAT JSON) ${sql}`,
+    );
+    const raw = rows[0]?.['QUERY PLAN'];
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('EXPLAIN returned an unexpected payload');
+    }
+    const first = parsed[0] as { Plan?: unknown };
+    if (typeof first.Plan !== 'object' || first.Plan === null) {
+      throw new Error('EXPLAIN payload has no Plan');
+    }
+    return first.Plan as ExplainNode;
+  } finally {
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+  }
+}
+
 // indexname -> ordered column list exactly as pg reports the definition tail
 async function indexesOn(pool: Pool, table: string): Promise<Map<string, string>> {
   const { rows } = await pool.query<{ indexname: string; indexdef: string }>(
@@ -214,6 +254,16 @@ describe('migrations/001_init (spec §6 schema)', () => {
     for (const [name, columns] of VERSE_METRICS_INDEXES) {
       expect(verseIndexes.get(name), `index ${name}`).toBe(columns);
     }
+    // 004: the home aggregate counts DISTINCT verse_id inside the stage filter,
+    // so the index is keyed on verse_id and scoped by the exact predicate.
+    // (indexesOn cannot read a partial index: its definition ends in WHERE.)
+    const { rows: stageVerseDef } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'verse_metrics_stage_verse'`,
+    );
+    expect(stageVerseDef[0]?.indexdef).toContain('USING btree (verse_id)');
+    expect(stageVerseDef[0]?.indexdef).toContain(
+      `WHERE (stage = ANY (ARRAY['locked'::text, 'unlocked'::text]))`,
+    );
 
     expect(await columnsOf(pool, 'verse_volume_hour')).toEqual(VERSE_VOLUME_HOUR_COLUMNS);
     expect(await primaryKeyOf(pool, 'verse_volume_hour')).toEqual([
@@ -247,6 +297,56 @@ describe('migrations/001_init (spec §6 schema)', () => {
     expect(await primaryKeyOf(pool, 'service_heartbeat')).toEqual(['PRIMARY KEY (id)']);
   });
 
+  itDb('plans the home aggregate as an index-only scan with no Sort', async () => {
+    // A few hundred rows across three chains, with the stage cycling per verse,
+    // so the planner sees the same shape as production.
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+       SELECT ((g - 1) / 3) + 1,
+              (ARRAY[421614, 84532, 11155111])[((g - 1) % 3) + 1],
+              (ARRAY['genesis', 'locked', 'unlocked'])[(((g - 1) / 3) % 3) + 1],
+              'UUSD', false, ARRAY[421614], 1
+       FROM generate_series(1, 600) AS g`,
+    );
+    await pool.query('ANALYZE verse_metrics');
+
+    const nodes = flattenPlan(await explainPlan(pool, HOME_AGGREGATE_SQL));
+    expect(
+      nodes.some(
+        (node) =>
+          node['Node Type'] === 'Index Only Scan' &&
+          node['Index Name'] === 'verse_metrics_stage_verse',
+      ),
+      'home aggregate must use verse_metrics_stage_verse as an index-only scan',
+    ).toBe(true);
+    expect(
+      nodes.some((node) => node['Node Type'] === 'Seq Scan'),
+      'home aggregate must not scan the whole table',
+    ).toBe(false);
+    expect(
+      nodes.some((node) => node['Node Type'] === 'Sort'),
+      'home aggregate must not sort',
+    ).toBe(false);
+  });
+
+  itDb('drops just the index on a single down step and restores it on up', async () => {
+    await migrate('down', 1);
+    expect(await publicTables(pool)).toContain('verse_metrics');
+    const { rows: gone } = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM pg_indexes
+       WHERE schemaname = 'public' AND indexname = 'verse_metrics_stage_verse'`,
+    );
+    expect(gone[0]?.count).toBe('0');
+
+    await migrate('up');
+    const { rows: restored } = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM pg_indexes
+       WHERE schemaname = 'public' AND indexname = 'verse_metrics_stage_verse'`,
+    );
+    expect(restored[0]?.count).toBe('1');
+  });
+
   itDb('removes all spec tables on down', async () => {
     await migrate('down', 0);
 
@@ -262,6 +362,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
       '001_init',
       '002_backfill_cursor',
       '003_dirty_due_index',
+      '004_stage_verse_index',
     ]);
 
     const secondUp = await migrate('up');
