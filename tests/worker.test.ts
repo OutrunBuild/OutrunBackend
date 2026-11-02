@@ -36,7 +36,7 @@ import { createWatermarkStore } from '../src/ingest/watermark.ts';
 import type { PriceGraphReader } from '../src/lanes/price.ts';
 import type { StructureLanePorts } from '../src/lanes/structure.ts';
 import type { TreasuryBalanceReader, TreasuryGovernorReader } from '../src/lanes/treasury.ts';
-import { USD_SCALE } from '../src/metrics/treasury-assets.ts';
+import { USD_SCALE, type TreasuryPriceSnapshot } from '../src/metrics/treasury-assets.ts';
 import {
   createUsdSnapshotReader,
   toTreasuryPriceSnapshot,
@@ -468,6 +468,66 @@ describe('worker main loop', () => {
     } finally {
       await worker.stop();
     }
+  });
+
+  it('takes the treasury revaluation threshold from config', async () => {
+    const prices = (): TreasuryPriceSnapshot => ({
+      [CHAIN_A]: { ETH: 2_000n * USD_SCALE, BNB: null },
+    });
+    // The stored value is 1% above the current 1 ETH = 2000 valuation.
+    const seed = async (verseId: string): Promise<void> => {
+      await pool.query(
+        `INSERT INTO verse_metrics
+           (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+            treasury_assets, treasury_usd)
+         VALUES ($1::numeric, $2, 'locked', 'UUSD', false, ARRAY[$2::int],
+                 '{"UETH":"1000000000000000000"}'::jsonb, 2020)`,
+        [verseId, CHAIN_A],
+      );
+    };
+    const storedUsd = async (verseId: string): Promise<string | undefined> => {
+      const { rows } = await pool.query<{ treasury_usd: string }>(
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_metrics
+         WHERE verse_id = $1::numeric AND chain_id = $2`,
+        [verseId, CHAIN_A],
+      );
+      return rows[0]?.treasury_usd;
+    };
+    const passRecorded = async (): Promise<boolean> => {
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT id FROM service_heartbeat WHERE id = 'treasury-lane'`,
+      );
+      return rows.length === 1;
+    };
+    const runOnePass = async (deps: WorkerDeps): Promise<void> => {
+      const worker = startWorker(deps);
+      try {
+        await worker.start();
+        await waitFor(passRecorded);
+      } finally {
+        await worker.stop();
+      }
+    };
+    const intervals = {
+      structure: 3_600_000,
+      price: 3_600_000,
+      rollup: 3_600_000,
+      treasury: 10,
+    };
+
+    // 200 bps from config: a 1% move is inside the band, so the row is kept.
+    await seed('71');
+    const wide: Config = { ...config, treasuryRevalueThresholdBps: 200 };
+    await runOnePass(
+      baseDeps({ config: wide, treasury: { ...idleTreasury(), prices }, intervals }),
+    );
+    expect(await storedUsd('71')).toBe('2020.000000');
+
+    // Default 50 bps: the same move is outside the band and is rewritten.
+    await pool.query(`DELETE FROM service_heartbeat WHERE id = 'treasury-lane'`);
+    await seed('72');
+    await runOnePass(baseDeps({ treasury: { ...idleTreasury(), prices }, intervals }));
+    expect(await storedUsd('72')).toBe('2000.000000');
   });
 
   it('primes the usd snapshot before lanes and keeps later treasury passes feed-free', async () => {

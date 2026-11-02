@@ -334,12 +334,17 @@ export function startWorker(deps: WorkerDeps): Worker {
 
   function buildLaneSpecs(whitelist: Record<number, readonly TreasuryAsset[]>): LaneSpec[] {
     const rollupReader = createRollupGraphReader(deps.config);
+    const treasuryIntervalMs = deps.intervals?.treasury ?? TREASURY_LANE_MS;
     const treasuryLane = createTreasuryLane({
       pool: deps.pool,
       whitelist,
       balances: deps.treasury.balances,
       governors: deps.treasury.governors,
       prices: deps.treasury.prices,
+      thresholdBps: deps.config.treasuryRevalueThresholdBps,
+      // The adaptive interval is reported against the interval this worker
+      // actually schedules, not the lane's built-in 20-minute fallback.
+      intervalMs: treasuryIntervalMs,
       logger: log,
     });
 
@@ -382,7 +387,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       },
       {
         name: 'treasury',
-        intervalMs: deps.intervals?.treasury ?? TREASURY_LANE_MS,
+        intervalMs: treasuryIntervalMs,
         run: async () => {
           const result = await treasuryLane.refreshValuation();
           const retries = await drainTreasuryDirty(treasuryLane, deps.structure.dirty, log);
