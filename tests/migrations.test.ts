@@ -235,6 +235,13 @@ describe('migrations/001_init (spec §6 schema)', () => {
     expect(await primaryKeyOf(pool, 'dirty')).toEqual([
       'PRIMARY KEY (chain_id, verse_id, lane)',
     ]);
+    // takeDirty orders due rows by (lane, next_attempt_at); the partial index
+    // matches that predicate and excludes rows at the retry cap.
+    const { rows: dirtyIndexDef } = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'dirty_due'`,
+    );
+    expect(dirtyIndexDef[0]?.indexdef).toContain('(lane, next_attempt_at)');
+    expect(dirtyIndexDef[0]?.indexdef).toContain('WHERE (attempts < 5)');
 
     expect(await columnsOf(pool, 'service_heartbeat')).toEqual(SERVICE_HEARTBEAT_COLUMNS);
     expect(await primaryKeyOf(pool, 'service_heartbeat')).toEqual(['PRIMARY KEY (id)']);
@@ -254,6 +261,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
     expect(applied.map((migration) => migration.name)).toEqual([
       '001_init',
       '002_backfill_cursor',
+      '003_dirty_due_index',
     ]);
 
     const secondUp = await migrate('up');

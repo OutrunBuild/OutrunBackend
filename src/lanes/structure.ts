@@ -19,6 +19,7 @@ import {
 } from 'viem';
 
 import type { Config } from '../config.ts';
+import { createSharedWritePacer } from '../pacing.ts';
 import type { DirtyStore, DirtyRow } from '../ingest/dirty.ts';
 import type { GraphReader, VerseRow } from '../ingest/graph.ts';
 import type { WatermarkStore } from '../ingest/watermark.ts';
@@ -291,20 +292,6 @@ async function query<Row extends QueryResultRow>(
     }
     throw error;
   }
-}
-
-/** Spreads writes across the round window: `rowsPerSecond` rows per second. */
-function createPacer(rowsPerSecond: number): { pace(rows: number): Promise<void> } {
-  const startedAt = Date.now();
-  let rows = 0;
-  return {
-    async pace(count: number) {
-      rows += count;
-      if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return;
-      const remaining = (rows * 1000) / rowsPerSecond - (Date.now() - startedAt);
-      if (remaining > 1) await new Promise((resolve) => setTimeout(resolve, remaining));
-    },
-  };
 }
 
 function* chunked<T>(items: readonly T[], size: number): Generator<T[]> {
@@ -809,7 +796,7 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
     thresholds: new Map(),
     syncTs: new Map(),
     raiseAssetOf: createRaiseAssetResolver(deps.config.treasuryWhitelist),
-    pacer: createPacer(deps.writeRate ?? deps.config.writeRate),
+    pacer: createSharedWritePacer(deps.writeRate ?? deps.config.writeRate),
   };
   const syncRows = await query<{ chain_id: number; last_activity_ts: string }>(
     deps.pool,

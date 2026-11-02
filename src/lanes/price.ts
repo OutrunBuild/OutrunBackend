@@ -14,6 +14,7 @@ import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 
 import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
+import { createSharedWritePacer } from '../pacing.ts';
 import type { DirtyStore } from '../ingest/dirty.ts';
 import { GraphError } from '../ingest/graph.ts';
 import { logger as defaultLogger } from '../logger.ts';
@@ -246,20 +247,6 @@ async function query<Row extends QueryResultRow>(
   }
 }
 
-/** Spreads row writes across the round window: `rowsPerSecond` rows per second. */
-function createPacer(rowsPerSecond: number): { pace(rows: number): Promise<void> } {
-  const startedAt = Date.now();
-  let rows = 0;
-  return {
-    async pace(count: number) {
-      rows += count;
-      if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return;
-      const remaining = (rows * 1000) / rowsPerSecond - (Date.now() - startedAt);
-      if (remaining > 1) await new Promise((resolve) => setTimeout(resolve, remaining));
-    },
-  };
-}
-
 function byBigint(a: bigint, b: bigint): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -393,7 +380,7 @@ function computeVerse(
  */
 export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult> {
   const log = deps.logger ?? defaultLogger;
-  const pacer = createPacer(deps.writeRate ?? deps.config.writeRate);
+  const pacer = createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
 
   const dirtyRows = await deps.dirty.takeDirty('price', DIRTY_TAKE_LIMIT);
   const since = BigInt(Math.floor(Date.now() / 1000)) - PRICE_WINDOW_SECONDS;
