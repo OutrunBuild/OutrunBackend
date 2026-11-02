@@ -334,7 +334,9 @@ async function backfillChain(
       deps,
       log,
       chainId,
-      batch.filter((verse) => verse.stage === 'locked'),
+      // A historical row first seen at `unlocked` must also get its supply, or
+      // it can never enter the market-cap ranking.
+      batch.filter((verse) => verse.stage === 'locked' || verse.stage === 'unlocked'),
     );
 
     let maxTs: bigint | null = null;

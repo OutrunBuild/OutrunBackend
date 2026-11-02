@@ -511,6 +511,22 @@ describe('backfill', () => {
     expect(remaining.rows[0]?.rows).toBe('0');
   });
 
+  it('reads totalSupply for a historical row first seen at unlocked', async () => {
+    const rows = [verseRow(CHAIN_A, 6n, 1_000_000n, { stage: 'unlocked' })];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['6']));
+
+    const result = await backfill(baseDeps(reader, treasury));
+    expect(result.chains[0]).toMatchObject({ scanned: 1, written: 1, done: true });
+
+    const stored = await pool.query<{ local_supply: string | null }>(
+      `SELECT local_supply::text AS local_supply FROM verse_metrics
+       WHERE verse_id = '6' AND chain_id = $1`,
+      [CHAIN_A],
+    );
+    expect(stored.rows[0]?.local_supply).toBe((10n * E18).toString());
+  });
+
   it('parses the CLI flags', () => {
     expect(parseBackfillArgs(['--chain=84532', '--limit=5000', '--rate=250'])).toEqual({
       chain: 84532,

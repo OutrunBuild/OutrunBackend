@@ -575,12 +575,14 @@ async function processVerses(
     }
   }
 
-  // One supply multicall per chain per call: locked transitions plus retries
-  // of rows whose supply never landed.
+  // One supply multicall per chain per call: locked/unlocked rows plus retries
+  // of rows whose supply never landed. A row first seen at `unlocked` (rebuild
+  // or a worker outage spanning the lock transition) needs the read too, or it
+  // stays null and drops out of the market-cap ranking.
   const needSupply = verses.filter((verse) => {
-    if (verse.stage !== 'locked') return false;
+    if (verse.stage !== 'locked' && verse.stage !== 'unlocked') return false;
     const prior = existing.get(verse.verseId.toString());
-    return prior === undefined || prior.stage !== 'locked' || prior.local_supply === null;
+    return prior === undefined || prior.stage !== verse.stage || prior.local_supply === null;
   });
   const supplies = new Map<string, bigint>();
   if (needSupply.length > 0) {
@@ -732,52 +734,50 @@ async function scanChain(
   const watermark = await ctx.deps.watermark.readWatermark(chainId);
   // Spec §8.2: walk rows after "bookmark − 10 minutes". The round-start cursor
   // is the time window with an empty id component: the reader filters
-  // `lastActivityAt_gte $since AND id_gt $afterId`, so resuming from the
-  // watermark's verse id would exclude every verse at or before that id —
-  // including the bookmark verse's own next change, the lane's core
-  // change-detection case. Inside a walk the reader itself advances the
-  // (lastActivityAt, "{chainId}-{verseId}") cursor page by page, which is the
-  // format the ingest layer's id_gt semantics rely on.
+  // `lastActivityAt_gte $since`, so resuming from the watermark's verse id
+  // would exclude every verse at or before that id — including the bookmark
+  // verse's own next change, the lane's core change-detection case. Inside a
+  // walk the reader itself advances the (lastActivityAt, id) cursor page by
+  // page. The watermark advances after EACH fully written page: after backfill
+  // seeds it at 0, one round can walk a million rows, and the old whole-walk
+  // buffer wrote nothing until the end (and lost all progress on a crash).
+  // Writes are idempotent, so a crash replays at most the current page.
   const since =
     watermark === null || watermark.lastActivityTs <= STRUCTURE_LOOKBACK_SECONDS
       ? 0n
       : watermark.lastActivityTs - STRUCTURE_LOOKBACK_SECONDS;
 
-  const rows: VerseRow[] = [];
-  let last: VerseRow | null = null;
-  let headBlock = 0n;
+  const batchSize = ctx.deps.batchSize ?? STRUCTURE_BATCH_ROWS;
+  let scanned = 0;
+  let written = 0;
   for await (const page of ctx.deps.reader.fetchChangedVerses(chainId, since, '')) {
     if (page.verses.length === 0) continue;
-    rows.push(...page.verses);
-    headBlock = page.headBlock;
-    last = page.verses[page.verses.length - 1]!;
-  }
-  if (rows.length === 0) return { scanned: 0, written: 0 };
-
-  rows.sort(byVerseId);
-  const batchSize = ctx.deps.batchSize ?? STRUCTURE_BATCH_ROWS;
-  let written = 0;
-  const failures: VerseOutcome[] = [];
-  for (const chunk of chunked(rows, batchSize)) {
-    const outcomes = await processVerses(ctx, chainId, chunk);
-    await ctx.pacer.pace(chunk.length);
-    for (const outcome of outcomes) {
-      if (outcome.error === null) written += 1;
-      else failures.push(outcome);
+    // Verse-id order inside the page keeps the lock order consistent; the
+    // page itself is already in (lastActivityAt, id) order, so its last row is
+    // the safe watermark target.
+    const sorted = [...page.verses].sort(byVerseId);
+    const failures: VerseOutcome[] = [];
+    for (const chunk of chunked(sorted, batchSize)) {
+      const outcomes = await processVerses(ctx, chainId, chunk);
+      await ctx.pacer.pace(chunk.length);
+      for (const outcome of outcomes) {
+        if (outcome.error === null) written += 1;
+        else failures.push(outcome);
+      }
     }
-  }
-  for (const failure of failures) {
-    ctx.log.error(
-      { chainId, verseId: failure.verseId.toString(), error: failure.error },
-      'verse write failed; queued for dirty(structure) retry',
-    );
-    await ctx.deps.dirty.enqueueDirty(chainId, failure.verseId, 'structure');
-  }
-  if (last !== null) {
+    for (const failure of failures) {
+      ctx.log.error(
+        { chainId, verseId: failure.verseId.toString(), error: failure.error },
+        'verse write failed; queued for dirty(structure) retry',
+      );
+      await ctx.deps.dirty.enqueueDirty(chainId, failure.verseId, 'structure');
+    }
+    const last = page.verses[page.verses.length - 1]!;
     await ctx.deps.watermark.advanceWatermark(chainId, last.lastActivityAt, last.verseId);
-    await ctx.deps.watermark.advanceScanned(chainId, last.lastActivityAt, headBlock);
+    await ctx.deps.watermark.advanceScanned(chainId, last.lastActivityAt, page.headBlock);
+    scanned += page.verses.length;
   }
-  return { scanned: rows.length, written };
+  return { scanned, written };
 }
 
 /**

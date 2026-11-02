@@ -20,7 +20,7 @@ import {
 
 import { loadConfig } from '../src/config.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
-import { createGraphReader } from '../src/ingest/graph.ts';
+import { createGraphReader, type GraphReader, type VerseRow } from '../src/ingest/graph.ts';
 import { createWatermarkStore } from '../src/ingest/watermark.ts';
 import {
   STRUCTURE_LOOKBACK_SECONDS,
@@ -501,6 +501,15 @@ async function dirtyRows(pool: Pool): Promise<DirtyRow[]> {
   return rows;
 }
 
+async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('condition not reached before the deadline');
+}
+
 type ThresholdRow = { chain_id: number; u_asset: string; min_total_fund: string | null };
 
 async function thresholdRows(pool: Pool): Promise<ThresholdRow[]> {
@@ -974,6 +983,104 @@ describe('structure lane: writes', () => {
         local_supply: (777n * E18).toString(),
       });
     } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('reads totalSupply for a row first seen at unlocked (rebuild / outage across lock)', async () => {
+    const world = await setupWorld([
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 63n,
+        ts: 1_700_000_350n,
+        stage: 'unlocked',
+        normal: 10n * E18,
+        holders: 2,
+        landed: [CHAIN_A],
+      }),
+    ]);
+    world.rpc.memecoinOf.set('63', MEMECOIN_V7);
+    world.rpc.supplyOf.set(MEMECOIN_V7, 42n * E18);
+    try {
+      await world.run();
+      expect(await metricsRow(pool, 63n, CHAIN_A)).toMatchObject({
+        local_supply: (42n * E18).toString(),
+      });
+      expect(world.rpc.supplyResolutionCalls()).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('advances the watermark after each written page instead of buffering the walk', async () => {
+    const world = await setupWorld();
+    const decoded = (p: Parameters<typeof fakeVerse>[0]): VerseRow => {
+      const row = fakeVerse(p);
+      return {
+        id: row.id,
+        chainId: row.chainId,
+        verseId: BigInt(row.verseId),
+        uAsset: row.uAsset,
+        stage: row.stage,
+        flashGenesis: row.flashGenesis,
+        genesisRaised: BigInt(row.totalGenesisFunds),
+        leverageInterest: BigInt(row.totalLeveragedInterest),
+        preorderRaised: BigInt(row.totalPreorderFunds),
+        participantCount: row.participantCount,
+        endTime: BigInt(row.endTime),
+        unlockTime: BigInt(row.unlockTime),
+        registeredAtTimestamp: BigInt(row.registeredAtTimestamp),
+        omnichainIds: row.omnichainIds.map((chainId) => BigInt(chainId)),
+        lastActivityAt: BigInt(row.lastActivityAt),
+      };
+    };
+    const pageOne = [
+      decoded({ chainId: CHAIN_A, verseId: 60n, ts: 1_700_001_000n, normal: 1n * E18, holders: 1, landed: [CHAIN_A] }),
+      decoded({ chainId: CHAIN_A, verseId: 61n, ts: 1_700_001_100n, normal: 2n * E18, holders: 2, landed: [CHAIN_A] }),
+    ];
+    const pageTwo = [
+      decoded({ chainId: CHAIN_A, verseId: 62n, ts: 1_700_001_200n, normal: 3n * E18, holders: 3, landed: [CHAIN_A] }),
+    ];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reader: GraphReader = {
+      async *fetchChangedVerses(chainId) {
+        if (chainId !== CHAIN_A) return;
+        yield { verses: pageOne, headBlock: 900n };
+        await gate;
+        yield { verses: pageTwo, headBlock: 901n };
+      },
+      async fetchVersesByIds() {
+        return { verses: [], headBlock: 0n };
+      },
+    };
+    const running = runStructureLane({ ...world.deps, reader });
+    try {
+      // Page 1 is durable and the bookmark moved while page 2 is still gated.
+      await waitFor(async () => {
+        const { rows } = await pool.query<{ last_activity_ts: string; last_activity_verse: string | null }>(
+          'SELECT last_activity_ts::text AS last_activity_ts, last_activity_verse::text AS last_activity_verse FROM sync_state WHERE chain_id = $1',
+          [CHAIN_A],
+        );
+        return (
+          rows[0]?.last_activity_ts === '1700001100' && rows[0]?.last_activity_verse === '61'
+        );
+      });
+      expect(await metricsRow(pool, 60n, CHAIN_A)).toBeDefined();
+      expect(await metricsRow(pool, 62n, CHAIN_A)).toBeUndefined();
+      release();
+      const result = await running;
+      expect(result).toEqual({ scanned: 3, written: 3 });
+      const { rows } = await pool.query<{ last_activity_ts: string }>(
+        'SELECT last_activity_ts::text AS last_activity_ts FROM sync_state WHERE chain_id = $1',
+        [CHAIN_A],
+      );
+      expect(rows[0]?.last_activity_ts).toBe('1700001200');
+    } finally {
+      release();
+      await running.catch(() => {});
       await world.pool.end();
     }
   });
