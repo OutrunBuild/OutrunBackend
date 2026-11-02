@@ -12,8 +12,9 @@
 //     when it fails the worker writes NO metric rows and records the
 //     "indexer not ready" state that health reports, retrying with backoff;
 //   - the recompute server is mounted with Task 10's exact dependency shape.
-// The treasury lane's 20-minute pass consumes an injected price snapshot (zero
-// RPC); the daily reconcile lane belongs to Task 16 and is only a slot here.
+// The treasury lane's 20-minute pass consumes a cached Chainlink USD snapshot
+// (refreshed by the price lane, so the pass itself is zero RPC); the daily
+// reconcile lane belongs to Task 16 and is only a slot here.
 import { pathToFileURL } from 'node:url';
 
 import { Client, type Pool } from 'pg';
@@ -40,6 +41,7 @@ import {
 } from './lanes/treasury.ts';
 import { logger as defaultLogger } from './logger.ts';
 import { buildWhitelist, type TreasuryAsset, type TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
+import type { UsdSnapshotReader } from './prices/usd-snapshot.ts';
 import { createRecomputeServer, type RecomputeServer } from './recompute.ts';
 import { createRuntime } from './runtime.ts';
 
@@ -88,6 +90,11 @@ export type WorkerDeps = {
     ports: StructureLanePorts;
   };
   priceReader: PriceGraphReader;
+  /**
+   * Cached Chainlink USD snapshot. The price lane refreshes it before its round;
+   * the treasury lane only reads `treasury.prices`, so that pass stays zero-RPC.
+   */
+  usdSnapshot?: UsdSnapshotReader;
   treasury: {
     balances: TreasuryBalanceReader;
     governors: TreasuryGovernorReader;
@@ -317,14 +324,19 @@ export function startWorker(deps: WorkerDeps): Worker {
       {
         name: 'price',
         intervalMs: deps.intervals?.price ?? deps.config.priceLaneMs,
-        run: () =>
-          runPriceLane({
+        run: async () => {
+          // Refresh the cached feed snapshot first: the treasury pass consumes
+          // this cache and must not issue feed RPC of its own. A failed read
+          // keeps the previous snapshot (the reader logs it).
+          await deps.usdSnapshot?.read();
+          return runPriceLane({
             pool: deps.pool,
             config: deps.config,
             reader: deps.priceReader,
             dirty: deps.structure.dirty,
             logger: log,
-          }),
+          });
+        },
       },
       {
         name: 'rollup',

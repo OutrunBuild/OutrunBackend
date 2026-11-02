@@ -12,6 +12,7 @@
         ]
       },
       "subgraphUrl": "",
+      "nativeUsdFeed": null,
       "contracts": {
         "MemeverseLauncher": "0xA496ee49885648ac2B42162a37F3Df002be41702",
         "MemeverseRegistrarOmnichain": "0x965a10b7b6e937921a4f0E2AcdA4c56ab30f3086",
@@ -68,6 +69,7 @@
         ]
       },
       "subgraphUrl": "",
+      "nativeUsdFeed": "0xd30e2101a97dcbAeBCBC04F14C3f624E67A35165",
       "contracts": {
         "MemeverseLauncher": "0xA496ee49885648ac2B42162a37F3Df002be41702",
         "MemeverseRegistrarOmnichain": "0x965a10b7b6e937921a4f0E2AcdA4c56ab30f3086",
@@ -124,6 +126,7 @@
         ]
       },
       "subgraphUrl": "",
+      "nativeUsdFeed": "0x694AA1769357215DE4FAC081bf1f309aDC325306",
       "contracts": {
         "MemeverseLauncher": "0xA496ee49885648ac2B42162a37F3Df002be41702",
         "MemeverseRegistrationCenter": "0x6887a7d5799609fe6e7719E4441a33826e20e640",

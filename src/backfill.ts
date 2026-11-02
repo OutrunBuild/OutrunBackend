@@ -500,6 +500,9 @@ async function main(): Promise<void> {
   const args = parseBackfillArgs(process.argv.slice(2));
   const runtime = createRuntime();
   try {
+    // Backfill's balance sync writes treasury_usd; refresh the cached feed once
+    // so historical rows are valued at a real price instead of "unpriced".
+    await runtime.usdSnapshot.read();
     const result = await backfill({
       pool: runtime.pool,
       config: runtime.config,

@@ -34,6 +34,8 @@ export type Config = {
   /** Per-request deadline for POST /recompute; the site awaits it after a write. */
   recomputeTimeoutMs: number;
   recomputeToken: string;
+  /** USD price snapshot cache lifetime; the price lane refreshes on this cadence. */
+  priceSnapshotTtlMs: number;
 };
 
 const hexAddress = z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'not a hex address');
@@ -75,6 +77,8 @@ const chainEntrySchema = z.object({
   environment: z.enum(['mainnet', 'testnet']),
   rpc: z.object({ public: z.array(z.string().url()).min(1) }),
   subgraphUrl: z.string(),
+  /** Chainlink native/USD aggregator copy of deployments/{chainId}.json; null = none. */
+  nativeUsdFeed: hexAddress.nullable().default(null),
   contracts: z.record(z.string(), hexAddress),
   treasuryWhitelist: treasuryWhitelistSchema,
 });
@@ -93,6 +97,8 @@ const envSchema = z.object({
   // A site write awaits the recompute call; cap the request well below the
   // structure lane's 5-minute round so a slow batch can never pin the caller.
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
+  // Matches the price lane's 10-minute cadence: one feed read per lane tick.
+  PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
 });
 
 function issueLines(error: z.ZodError): string[] {
@@ -185,6 +191,7 @@ export function loadConfig(env: Env = process.env): Config {
     searchMaxPages: parsedEnv.data.SEARCH_MAX_PAGES,
     recomputePort: parsedEnv.data.RECOMPUTE_PORT,
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
+    priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,
   };
 }
 

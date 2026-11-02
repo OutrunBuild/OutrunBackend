@@ -1,16 +1,14 @@
 // Production assembly shared by the worker and the backfill CLI. Nothing here
 // computes a metric: it reads config/chains.json once (the same validated
 // document loadConfig validates), builds the viem ports the lanes need, and
-// wires the real Graph readers. The only injectable input is the treasury price
-// snapshot: the 20-minute treasury pass must issue no RPC, so it consumes a
-// snapshot supplied by the host. This service has no feed reader of its own
-// (adding one is out of scope), so the default snapshot is empty — native/bnb
-// assets stay in treasury_assets, are excluded from treasury_usd, and health
-// reports them as unpriced.
+// wires the real Graph readers. The treasury price snapshot is a cached
+// Chainlink read (src/prices/usd-snapshot.ts): the 20-minute treasury pass only
+// consumes the cache, so it still issues no RPC. `prices` stays injectable for
+// tests; production defaults to the family snapshot mapped onto every chain.
 import { readFileSync } from 'node:fs';
 
 import { Pool } from 'pg';
-import { isAddress, type Address } from 'viem';
+import { createPublicClient, defineChain, http, isAddress, type Address } from 'viem';
 
 import {
   loadConfig,
@@ -33,6 +31,12 @@ import type { Logger } from 'pino';
 
 import { logger as defaultLogger } from './logger.ts';
 import type { TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
+import {
+  createUsdSnapshotReader,
+  NATIVE_FAMILY_CHAIN_ID,
+  toTreasuryPriceSnapshot,
+  type UsdSnapshotReader,
+} from './prices/usd-snapshot.ts';
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const UASSET_CONTRACT_KEYS = ['UAsset.UUSD', 'UAsset.UETH', 'UAsset.UBNB'] as const;
@@ -58,6 +62,8 @@ export type Runtime = {
     ports: StructureLanePorts;
   };
   priceReader: PriceGraphReader;
+  /** Cached Chainlink USD snapshot; the worker refreshes it on the price tick. */
+  usdSnapshot: UsdSnapshotReader;
   treasury: {
     balances: TreasuryBalanceReader;
     governors: TreasuryGovernorReader;
@@ -66,8 +72,10 @@ export type Runtime = {
 };
 
 export type RuntimeOptions = {
-  /** Current ETH/BNB feed snapshot (×1e8), supplied by the host. */
+  /** Override the ETH/BNB feed snapshot (×1e8), supplied by the host. */
   prices?: () => TreasuryPriceSnapshot;
+  /** Override the Chainlink reader (tests inject a fake transport). */
+  usdSnapshot?: UsdSnapshotReader;
   logger?: Logger;
 };
 
@@ -175,13 +183,15 @@ export function createGraphGovernorReader(
 }
 
 /**
- * Build the process runtime. `prices` stays injectable so this assembly never
- * invents a feed reader; every other collaborator is the real one.
+ * Build the process runtime. `prices` stays injectable so tests never touch the
+ * network; production wires the cached Chainlink reader from the deployment
+ * manifest. Every collaborator is the real one.
  */
 export function createRuntime(env: Env = process.env, options: RuntimeOptions = {}): Runtime {
   const log = options.logger ?? defaultLogger;
   const config = loadConfig(env);
-  const laneChains = laneChainOptions(readChainEntries());
+  const entries = readChainEntries();
+  const laneChains = laneChainOptions(entries);
   const pool = new Pool({ connectionString: config.databaseUrl, max: WORKER_POOL_MAX });
 
   const launcher: Record<number, Address> = {};
@@ -193,8 +203,38 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
     uAssets[chain.chainId] = chain.uAssets;
   }
 
+  // The native (ETH) family is priced off its designated feed chain only; a
+  // chain without its own feed (Base Sepolia) is still valued from that one.
+  const nativeFeed = entries.find((entry) => entry.chainId === NATIVE_FAMILY_CHAIN_ID)?.nativeUsdFeed;
+  const nativeChain = laneChains.find((chain) => chain.chainId === NATIVE_FAMILY_CHAIN_ID);
+  const nativeUsdFeed =
+    nativeFeed !== undefined && nativeFeed !== null && isAddress(nativeFeed) ? nativeFeed : null;
+  const usdSnapshot =
+    options.usdSnapshot ??
+    createUsdSnapshotReader({
+      client:
+        nativeChain === undefined || nativeUsdFeed === null
+          ? null
+          : createPublicClient({
+              chain: defineChain({
+                id: nativeChain.chainId,
+                name: 'ethereum-sepolia',
+                nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+                rpcUrls: { default: { http: [nativeChain.rpcUrl] } },
+              }),
+              transport: http(nativeChain.rpcUrl),
+            }),
+      nativeUsdFeed,
+      ttlMs: config.priceSnapshotTtlMs,
+      logger: log,
+    });
+
   log.info(
-    { chains: laneChains.map((chain) => chain.chainId), pricesInjected: options.prices !== undefined },
+    {
+      chains: laneChains.map((chain) => chain.chainId),
+      pricesInjected: options.prices !== undefined,
+      nativeUsdFeed,
+    },
     'runtime assembled',
   );
 
@@ -208,10 +248,13 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
       ports: createViemStructurePorts({ chains: rpcChains, launcher, uAssets }),
     },
     priceReader: createPriceGraphReader(config),
+    usdSnapshot,
     treasury: {
       balances: createViemTreasuryBalanceReader({ chains: rpcChains }),
       governors: createGraphGovernorReader(config),
-      prices: options.prices ?? (() => ({})),
+      prices:
+        options.prices ??
+        (() => toTreasuryPriceSnapshot(usdSnapshot.current(), config.chains)),
     },
   };
 }
