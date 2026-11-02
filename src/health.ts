@@ -38,21 +38,26 @@ export const DEFAULT_LAG_SECONDS = 3_600;
 /** The site falls back to live after an hour without a beat (spec §9); health uses the same line. */
 export const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
 
-/** Every indexed ranking key in migration 001 — the "sort keys" of spec §14. */
+/** Per-chain ranking keys that stayed on verse_metrics (spec §14). */
 export const SORT_KEY_COLUMNS = [
-  'size_uasset',
-  'market_cap_uasset',
-  'volume_uasset_24h',
   'progress_sort',
-  'omni_holders',
-  'treasury_usd',
-  'staking_apr',
   'created_at',
   'ends_at',
   'unlocks_at',
 ] as const;
 
+/** Verse-level ranking keys now stored once per verse in verse_totals. */
+export const VERSE_SORT_KEY_COLUMNS = [
+  'market_cap_uasset',
+  'size_uasset',
+  'volume_uasset_24h',
+  'omni_holders',
+  'staking_apr',
+  'treasury_usd',
+] as const;
+
 export type SortKeyColumn = (typeof SORT_KEY_COLUMNS)[number];
+export type VerseSortKeyColumn = (typeof VERSE_SORT_KEY_COLUMNS)[number];
 
 export type HealthDeps = {
   pool: Pool;
@@ -112,6 +117,14 @@ export type NullRatioEntry = {
   nullRatio: number;
 };
 
+/** Same alarm for the verse-level keys now stored in verse_totals. */
+export type VerseNullRatioEntry = {
+  column: VerseSortKeyColumn;
+  rows: number;
+  nulls: number;
+  nullRatio: number;
+};
+
 export type HealthReport = {
   /** Indexer ready, heartbeat fresh, no lagging chain. Data-quality warnings do not flip it. */
   ok: boolean;
@@ -130,6 +143,8 @@ export type HealthReport = {
   laggingChains: number[];
   /** Only sort keys above the threshold (nulls > 0 and ratio > threshold). */
   sortKeyNullRatios: NullRatioEntry[];
+  /** Verse-level sort keys (verse_totals) above the same threshold. */
+  verseSortKeyNullRatios: VerseNullRatioEntry[];
   unpricedTreasuryAssets: Partial<Record<TreasurySymbol, number>>;
   unpricedTreasuryAssetTotal: number;
 };
@@ -304,7 +319,11 @@ type ParsedTreasuryNote = {
 };
 
 function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
-  const empty: ParsedTreasuryNote = { unpricedAssets: {}, intervalMs: null, lastDurationMs: null };
+  const empty: ParsedTreasuryNote = {
+    unpricedAssets: {},
+    intervalMs: null,
+    lastDurationMs: null,
+  };
   if (note === null) return empty;
   try {
     const parsed: unknown = JSON.parse(note);
@@ -450,6 +469,24 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     }
   }
 
+  const verseNullColumns = VERSE_SORT_KEY_COLUMNS.map(
+    (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
+  ).join(', ');
+  const verseRatioRows = await deps.pool.query<Record<string, string | number>>(
+    `SELECT count(*)::text AS total, ${verseNullColumns} FROM verse_totals`,
+  );
+  const verseSortKeyNullRatios: VerseNullRatioEntry[] = [];
+  const verseRows = Number(verseRatioRows.rows[0]?.total ?? 0);
+  if (verseRows > 0) {
+    for (const column of VERSE_SORT_KEY_COLUMNS) {
+      const nulls = Number(verseRatioRows.rows[0]?.[`null_${column}`] ?? 0);
+      const nullRatio = nulls / verseRows;
+      if (nulls > 0 && nullRatio > nullThreshold) {
+        verseSortKeyNullRatios.push({ column, rows: verseRows, nulls, nullRatio });
+      }
+    }
+  }
+
   return {
     ok: indexer.ready === true && !heartbeat.stale && laggingChains.length === 0,
     generatedAt: generatedAt.toISOString(),
@@ -460,6 +497,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     chains,
     laggingChains,
     sortKeyNullRatios,
+    verseSortKeyNullRatios,
     unpricedTreasuryAssets,
     unpricedTreasuryAssetTotal,
   };

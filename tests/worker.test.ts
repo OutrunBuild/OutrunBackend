@@ -298,7 +298,7 @@ describe('worker main loop', () => {
   beforeEach(async () => {
     if (!databaseUrl) return;
     indexer.mode = 'ready';
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -442,10 +442,13 @@ describe('worker main loop', () => {
 
   it('feeds the treasury lane its injected price snapshot and reports unpriced assets to health', async () => {
     await pool.query(
-      `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
-       VALUES ('1', $1, 'locked', 'UUSD', false, ARRAY[$1::int],
-               '{"UETH":"1000000000000000000"}'::jsonb)`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('1', $1, 'locked')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
+       VALUES ('1', 'UUSD', false, ARRAY[$1::int], '{"UETH":"1000000000000000000"}'::jsonb)`,
       [CHAIN_A],
     );
     const worker = startWorker(
@@ -474,22 +477,25 @@ describe('worker main loop', () => {
     const prices = (): TreasuryPriceSnapshot => ({
       [CHAIN_A]: { ETH: 2_000n * USD_SCALE, BNB: null },
     });
-    // The stored value is 1% above the current 1 ETH = 2000 valuation.
-    const seed = async (verseId: string): Promise<void> => {
+    const seed = async (verseId: string, storedUsd = 2020): Promise<void> => {
       await pool.query(
-        `INSERT INTO verse_metrics
-           (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-            treasury_assets, treasury_usd)
-         VALUES ($1::numeric, $2, 'locked', 'UUSD', false, ARRAY[$2::int],
-                 '{"UETH":"1000000000000000000"}'::jsonb, 2020)`,
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+         VALUES ($1::numeric, $2, 'locked')`,
         [verseId, CHAIN_A],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals
+           (verse_id, raise_asset, flash_genesis, landed_chain_ids, treasury_assets, treasury_usd)
+         VALUES ($1::numeric, 'UUSD', false, ARRAY[$2::int],
+                 '{"UETH":"1000000000000000000"}'::jsonb, $3::numeric)`,
+        [verseId, CHAIN_A, storedUsd],
       );
     };
     const storedUsd = async (verseId: string): Promise<string | undefined> => {
       const { rows } = await pool.query<{ treasury_usd: string }>(
-        `SELECT treasury_usd::text AS treasury_usd FROM verse_metrics
-         WHERE verse_id = $1::numeric AND chain_id = $2`,
-        [verseId, CHAIN_A],
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_totals
+         WHERE verse_id = $1::numeric`,
+        [verseId],
       );
       return rows[0]?.treasury_usd;
     };
@@ -515,17 +521,17 @@ describe('worker main loop', () => {
       treasury: 10,
     };
 
-    // 200 bps from config: a 1% move is inside the band, so the row is kept.
+    // 500 bps from config: a 1% move is inside the band, so the row is kept.
     await seed('71');
-    const wide: Config = { ...config, treasuryRevalueThresholdBps: 200 };
+    const wide: Config = { ...config, treasuryRevalueThresholdBps: 500 };
     await runOnePass(
       baseDeps({ config: wide, treasury: { ...idleTreasury(), prices }, intervals }),
     );
     expect(await storedUsd('71')).toBe('2020.000000');
 
-    // Default 50 bps: the same move is outside the band and is rewritten.
+    // Default 300 bps (3%): a 4% move is outside the band and is rewritten.
     await pool.query(`DELETE FROM service_heartbeat WHERE id = 'treasury-lane'`);
-    await seed('72');
+    await seed('72', 2080);
     await runOnePass(baseDeps({ treasury: { ...idleTreasury(), prices }, intervals }));
     expect(await storedUsd('72')).toBe('2000.000000');
   });
@@ -535,10 +541,13 @@ describe('worker main loop', () => {
     // refreshed the cache: the startup prime and the price lane, never treasury.
     const feed = createFakeFeed({ ttlMs: 0 });
     await pool.query(
-      `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
-       VALUES ('5', $1, 'locked', 'UUSD', false, ARRAY[$1::int],
-               '{"UETH":"1000000000000000000"}'::jsonb)`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('5', $1, 'locked')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
+       VALUES ('5', 'UUSD', false, ARRAY[$1::int], '{"UETH":"1000000000000000000"}'::jsonb)`,
       [CHAIN_A],
     );
     const treasury: WorkerDeps['treasury'] = {
@@ -576,9 +585,8 @@ describe('worker main loop', () => {
       expect(feed.roundCalls).toBe(afterPriceTick);
 
       const row = await pool.query<{ treasury_usd: string }>(
-        `SELECT treasury_usd::text AS treasury_usd FROM verse_metrics
-         WHERE verse_id = '5'::numeric AND chain_id = $1`,
-        [CHAIN_A],
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_totals
+         WHERE verse_id = '5'::numeric`,
       );
       expect(row.rows[0]?.treasury_usd).toBe('2000.000000');
     } finally {
@@ -591,10 +599,13 @@ describe('worker main loop', () => {
     // first treasury pass write an empty-snapshot (UETH-unpriced) total.
     const feed = createFakeFeed({ readDelayMs: 150 });
     await pool.query(
-      `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
-       VALUES ('7', $1, 'locked', 'UUSD', false, ARRAY[$1::int],
-               '{"UETH":"1000000000000000000"}'::jsonb)`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('7', $1, 'locked')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, treasury_assets)
+       VALUES ('7', 'UUSD', false, ARRAY[$1::int], '{"UETH":"1000000000000000000"}'::jsonb)`,
       [CHAIN_A],
     );
     const treasury: WorkerDeps['treasury'] = {
@@ -617,9 +628,8 @@ describe('worker main loop', () => {
         return row.rows.length === 1;
       });
       const row = await pool.query<{ treasury_usd: string }>(
-        `SELECT treasury_usd::text AS treasury_usd FROM verse_metrics
-         WHERE verse_id = '7'::numeric AND chain_id = $1`,
-        [CHAIN_A],
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_totals
+         WHERE verse_id = '7'::numeric`,
       );
       expect(row.rows[0]?.treasury_usd).toBe('2000.000000');
     } finally {
@@ -629,9 +639,13 @@ describe('worker main loop', () => {
 
   it('drains dirty(treasury) rows on the treasury tick', async () => {
     await pool.query(
-      `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids)
-       VALUES ('1', $1, 'locked', 'UUSD', false, ARRAY[$1::int])`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('1', $1, 'locked')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids)
+       VALUES ('1', 'UUSD', false, ARRAY[$1::int])`,
       [CHAIN_A],
     );
     await pool.query(

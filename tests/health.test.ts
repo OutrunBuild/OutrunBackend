@@ -31,11 +31,18 @@ async function insertMarketRows(
   nullMarketCap: number,
 ): Promise<void> {
   await pool.query(
-    `INSERT INTO verse_metrics (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, market_cap_uasset)
-     SELECT (g + $1::int)::numeric, $2, 'genesis', 'UUSD', false, ARRAY[$2::int],
-            CASE WHEN g <= $3::int THEN NULL ELSE 100 END
-     FROM generate_series(1, $4::int) AS g`,
-    [chainId * 1000, chainId, nullMarketCap, count],
+    `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+     SELECT (g + $1::int)::numeric, $2, 'genesis'
+     FROM generate_series(1, $3::int) AS g`,
+    [chainId * 1000, chainId, count],
+  );
+  // market_cap is verse-level now: one totals row per verse.
+  await pool.query(
+    `INSERT INTO verse_totals (verse_id, raise_asset, market_cap_uasset)
+     SELECT (g + $1::int)::numeric, 'UUSD',
+            CASE WHEN g <= $2::int THEN NULL ELSE 100 END
+     FROM generate_series(1, $3::int) AS g`,
+    [chainId * 1000, nullMarketCap, count],
   );
 }
 
@@ -65,7 +72,7 @@ describe('health report', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -112,7 +119,7 @@ describe('health report', () => {
     expect(report.chains.find((chain) => chain.chainId === CHAIN_B)?.lagging).toBe(false);
   });
 
-  it('reports sort keys whose null ratio exceeds 5%, per chain', async () => {
+  it('reports verse-level sort keys whose null ratio exceeds 5%', async () => {
     // A: 2/20 = 10% null market caps. B: 1/20 = exactly 5%, not above threshold.
     await insertMarketRows(pool, CHAIN_A, 20, 2);
     await insertMarketRows(pool, CHAIN_B, 20, 1);
@@ -124,12 +131,19 @@ describe('health report', () => {
 
     const report = await health({ pool, config });
 
-    const over = report.sortKeyNullRatios.filter((row) => row.column === 'market_cap_uasset');
+    // verse_totals has 40 rows and 3 null market caps: 7.5% across the table.
+    const over = report.verseSortKeyNullRatios.filter(
+      (row) => row.column === 'market_cap_uasset',
+    );
     expect(over).toHaveLength(1);
-    expect(over[0]).toMatchObject({ chainId: CHAIN_A, column: 'market_cap_uasset', rows: 20, nulls: 2 });
-    expect(over[0]?.nullRatio).toBeCloseTo(0.1, 10);
-    // A column with no nulls is never reported.
-    expect(report.sortKeyNullRatios.some((row) => row.column === 'size_uasset')).toBe(false);
+    expect(over[0]).toMatchObject({
+      column: 'market_cap_uasset',
+      rows: 40,
+      nulls: 3,
+    });
+    expect(over[0]?.nullRatio).toBeCloseTo(0.075, 10);
+    // size_uasset is NOT NULL in verse_totals and is never reported.
+    expect(report.verseSortKeyNullRatios.some((row) => row.column === 'size_uasset')).toBe(false);
   });
 
   it('reports heartbeat age and staleness', async () => {

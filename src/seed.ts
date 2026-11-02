@@ -31,61 +31,74 @@ WITH params AS (
     g,
     ((g - 1) / cardinality(p.chains)) + 1 AS verse_id,
     p.chains[((g - 1) % cardinality(p.chains)) + 1] AS chain_id,
-    (ARRAY['genesis', 'locked', 'unlocked'])[(((g - 1) / cardinality(p.chains)) % 3) + 1] AS stage,
-    (ARRAY['UUSD', 'UETH', 'UBNB'])[(((g - 1) / cardinality(p.chains)) % 3) + 1] AS raise_asset
+    (ARRAY['genesis', 'locked', 'unlocked'])[(((g - 1) / cardinality(p.chains)) % 3) + 1] AS stage
   FROM params p, generate_series(1, p.n) AS g
 ), calc AS (
   SELECT
     s.*,
     (1000 + (s.verse_id % 1000))::numeric * 1000000000000000000 AS raised,
-    (s.verse_id % 86400) AS age_seconds,
-    (s.verse_id * 7 % 5000)::int AS holders
+    (s.verse_id * 7 % 5000)::int AS holders,
+    now() - (s.verse_id % 86400) * interval '1 second' AS created_at
   FROM src s
 )
 INSERT INTO verse_metrics (
-  verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, created_at,
-  genesis_raised, leverage_interest, preorder_raised, local_supply, local_holders,
-  size_uasset, progress_sort, local_market_value_uasset, chain_market_cap_uasset,
-  market_cap_uasset, omni_raised, omni_holders, omni_supply, volume_uasset_24h,
-  ends_at, unlocks_at, staking_apr, treasury_assets, treasury_usd,
-  omni_complete, omni_as_of, updated_at)
+  verse_id, chain_id, stage, created_at, genesis_raised, leverage_interest,
+  preorder_raised, local_supply, local_holders, local_market_value_uasset,
+  chain_market_cap_uasset, progress_sort, ends_at, unlocks_at, updated_at)
 SELECT
   c.verse_id::numeric,
   c.chain_id,
   c.stage,
-  c.raise_asset,
-  (c.verse_id % 2 = 0),
-  ARRAY[c.chain_id],
   c.created_at,
   c.raised,
   c.raised / 2,
   c.raised / 10,
   CASE WHEN c.stage = 'locked' THEN c.raised * 10 ELSE NULL END,
   c.holders,
-  c.raised + c.raised / 2,
+  c.raised * 2,
+  c.raised * 2,
   (c.verse_id % 150)::numeric,
-  c.raised * 2,
-  c.raised * 2,
+  c.created_at + interval '1 day',
+  c.created_at + interval '2 days',
+  now()
+FROM calc c
+ON CONFLICT (verse_id, chain_id) DO NOTHING`;
+
+// Verse-level scalars: exactly one row per verse, with the same deterministic
+// null share the old verse_metrics columns carried for EXPLAIN work.
+const SEED_TOTALS_SQL = `
+WITH verses AS (
+  SELECT DISTINCT verse_id, stage, created_at FROM verse_metrics
+), calc AS (
+  SELECT v.*,
+         (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 AS raised,
+         (v.verse_id * 7 % 5000)::int AS holders
+  FROM verses v
+)
+INSERT INTO verse_totals (
+  verse_id, raise_asset, flash_genesis, landed_chain_ids,
+  market_cap_uasset, size_uasset, omni_raised, omni_holders, omni_supply,
+  volume_uasset_24h, staking_apr, treasury_assets, treasury_usd,
+  omni_complete, omni_as_of, updated_at)
+SELECT
+  c.verse_id,
+  (ARRAY['UUSD', 'UETH', 'UBNB'])[((c.verse_id - 1) % 3) + 1],
+  (c.verse_id % 2 = 0),
+  $1::int[],
   CASE WHEN c.verse_id % 20 = 0 THEN NULL ELSE c.raised * 3 END,
+  c.raised + c.raised / 2,
   c.raised + c.raised / 2,
   c.holders,
   CASE WHEN c.stage = 'locked' THEN c.raised * 10 ELSE NULL END,
   CASE WHEN c.verse_id % 20 = 0 THEN NULL ELSE (c.verse_id % 10000)::numeric END,
-  c.created_at + interval '1 day',
-  c.created_at + interval '2 days',
   (c.verse_id % 200)::numeric / 1000,
   '{}'::jsonb,
   CASE WHEN c.verse_id % 20 = 0 THEN NULL ELSE (c.verse_id % 500)::numeric END,
   true,
   c.created_at,
   now()
-FROM (
-  SELECT
-    calc.*,
-    now() - age_seconds * interval '1 second' AS created_at
-  FROM calc
-) c
-ON CONFLICT (verse_id, chain_id) DO NOTHING`;
+FROM calc c
+ON CONFLICT (verse_id) DO NOTHING`;
 
 /** Chain ids from config/chains.json, without requiring the runtime env. */
 export function configuredChainIds(): number[] {
@@ -102,6 +115,7 @@ export async function seed(pool: Pool, options: SeedOptions): Promise<SeedResult
     throw new Error('seed needs a positive integer row count');
   }
   const result = await pool.query(SEED_SQL, [chains, options.synthetic]);
+  await pool.query(SEED_TOTALS_SQL, [chains]);
   return { inserted: result.rowCount ?? 0 };
 }
 

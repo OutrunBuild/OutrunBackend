@@ -103,8 +103,8 @@ const envSchema = z.object({
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
   // Matches the price lane's 10-minute cadence: one feed read per lane tick.
   PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
-  // 50 bps = 0.5%: a revaluation inside this band keeps the stored row version.
-  TREASURY_REVALUE_THRESHOLD_BPS: z.coerce.number().int().min(0).default(50),
+  // 300 bps = 3%: a revaluation inside this band keeps the stored row version.
+  TREASURY_REVALUE_THRESHOLD_BPS: z.coerce.number().int().min(0).default(300),
   // The daily sample size is max(100, ceil(rows / RECONCILE_COVERAGE_DAYS)).
   RECONCILE_COVERAGE_DAYS: z.coerce.number().int().positive().default(30),
 });

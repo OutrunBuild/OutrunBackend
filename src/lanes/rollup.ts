@@ -424,7 +424,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   const candidates = await deps.pool.query<CandidateRow>(
     `SELECT DISTINCT verse_id::text AS verse_id FROM verse_volume_hour
      UNION
-     SELECT DISTINCT verse_id::text AS verse_id FROM verse_metrics
+     SELECT DISTINCT verse_id::text AS verse_id FROM verse_totals
      WHERE volume_uasset_24h IS NOT NULL AND volume_uasset_24h <> 0`,
   );
   const candidateIds = new Set(candidates.rows.map((row) => row.verse_id));
@@ -480,7 +480,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     // A previously non-zero APR whose vault produced no sample in the read
     // window has been frozen for at least the window length: a real 0.
     const stale = await deps.pool.query<CandidateRow>(
-      `SELECT DISTINCT verse_id::text AS verse_id FROM verse_metrics
+      `SELECT DISTINCT verse_id::text AS verse_id FROM verse_totals
        WHERE staking_apr IS NOT NULL AND staking_apr <> 0`,
     );
     for (const row of stale.rows) {
@@ -502,7 +502,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
         const volume = volumeByVerse.get(key) ?? '0';
         const result = await query(
           deps.pool,
-          `UPDATE verse_metrics
+          `UPDATE verse_totals
            SET volume_uasset_24h = $2::numeric, updated_at = now()
            WHERE verse_id = $1::numeric
              AND volume_uasset_24h IS DISTINCT FROM $2::numeric`,
@@ -517,7 +517,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
         const apr = aprByVerse.get(key) ?? null;
         const result = await query(
           deps.pool,
-          `UPDATE verse_metrics
+          `UPDATE verse_totals
            SET staking_apr = $2::numeric, updated_at = now()
            WHERE verse_id = $1::numeric
              AND staking_apr IS DISTINCT FROM $2::numeric`,

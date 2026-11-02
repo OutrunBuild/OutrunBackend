@@ -15,6 +15,7 @@ const migrationsDir = fileURLToPath(new URL('../migrations', import.meta.url));
 
 const SPEC_TABLES = [
   'verse_metrics',
+  'verse_totals',
   'verse_volume_hour',
   'sync_state',
   'threshold_state',
@@ -29,9 +30,6 @@ const VERSE_METRICS_COLUMNS: readonly ExpectedColumn[] = [
   ['verse_id', 'numeric(78,0)', true, ''],
   ['chain_id', 'integer', true, ''],
   ['stage', 'text', true, ''],
-  ['raise_asset', 'text', true, ''],
-  ['flash_genesis', 'boolean', true, ''],
-  ['landed_chain_ids', 'integer[]', true, ''],
   ['created_at', 'timestamp with time zone', false, ''],
   ['genesis_raised', 'numeric(78,0)', true, '0'],
   ['leverage_interest', 'numeric(78,0)', true, '0'],
@@ -39,21 +37,10 @@ const VERSE_METRICS_COLUMNS: readonly ExpectedColumn[] = [
   ['local_supply', 'numeric(78,0)', false, ''],
   ['local_holders', 'integer', false, ''],
   ['local_market_value_uasset', 'numeric(78,0)', false, ''],
-  ['size_uasset', 'numeric(78,0)', true, '0'],
   ['progress_sort', 'numeric(18,6)', false, ''],
   ['chain_market_cap_uasset', 'numeric(78,0)', false, ''],
-  ['market_cap_uasset', 'numeric(78,0)', false, ''],
-  ['omni_raised', 'numeric(78,0)', false, ''],
-  ['omni_holders', 'integer', false, ''],
-  ['omni_supply', 'numeric(78,0)', false, ''],
-  ['volume_uasset_24h', 'numeric(78,0)', false, ''],
   ['ends_at', 'timestamp with time zone', false, ''],
   ['unlocks_at', 'timestamp with time zone', false, ''],
-  ['staking_apr', 'numeric(20,6)', false, ''],
-  ['treasury_assets', 'jsonb', true, `'{}'::jsonb`],
-  ['treasury_usd', 'numeric(38,6)', false, ''],
-  ['omni_complete', 'boolean', true, 'false'],
-  ['omni_as_of', 'timestamp with time zone', false, ''],
   ['updated_at', 'timestamp with time zone', true, 'now()'],
 ];
 
@@ -62,6 +49,25 @@ const VERSE_VOLUME_HOUR_COLUMNS: readonly ExpectedColumn[] = [
   ['chain_id', 'integer', true, ''],
   ['hour_start', 'timestamp with time zone', true, ''],
   ['volume_uasset', 'numeric(78,0)', true, ''],
+];
+
+const VERSE_TOTALS_COLUMNS: readonly ExpectedColumn[] = [
+  ['verse_id', 'numeric(78,0)', true, ''],
+  ['raise_asset', 'text', true, ''],
+  ['flash_genesis', 'boolean', true, 'false'],
+  ['landed_chain_ids', 'integer[]', true, `'{}'::integer[]`],
+  ['market_cap_uasset', 'numeric(78,0)', false, ''],
+  ['size_uasset', 'numeric(78,0)', true, '0'],
+  ['omni_raised', 'numeric(78,0)', false, ''],
+  ['omni_holders', 'integer', false, ''],
+  ['omni_supply', 'numeric(78,0)', false, ''],
+  ['volume_uasset_24h', 'numeric(78,0)', false, ''],
+  ['staking_apr', 'numeric(20,6)', false, ''],
+  ['treasury_assets', 'jsonb', true, `'{}'::jsonb`],
+  ['treasury_usd', 'numeric(38,6)', false, ''],
+  ['omni_complete', 'boolean', true, 'false'],
+  ['omni_as_of', 'timestamp with time zone', false, ''],
+  ['updated_at', 'timestamp with time zone', true, 'now()'],
 ];
 
 const SYNC_STATE_COLUMNS: readonly ExpectedColumn[] = [
@@ -98,20 +104,13 @@ const SERVICE_HEARTBEAT_COLUMNS: readonly ExpectedColumn[] = [
   ['note', 'text', false, ''],
 ];
 
-// verse_metrics indexes: the 10 verse_rank_* sort keys plus verse_chain_asset.
-// size/marketcap/volume carry the raise_asset prefix for cross-asset ranking.
+// verse_metrics keeps only per-chain ranking indexes after 005. The cross-asset
+// keys (size/marketcap/volume/holders/apr/treasury) moved to verse_totals.
 const VERSE_METRICS_INDEXES: ReadonlyMap<string, string> = new Map([
-  ['verse_rank_size', 'chain_id, stage, raise_asset, size_uasset DESC, verse_id DESC'],
-  ['verse_rank_mc', 'chain_id, stage, raise_asset, market_cap_uasset DESC, verse_id DESC'],
-  ['verse_rank_vol', 'chain_id, stage, raise_asset, volume_uasset_24h DESC, verse_id DESC'],
   ['verse_rank_prog', 'chain_id, stage, progress_sort DESC, verse_id DESC'],
-  ['verse_rank_hold', 'chain_id, stage, omni_holders DESC, verse_id DESC'],
-  ['verse_rank_treas', 'chain_id, stage, treasury_usd DESC, verse_id DESC'],
-  ['verse_rank_apr', 'chain_id, stage, staking_apr DESC, verse_id DESC'],
   ['verse_rank_created', 'chain_id, stage, created_at DESC, verse_id DESC'],
   ['verse_rank_end', 'chain_id, stage, ends_at DESC, verse_id DESC'],
   ['verse_rank_unlock', 'chain_id, stage, unlocks_at DESC, verse_id DESC'],
-  ['verse_chain_asset', 'chain_id, raise_asset, stage'],
 ]);
 
 async function migrate(direction: 'up' | 'down', count?: number) {
@@ -210,6 +209,40 @@ async function explainPlan(pool: Pool, sql: string): Promise<ExplainNode> {
   }
 }
 
+type AnalyzedNode = ExplainNode & { 'Actual Rows'?: number };
+
+/**
+ * EXPLAIN ANALYZE over a read-only query. Sort and parallel workers are off so
+ * the ordered index path is the only legal one: that is what proves the site's
+ * `(chain_id, stage)` filter can ride verse_totals' ranking index instead of
+ * building a full sort.
+ */
+async function explainAnalyze(pool: Pool, sql: string): Promise<AnalyzedNode[]> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL enable_seqscan = off');
+    await client.query('SET LOCAL enable_sort = off');
+    await client.query('SET LOCAL max_parallel_workers_per_gather = 0');
+    const { rows } = await client.query<{ 'QUERY PLAN': unknown }>(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`,
+    );
+    const raw = rows[0]?.['QUERY PLAN'];
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('EXPLAIN returned an unexpected payload');
+    }
+    const first = parsed[0] as { Plan?: unknown };
+    if (typeof first.Plan !== 'object' || first.Plan === null) {
+      throw new Error('EXPLAIN payload has no Plan');
+    }
+    return flattenPlan(first.Plan as AnalyzedNode) as AnalyzedNode[];
+  } finally {
+    await client.query('ROLLBACK').catch(() => {});
+    client.release();
+  }
+}
+
 // indexname -> ordered column list exactly as pg reports the definition tail
 async function indexesOn(pool: Pool, table: string): Promise<Map<string, string>> {
   const { rows } = await pool.query<{ indexname: string; indexdef: string }>(
@@ -273,6 +306,39 @@ describe('migrations/001_init (spec §6 schema)', () => {
       'hour_start',
     );
 
+    // 005: verse-level scalars moved to a one-row-per-verse table.
+    expect(await columnsOf(pool, 'verse_totals')).toEqual(VERSE_TOTALS_COLUMNS);
+    expect(await primaryKeyOf(pool, 'verse_totals')).toEqual(['PRIMARY KEY (verse_id)']);
+    const { rows: totalsIndexRows } = await pool.query<{
+      indexname: string;
+      indexdef: string;
+    }>(
+      `SELECT indexname, indexdef FROM pg_indexes
+       WHERE schemaname = 'public' AND tablename = 'verse_totals'`,
+    );
+    const totalsIndexes = new Map(totalsIndexRows.map((row) => [row.indexname, row.indexdef]));
+    expect(totalsIndexes.get('verse_totals_market_cap')).toContain(
+      'USING btree (raise_asset, market_cap_uasset DESC, verse_id DESC)',
+    );
+    expect(totalsIndexes.get('verse_totals_market_cap')).toContain(
+      'WHERE (market_cap_uasset IS NOT NULL)',
+    );
+    expect(totalsIndexes.get('verse_totals_size')).toContain(
+      'USING btree (raise_asset, size_uasset DESC, verse_id DESC)',
+    );
+    expect(totalsIndexes.get('verse_totals_volume')).toContain(
+      'WHERE (volume_uasset_24h IS NOT NULL)',
+    );
+    expect(totalsIndexes.get('verse_totals_holders')).toContain(
+      'USING btree (omni_holders DESC, verse_id DESC)',
+    );
+    expect(totalsIndexes.get('verse_totals_apr')).toContain(
+      'USING btree (staking_apr DESC, verse_id DESC)',
+    );
+    expect(totalsIndexes.get('verse_totals_treasury')).toContain(
+      'WHERE (treasury_usd IS NOT NULL)',
+    );
+
     expect(await columnsOf(pool, 'sync_state')).toEqual(SYNC_STATE_COLUMNS);
     expect(await primaryKeyOf(pool, 'sync_state')).toEqual(['PRIMARY KEY (chain_id)']);
 
@@ -301,12 +367,10 @@ describe('migrations/001_init (spec §6 schema)', () => {
     // A few hundred rows across three chains, with the stage cycling per verse,
     // so the planner sees the same shape as production.
     await pool.query(
-      `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
        SELECT ((g - 1) / 3) + 1,
               (ARRAY[421614, 84532, 11155111])[((g - 1) % 3) + 1],
-              (ARRAY['genesis', 'locked', 'unlocked'])[(((g - 1) / 3) % 3) + 1],
-              'UUSD', false, ARRAY[421614], 1
+              (ARRAY['genesis', 'locked', 'unlocked'])[(((g - 1) / 3) % 3) + 1]
        FROM generate_series(1, 600) AS g`,
     );
     await pool.query('ANALYZE verse_metrics');
@@ -330,8 +394,65 @@ describe('migrations/001_init (spec §6 schema)', () => {
     ).toBe(false);
   });
 
-  itDb('drops just the index on a single down step and restores it on up', async () => {
-    await migrate('down', 1);
+  itDb('plans the site (chain, stage) filter on the totals ranking index at 1% and 30%', async () => {
+    // 100k verses on one chain. Two stage bands match the (chain, stage) filter
+    // at ~1% and ~30%, which is the site's candidate-query shape: per-chain
+    // filter in verse_metrics, verse-level ORDER BY + LIMIT 24 in verse_totals.
+    await pool.query('TRUNCATE verse_metrics, verse_totals');
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       SELECT g, 421614,
+              CASE WHEN g % 100 = 0 THEN 'locked'
+                   WHEN g % 100 BETWEEN 1 AND 30 THEN 'unlocked'
+                   ELSE 'genesis' END
+       FROM generate_series(1, 100000) AS g`,
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, size_uasset, market_cap_uasset)
+       SELECT g, 'UUSD', g, g FROM generate_series(1, 100000) AS g`,
+    );
+    await pool.query('ANALYZE verse_metrics');
+    await pool.query('ANALYZE verse_totals');
+
+    const siteQuery = (stage: string): string => `
+      SELECT t.verse_id, t.market_cap_uasset
+      FROM verse_metrics m
+      JOIN verse_totals t ON t.verse_id = m.verse_id
+      WHERE m.chain_id = 421614 AND m.stage = '${stage}'
+        AND t.raise_asset = 'UUSD' AND t.market_cap_uasset IS NOT NULL
+      ORDER BY t.market_cap_uasset DESC, t.verse_id DESC
+      LIMIT 24`;
+
+    const examined = async (stage: string): Promise<number> => {
+      const nodes = await explainAnalyze(pool, siteQuery(stage));
+      const totalsScan = nodes.find(
+        (node) =>
+          (node['Node Type'] === 'Index Scan' ||
+            node['Node Type'] === 'Index Only Scan') &&
+          node['Index Name'] === 'verse_totals_market_cap',
+      );
+      expect(totalsScan, `${stage} must use verse_totals_market_cap`).toBeDefined();
+      expect(
+        nodes.some((node) => node['Node Type'] === 'Seq Scan'),
+        'no sequential scan on the candidate query',
+      ).toBe(false);
+      const limit = nodes.find((node) => node['Node Type'] === 'Limit');
+      expect(limit?.['Actual Rows']).toBe(24);
+      return totalsScan?.['Actual Rows'] ?? Number.POSITIVE_INFINITY;
+    };
+
+    // 1% selectivity: ~24k verses match, so finding 24 ordered rows examines
+    // ~2.3k index entries. The gate from the brief is 5,000.
+    const onePercent = await examined('locked');
+    expect(onePercent).toBeLessThanOrEqual(5_000);
+    // 30% selectivity: the ordered index yields the page almost immediately.
+    const thirtyPercent = await examined('unlocked');
+    expect(thirtyPercent).toBeLessThanOrEqual(500);
+  });
+
+  itDb('steps down the two most recent migrations and restores them on up', async () => {
+    // 005 (verse_totals) and 004 (the index) are the two most recent steps.
+    await migrate('down', 2);
     expect(await publicTables(pool)).toContain('verse_metrics');
     const { rows: gone } = await pool.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM pg_indexes
@@ -345,6 +466,96 @@ describe('migrations/001_init (spec §6 schema)', () => {
        WHERE schemaname = 'public' AND indexname = 'verse_metrics_stage_verse'`,
     );
     expect(restored[0]?.count).toBe('1');
+  });
+
+  itDb('backfills verse-level values into one totals row per verse', async () => {
+    await migrate('down', 0);
+    await migrate('up', 4);
+    // Two landed chains of one verse carry the same verse-level values; the
+    // per-chain size is the row's own legs and must be summed.
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+          genesis_raised, leverage_interest, size_uasset, market_cap_uasset,
+          omni_raised, omni_holders, omni_complete, treasury_assets, treasury_usd)
+       VALUES
+         ('1', 421614, 'locked', 'UUSD', false, ARRAY[421614, 84532],
+          10, 5, 15, 100, 15, 7, true, '{"UUSD":"1"}'::jsonb, 1),
+         ('1', 84532, 'locked', 'UUSD', false, ARRAY[84532],
+          4, 1, 5, 100, 15, 7, true, '{"UUSD":"1"}'::jsonb, 1)`,
+    );
+    // Inconsistent verse-level value: the backfill reports it (RAISE WARNING)
+    // and stores the deterministic max, never whichever chain came first.
+    await pool.query(
+      `INSERT INTO verse_metrics
+         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
+          size_uasset, market_cap_uasset)
+       VALUES
+         ('2', 421614, 'locked', 'UETH', false, ARRAY[421614], 1, 100),
+         ('2', 84532, 'locked', 'UETH', false, ARRAY[84532], 1, 200)`,
+    );
+
+    await migrate('up', 1);
+
+    const { rows: totals } = await pool.query<{
+      verse_id: string;
+      raise_asset: string;
+      landed_chain_ids: number[];
+      size_uasset: string;
+      market_cap_uasset: string | null;
+      omni_raised: string | null;
+      omni_complete: boolean;
+    }>(
+      `SELECT verse_id::text AS verse_id, raise_asset, landed_chain_ids,
+              size_uasset::text AS size_uasset, market_cap_uasset::text AS market_cap_uasset,
+              omni_raised::text AS omni_raised, omni_complete
+       FROM verse_totals ORDER BY verse_id`,
+    );
+    for (const row of totals) row.landed_chain_ids.sort((a, b) => a - b);
+    expect(totals).toEqual([
+      {
+        verse_id: '1',
+        raise_asset: 'UUSD',
+        landed_chain_ids: [84532, 421614],
+        size_uasset: '20',
+        market_cap_uasset: '100',
+        omni_raised: '15',
+        omni_complete: true,
+      },
+      {
+        verse_id: '2',
+        raise_asset: 'UETH',
+        landed_chain_ids: [84532, 421614],
+        size_uasset: '2',
+        market_cap_uasset: '200',
+        omni_raised: null,
+        omni_complete: false,
+      },
+    ]);
+    // The moved columns are gone from the per-chain table.
+    expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
+      'market_cap_uasset',
+    );
+
+    // Down restores the per-chain shapes: size returns to this row's legs.
+    await migrate('down', 1);
+    const { rows: restored } = await pool.query<{
+      verse_id: string;
+      chain_id: number;
+      size_uasset: string;
+      market_cap_uasset: string | null;
+    }>(
+      `SELECT verse_id::text AS verse_id, chain_id, size_uasset::text AS size_uasset,
+              market_cap_uasset::text AS market_cap_uasset
+       FROM verse_metrics ORDER BY verse_id, chain_id`,
+    );
+    expect(restored).toEqual([
+      { verse_id: '1', chain_id: 84532, size_uasset: '5', market_cap_uasset: '100' },
+      { verse_id: '1', chain_id: 421614, size_uasset: '15', market_cap_uasset: '100' },
+      { verse_id: '2', chain_id: 84532, size_uasset: '0', market_cap_uasset: '200' },
+      { verse_id: '2', chain_id: 421614, size_uasset: '0', market_cap_uasset: '200' },
+    ]);
+    expect(await publicTables(pool)).not.toContain('verse_totals');
   });
 
   itDb('removes all spec tables on down', async () => {
@@ -363,6 +574,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
       '002_backfill_cursor',
       '003_dirty_due_index',
       '004_stage_verse_index',
+      '005_verse_totals',
     ]);
 
     const secondUp = await migrate('up');

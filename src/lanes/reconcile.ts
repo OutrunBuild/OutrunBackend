@@ -169,16 +169,16 @@ type CandidateRow = {
   verse_id: string;
   chain_id: number;
   stage: string;
-  raise_asset: string;
-  flash_genesis: boolean;
-  landed_chain_ids: number[];
+  /** Verse-level identity from verse_totals; null when the row is missing. */
+  raise_asset: string | null;
+  flash_genesis: boolean | null;
+  landed_chain_ids: number[] | null;
   created_at_epoch: string | null;
   genesis_raised: string;
   leverage_interest: string;
   preorder_raised: string;
   local_holders: number | null;
   local_supply: string | null;
-  size_uasset: string;
   progress_sort: string | null;
   ends_at_epoch: string | null;
   unlocks_at_epoch: string | null;
@@ -229,36 +229,38 @@ function fail(state: ChainReportState, log: Logger, message: string, error?: unk
 }
 
 const CANDIDATE_COLUMNS = `
-  verse_id::text AS verse_id,
-  chain_id,
-  stage,
-  raise_asset,
-  flash_genesis,
-  landed_chain_ids,
-  EXTRACT(EPOCH FROM created_at)::bigint::text AS created_at_epoch,
-  genesis_raised::text AS genesis_raised,
-  leverage_interest::text AS leverage_interest,
-  preorder_raised::text AS preorder_raised,
-  local_holders,
-  local_supply::text AS local_supply,
-  size_uasset::text AS size_uasset,
-  progress_sort::text AS progress_sort,
-  EXTRACT(EPOCH FROM ends_at)::bigint::text AS ends_at_epoch,
-  EXTRACT(EPOCH FROM unlocks_at)::bigint::text AS unlocks_at_epoch,
-  treasury_assets,
-  treasury_usd::text AS treasury_usd`;
+  m.verse_id::text AS verse_id,
+  m.chain_id,
+  m.stage,
+  t.raise_asset,
+  t.flash_genesis,
+  t.landed_chain_ids,
+  EXTRACT(EPOCH FROM m.created_at)::bigint::text AS created_at_epoch,
+  m.genesis_raised::text AS genesis_raised,
+  m.leverage_interest::text AS leverage_interest,
+  m.preorder_raised::text AS preorder_raised,
+  m.local_holders,
+  m.local_supply::text AS local_supply,
+  m.progress_sort::text AS progress_sort,
+  EXTRACT(EPOCH FROM m.ends_at)::bigint::text AS ends_at_epoch,
+  EXTRACT(EPOCH FROM m.unlocks_at)::bigint::text AS unlocks_at_epoch,
+  t.treasury_assets,
+  t.treasury_usd::text AS treasury_usd`;
 
 // Rotation window: the next `LIMIT` verse_ids after the persisted cursor.
 // One extra row is read to distinguish "end of chain" from "exactly filled".
 // ORDER BY is qualified: the output alias `verse_id` is cast to text, and an
 // unqualified ORDER BY would sort the text form (lexicographic, not numeric).
+// Treasury is verse-level (verse_totals); a verse with no totals row reads as
+// NULL and is queued as missing.
 // Exported so the plan-regression test can EXPLAIN the exact production SQL.
 export const ROTATION_SQL = `
   SELECT ${CANDIDATE_COLUMNS},
-         (updated_at < now() - ($4::bigint * interval '1 millisecond')) AS dormant
-  FROM verse_metrics
-  WHERE chain_id = $1 AND verse_id >= $2::numeric
-  ORDER BY verse_metrics.verse_id
+         (m.updated_at < now() - ($4::bigint * interval '1 millisecond')) AS dormant
+  FROM verse_metrics m
+  LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+  WHERE m.chain_id = $1 AND m.verse_id >= $2::numeric
+  ORDER BY m.verse_id
   LIMIT $3`;
 
 // Omni backfill channel: rows whose verse-level sum was never written while
@@ -267,12 +269,13 @@ export const ROTATION_SQL = `
 const OMNI_PENDING_SQL = `
   SELECT m.verse_id::text AS verse_id
   FROM verse_metrics m
+  LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
   WHERE m.chain_id = $1
     AND m.verse_id >= $2::numeric
-    AND (m.omni_complete = false OR m.omni_raised IS NULL)
+    AND (COALESCE(t.omni_complete, false) = false OR t.omni_raised IS NULL)
     AND NOT EXISTS (
       SELECT 1
-      FROM unnest(m.landed_chain_ids) AS landed(chain_id)
+      FROM unnest(t.landed_chain_ids) AS landed(chain_id)
       WHERE NOT EXISTS (
         SELECT 1 FROM verse_metrics sibling
         WHERE sibling.verse_id = m.verse_id AND sibling.chain_id = landed.chain_id
@@ -301,25 +304,34 @@ const PREVIOUS_STATE_SQL = `
   FROM service_heartbeat
   WHERE id = $1`;
 
-// Missing-row insert: the structure lane's first-sight identity + structural
-// columns, with no update arm. A concurrent structure write wins; this lane
-// never overwrites a row that appeared between the existence check and here.
+// Missing-row insert: the structure lane's first-sight structural columns for
+// the chain row, plus the verse-level identity row in verse_totals. A
+// concurrent structure write wins; this lane never overwrites a row that
+// appeared between the existence check and here.
 const INSERT_MISSING_SQL = `
   INSERT INTO verse_metrics (
-    verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, created_at,
+    verse_id, chain_id, stage, created_at,
     genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
-    size_uasset, progress_sort, ends_at, unlocks_at, updated_at)
+    progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
-    $1::numeric, $2, $3, $4, $5, $6, to_timestamp($7::double precision),
-    $8::numeric, $9::numeric, $10::numeric, $11, NULL,
-    $12::numeric, $13::numeric, to_timestamp($14::double precision),
-    to_timestamp($15::double precision), now())
+    $1::numeric, $2, $3, to_timestamp($4::double precision),
+    $5::numeric, $6::numeric, $7::numeric, $8, NULL,
+    $9::numeric, to_timestamp($10::double precision),
+    to_timestamp($11::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO NOTHING`;
+
+const INSERT_MISSING_TOTALS_SQL = `
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, updated_at)
+  VALUES ($1::numeric, $2, $3, $4::int[], $5::numeric, now())
+  ON CONFLICT (verse_id) DO NOTHING`;
 
 function treasuryMissing(row: CandidateRow): boolean {
   if (row.treasury_usd !== null) return false;
+  // No verse_totals row at all is the strongest missing signal.
+  if (row.treasury_assets === null) return true;
   const assets = row.treasury_assets;
-  if (typeof assets !== 'object' || assets === null || Array.isArray(assets)) return false;
+  if (typeof assets !== 'object' || Array.isArray(assets)) return false;
   return Object.keys(assets).length === 0;
 }
 
@@ -358,7 +370,6 @@ function diffStructure(
     leverage: graphRow.leverageInterest,
     preorder: graphRow.preorderRaised,
   };
-  if (row.size_uasset !== sizeOf(legs).toString()) fields.push('size_uasset');
 
   const threshold = thresholds.get(raiseAsset);
   if (threshold !== undefined && threshold !== null) {
@@ -519,20 +530,27 @@ async function insertMissingRow(
         graphRow.verseId.toString(),
         graphRow.chainId,
         graphRow.stage,
-        raiseAsset,
-        graphRow.flashGenesis,
-        graphRow.omnichainIds.map((chain) => Number(chain)),
         graphRow.registeredAtTimestamp.toString(),
         graphRow.genesisRaised.toString(),
         graphRow.leverageInterest.toString(),
         graphRow.preorderRaised.toString(),
         graphRow.participantCount,
-        sizeOf(legs).toString(),
         progress === null ? null : progress.toFixed(6),
         graphRow.endTime.toString(),
         graphRow.unlockTime.toString(),
       ],
     );
+    if ((result.rowCount ?? 0) > 0) {
+      // Verse-level identity is written only when this round actually inserted
+      // the chain row; DO NOTHING keeps a concurrent structure write's values.
+      await query(deps.pool, INSERT_MISSING_TOTALS_SQL, [
+        graphRow.verseId.toString(),
+        raiseAsset,
+        graphRow.flashGenesis,
+        graphRow.omnichainIds.map((chain) => Number(chain)),
+        sizeOf(legs).toString(),
+      ]);
+    }
     return (result.rowCount ?? 0) === 0 ? 'present' : 'inserted';
   } catch (error) {
     log.error(
@@ -765,7 +783,7 @@ async function queueMissingTreasury(
     if (!treasuryMissing(candidate)) continue;
     const verseId = BigInt(candidate.verse_id);
     const chains = [
-      ...new Set([candidate.chain_id, ...candidate.landed_chain_ids]),
+      ...new Set([candidate.chain_id, ...(candidate.landed_chain_ids ?? [])]),
     ].sort((a, b) => a - b);
     for (const chainId of chains) {
       if ((deps.config.treasuryWhitelist[chainId]?.length ?? 0) === 0) continue;

@@ -233,7 +233,8 @@ type VerseChainRow = {
   verse_id: string;
   chain_id: number;
   stage: string;
-  raise_asset: string;
+  /** Verse-level identity from verse_totals; null if that row is missing. */
+  raise_asset: string | null;
   genesis_raised: string;
   leverage_interest: string;
   preorder_raised: string;
@@ -304,6 +305,8 @@ type VerseWriteRow = { chainId: number; localValue: string | null; chainCap: str
 
 type VerseWrite = {
   verseId: bigint;
+  /** Verse-level identity needed to create a missing totals row. */
+  raiseAsset: string | null;
   marketCap: string | null;
   rows: VerseWriteRow[];
   /** Landed chains this round could not read (why `marketCap` came out null). */
@@ -311,29 +314,44 @@ type VerseWrite = {
 };
 
 /**
- * One statement, one transaction: every landed-chain row of the verse gets the
- * two per-chain columns from VALUES plus the verse-level market_cap_uasset
- * (spec §8.1: 按 verse 单事务写全部落地链行). Chains without a row cannot be
- * written — there is nothing to write on them — which is exactly why they
- * null the sum instead of quietly dropping out of it.
+ * Per-chain contributions and the verse-level total are different rows now:
+ * local_market_value_uasset / chain_market_cap_uasset stay on verse_metrics,
+ * while market_cap_uasset is one row in verse_totals. No verse-level value is
+ * fanned out to N chain rows.
  */
-function buildVerseUpdate(write: VerseWrite): { sql: string; params: unknown[] } {
-  const params: unknown[] = [write.verseId.toString(), write.marketCap];
+function buildVerseUpdate(write: VerseWrite): {
+  sql: string;
+  params: unknown[];
+  totals: { sql: string; params: unknown[] } | null;
+} {
+  const params: unknown[] = [write.verseId.toString()];
   const tuples = write.rows.map((row) => {
     params.push(row.chainId, row.localValue, row.chainCap);
     const first = params.length - 2; // 1-based placeholder of this tuple's chain_id
     return `($${first}::int, $${first + 1}::numeric, $${first + 2}::numeric)`;
   });
+  const totals =
+    write.raiseAsset === null
+      ? null
+      : {
+          sql: `
+            INSERT INTO verse_totals (verse_id, raise_asset, market_cap_uasset, updated_at)
+            VALUES ($1::numeric, $2, $3::numeric, now())
+            ON CONFLICT (verse_id) DO UPDATE
+            SET market_cap_uasset = EXCLUDED.market_cap_uasset,
+                updated_at = now()`,
+          params: [write.verseId.toString(), write.raiseAsset, write.marketCap],
+        };
   return {
     sql: `
       UPDATE verse_metrics m
       SET local_market_value_uasset = v.local_value,
           chain_market_cap_uasset = v.chain_cap,
-          market_cap_uasset = $2::numeric,
           updated_at = now()
       FROM (VALUES ${tuples.join(', ')}) AS v(chain_id, local_value, chain_cap)
       WHERE m.verse_id = $1::numeric AND m.chain_id = v.chain_id`,
     params,
+    totals,
   };
 }
 
@@ -381,8 +399,10 @@ function computeVerse(
       const pool = configuredChains.includes(chainId)
         ? poolsByChain.get(chainId)?.get(verseId.toString())
         : undefined;
-      const assetAddress = uAssetOf(chainId, row.raise_asset);
-      const uAssetDecimals = uAssetDecimalsOf(chainId, row.raise_asset);
+      const assetAddress =
+        row.raise_asset === null ? null : uAssetOf(chainId, row.raise_asset);
+      const uAssetDecimals =
+        row.raise_asset === null ? null : uAssetDecimalsOf(chainId, row.raise_asset);
       const order = pool === undefined || assetAddress === null
         ? null
         : memecoinOrderOf(pool, assetAddress);
@@ -422,6 +442,7 @@ function computeVerse(
   const marketCap = unresolvable ? null : sumMarketCap(contributions);
   return {
     verseId,
+    raiseAsset: rows.find((row) => row.raise_asset !== null)?.raise_asset ?? null,
     marketCap: marketCap === null ? null : marketCap.toString(),
     rows: writeRows,
     unreadableChains,
@@ -463,11 +484,15 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
   for (const chunk of chunkedBy(verseIds, deps.batchSize ?? PRICE_BATCH_ROWS)) {
     const result = await query<VerseChainRow>(
       deps.pool,
-      `SELECT verse_id::text AS verse_id, chain_id, stage, raise_asset,
-              genesis_raised::text AS genesis_raised, leverage_interest::text AS leverage_interest,
-              preorder_raised::text AS preorder_raised, local_supply::text AS local_supply,
-              market_cap_uasset::text AS market_cap_uasset, landed_chain_ids
-       FROM verse_metrics WHERE verse_id = ANY($1::numeric[])`,
+      `SELECT m.verse_id::text AS verse_id, m.chain_id, m.stage,
+              t.raise_asset AS raise_asset,
+              m.genesis_raised::text AS genesis_raised, m.leverage_interest::text AS leverage_interest,
+              m.preorder_raised::text AS preorder_raised, m.local_supply::text AS local_supply,
+              t.market_cap_uasset::text AS market_cap_uasset,
+              COALESCE(t.landed_chain_ids, '{}'::int[]) AS landed_chain_ids
+       FROM verse_metrics m
+       LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+       WHERE m.verse_id = ANY($1::numeric[])`,
       [chunk.map((verseId) => verseId.toString())],
     );
     for (const row of result.rows) {
@@ -553,8 +578,9 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
         continue;
       }
       if (write.rows.length > 0) {
-        const { sql, params } = buildVerseUpdate(write);
+        const { sql, params, totals } = buildVerseUpdate(write);
         await query(deps.pool, sql, params);
+        if (totals !== null) await query(deps.pool, totals.sql, totals.params);
         await pacer.pace(write.rows.length);
         written += 1;
       }

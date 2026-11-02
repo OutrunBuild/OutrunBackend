@@ -42,7 +42,7 @@ describe('loadConfig', () => {
     expect(config.writeRate).toBe(500);
     expect(config.searchMaxPages).toBe(20);
     expect(config.recomputePort).toBe(4176);
-    expect(config.treasuryRevalueThresholdBps).toBe(50);
+    expect(config.treasuryRevalueThresholdBps).toBe(300);
     expect(config.reconcileCoverageDays).toBe(30);
     expect(config.subgraphUrls).toEqual({
       421614: fullEnv.SUBGRAPH_URL_421614,
@@ -107,7 +107,7 @@ describe('loadConfig', () => {
       WRITE_RATE: '250',
       SEARCH_MAX_PAGES: '5',
       RECOMPUTE_PORT: '4180',
-      TREASURY_REVALUE_THRESHOLD_BPS: '25',
+      TREASURY_REVALUE_THRESHOLD_BPS: '250',
       RECONCILE_COVERAGE_DAYS: '7',
     });
 
@@ -115,7 +115,7 @@ describe('loadConfig', () => {
     expect(config.writeRate).toBe(250);
     expect(config.searchMaxPages).toBe(5);
     expect(config.recomputePort).toBe(4180);
-    expect(config.treasuryRevalueThresholdBps).toBe(25);
+    expect(config.treasuryRevalueThresholdBps).toBe(250);
     expect(config.reconcileCoverageDays).toBe(7);
   });
 

@@ -186,8 +186,10 @@ type MetricRow = { volume_uasset_24h: string | null; staking_apr: string | null 
 
 async function metricRow(pool: Pool, verseId: bigint, chainId: number): Promise<MetricRow | undefined> {
   const { rows } = await pool.query<MetricRow>(
-    `SELECT volume_uasset_24h::text AS volume_uasset_24h, staking_apr::text AS staking_apr
-     FROM verse_metrics WHERE verse_id = $1::numeric AND chain_id = $2`,
+    `SELECT t.volume_uasset_24h::text AS volume_uasset_24h, t.staking_apr::text AS staking_apr
+     FROM verse_metrics m
+     JOIN verse_totals t ON t.verse_id = m.verse_id
+     WHERE m.verse_id = $1::numeric AND m.chain_id = $2`,
     [verseId.toString(), chainId],
   );
   return rows[0];
@@ -204,11 +206,21 @@ async function seedVerse(
   },
 ): Promise<void> {
   await pool.query(
-    `INSERT INTO verse_metrics (
-       verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-       volume_uasset_24h, staking_apr)
-     VALUES ($1::numeric, $2, 'locked', 'UUSD', false, $3, $4::numeric, $5::numeric)`,
-    [p.verseId.toString(), p.chainId, p.landed, p.volume ?? null, p.apr ?? null],
+    `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+     VALUES ($1::numeric, $2, 'locked')`,
+    [p.verseId.toString(), p.chainId],
+  );
+  await pool.query(
+    `INSERT INTO verse_totals (
+       verse_id, raise_asset, flash_genesis, landed_chain_ids, volume_uasset_24h, staking_apr)
+     VALUES ($1::numeric, 'UUSD', false, $2::int[], $3::numeric, $4::numeric)
+     ON CONFLICT (verse_id) DO UPDATE SET
+       landed_chain_ids = (
+         SELECT ARRAY(SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u ORDER BY u)
+       ),
+       volume_uasset_24h = COALESCE(EXCLUDED.volume_uasset_24h, verse_totals.volume_uasset_24h),
+       staking_apr = COALESCE(EXCLUDED.staking_apr, verse_totals.staking_apr)`,
+    [p.verseId.toString(), p.landed, p.volume ?? null, p.apr ?? null],
   );
 }
 
@@ -281,7 +293,7 @@ describe('rollup lane', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, verse_volume_hour, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -400,6 +412,11 @@ describe('rollup lane', () => {
       expect((await metricRow(pool, 12n, CHAIN_A))?.staking_apr).toBe('0.000000');
       expect((await metricRow(pool, 13n, CHAIN_A))?.staking_apr).toBe('2.607142');
       expect((await metricRow(pool, 13n, CHAIN_B))?.staking_apr).toBe('2.607142');
+      // Two landed rows share one verse-level APR row.
+      const { rows: totalsRows } = await pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM verse_totals WHERE verse_id = '13'`,
+      );
+      expect(totalsRows[0]?.count).toBe('1');
       expect((await metricRow(pool, 14n, CHAIN_A))?.staking_apr).toBe('0.000000');
     } finally {
       await world.pool.end();

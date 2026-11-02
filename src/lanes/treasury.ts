@@ -1,10 +1,13 @@
-// Treasury lane (spec §8.1 line 429, §8.3 line 461): the 20-minute pass is
-// SQL-only — it revalues the balances already stored in verse_metrics at the
-// current price snapshot with ZERO RPC — while syncBalances is the single RPC
-// surface (one multicall per verse against the whitelisted tokens held by that
-// verse's governor). Both write verse-level values to every landed-chain row
-// with one `WHERE verse_id = $1` statement, and this lane writes only
-// treasury_assets / treasury_usd (the sole USD column in the schema).
+// Treasury lane (spec §8.1 line 429, §8.3 line 461): treasury is verse-level
+// data, so it lives in verse_totals (one row per verse) instead of being copied
+// onto every landed-chain row of verse_metrics. The revaluation pass is SQL-only
+// — it revalues the balances already stored in verse_totals at the current price
+// snapshot with ZERO RPC — while syncBalances is the single RPC surface (one
+// multicall per verse against the whitelisted tokens held by that verse's
+// governor). Each statement touches exactly one row per verse.
+//
+// The pass revalues every stored verse snapshot in one SQL aggregate + one
+// UPDATE, then the next price change repeats it.
 //
 // treasury_assets stores base-unit integer strings, e.g. {"USDC":"123"}.
 // USD math is BigInt end to end; no value passes through Number.
@@ -34,8 +37,8 @@ import {
 const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 /** Spec §8.1: the treasury lane ticks every 20 minutes. */
 const DEFAULT_TREASURY_INTERVAL_MS = 20 * 60_000;
-/** 50 bps = 0.5%: smaller relative moves do not justify a new row version. */
-const DEFAULT_REVALUE_THRESHOLD_BPS = 50;
+/** 300 bps = 3%: smaller relative moves do not justify a new row version. */
+const DEFAULT_REVALUE_THRESHOLD_BPS = 300;
 
 // ---------------------------------------------------------------------------
 // Ports: the only RPC read (balances) + governor resolution (subgraph)
@@ -72,7 +75,7 @@ export type TreasuryLaneDeps = {
   governors: TreasuryGovernorReader;
   /** Current ETH/BNB feed snapshot per chain, from the service's price cache. */
   prices: () => TreasuryPriceSnapshot;
-  /** Relative change inside which a revaluation keeps the stored row (default 50 bps). */
+  /** Relative change inside which a revaluation keeps the stored row (default 300 bps). */
   thresholdBps?: number;
   /** Configured lane cadence; the reported effective interval is never below it. */
   intervalMs?: number;
@@ -92,7 +95,7 @@ export type TreasurySyncResult = {
 };
 
 export type TreasuryRefreshResult = {
-  /** Verses selected by the pass (distinct verse ids holding a snapshot). */
+  /** Verses with a stored (non-empty) snapshot. */
   candidates: number;
   written: number;
   /** Candidates whose revaluation moved less than the threshold; no row version. */
@@ -119,15 +122,14 @@ export type TreasuryRefreshResult = {
 export type TreasuryLane = {
   /** Event / first-row path: read the whitelist balances once, then revalue. */
   syncBalances(verseId: bigint): Promise<TreasurySyncResult>;
-  /** 20-minute pass: revalue stored balances only. Never calls RPC. */
+  /** 20-minute pass: revalue every stored balance snapshot. Never calls RPC. */
   refreshValuation(): Promise<TreasuryRefreshResult>;
 };
 
 type BalanceRow = {
   chain_id: number;
-  landed_chain_ids: number[];
+  landed_chain_ids: number[] | null;
   treasury_assets: unknown;
-  treasury_usd: string | null;
 };
 
 function errorMessage(error: unknown): string {
@@ -151,8 +153,10 @@ async function query<Row extends QueryResultRow>(
 }
 
 /**
- * One statement, one transaction: every landed row of the verse gets the same
- * verse-level treasury values (spec §8.3).
+ * One statement, one row: the verse's treasury values are written to its single
+ * verse_totals row. The row itself is created by the structure/backfill identity
+ * upsert (raise_asset is NOT NULL and only they know it), so this inserts from
+ * the existing row and degrades to a no-op if it does not exist yet.
  */
 async function writeTreasury(
   pool: Pool,
@@ -162,11 +166,13 @@ async function writeTreasury(
 ): Promise<boolean> {
   const result = await query(
     pool,
-    `UPDATE verse_metrics
-     SET treasury_assets = $2::jsonb,
-         treasury_usd = $3::numeric,
-         updated_at = now()
-     WHERE verse_id = $1::numeric`,
+    `INSERT INTO verse_totals (verse_id, raise_asset, treasury_assets, treasury_usd, updated_at)
+     SELECT t.verse_id, t.raise_asset, $2::jsonb, $3::numeric, now()
+     FROM verse_totals t WHERE t.verse_id = $1::numeric
+     ON CONFLICT (verse_id) DO UPDATE
+     SET treasury_assets = EXCLUDED.treasury_assets,
+         treasury_usd = EXCLUDED.treasury_usd,
+         updated_at = now()`,
     [verseId.toString(), JSON.stringify(assets), usd],
   );
   return (result.rowCount ?? 0) > 0;
@@ -255,7 +261,7 @@ function landedChains(rows: readonly BalanceRow[]): number[] {
   const chains = new Set<number>();
   for (const row of rows) {
     chains.add(row.chain_id);
-    for (const chainId of row.landed_chain_ids) chains.add(chainId);
+    for (const chainId of row.landed_chain_ids ?? []) chains.add(chainId);
   }
   return [...chains].sort((a, b) => a - b);
 }
@@ -296,17 +302,30 @@ function parseUnpricedAssets(value: unknown): Partial<Record<TreasurySymbol, num
 }
 
 /**
- * The whole valuation as SQL. Every money value is numeric: balances are
- * base-unit integers, prices are the ×1e8 feed value, and `div()` truncates
- * each asset's contribution to whole micros before the SUM — exactly the
- * BigInt `(balance * price) / (10^decimals * 100)` per-asset truncation in
- * treasuryUsdMicros. Never float.
+ * The valuation over every stored verse snapshot, as SQL. Every money value
+ * is numeric: balances are base-unit integers, prices are the ×1e8 feed value,
+ * and `div()` truncates each asset's contribution to whole micros before the
+ * SUM — exactly the BigInt `(balance * price) / (10^decimals * 100)` per-asset
+ * truncation in treasuryUsdMicros. Never float.
  *
  * A held (balance > 0) whitelisted asset whose family has no positive price
  * makes the whole verse NULL; it is never silently dropped from the sum.
  */
-const VALUATION_CTES = `
-  WITH whitelist AS (
+const VALUATION_WINDOW_CTES = `
+  WITH candidate_verses AS (
+    SELECT t.verse_id, t.treasury_assets
+    FROM verse_totals t
+    WHERE t.treasury_assets <> '{}'::jsonb
+      AND EXISTS (SELECT 1 FROM verse_metrics m WHERE m.verse_id = t.verse_id)
+  ),
+  verse_rows AS (
+    SELECT DISTINCT ON (m.verse_id) m.verse_id, m.chain_id, t.landed_chain_ids
+    FROM verse_metrics m
+    JOIN candidate_verses c ON c.verse_id = m.verse_id
+    JOIN verse_totals t ON t.verse_id = m.verse_id
+    ORDER BY m.verse_id, m.chain_id
+  ),
+  whitelist AS (
     SELECT (chain.key)::int AS chain_id,
            (entry.value ->> 'symbol') AS symbol,
            (entry.value ->> 'decimals')::int AS decimals,
@@ -320,16 +339,10 @@ const VALUATION_CTES = `
            (chain.value ->> 'BNB')::numeric AS bnb
     FROM jsonb_each($1::jsonb) AS chain(key, value)
   ),
-  candidate_verses AS (
-    SELECT DISTINCT ON (verse_id) verse_id, chain_id, landed_chain_ids, treasury_assets
-    FROM verse_metrics
-    WHERE treasury_assets <> '{}'::jsonb
-    ORDER BY verse_id, chain_id
-  ),
   verse_chains AS (
-    SELECT DISTINCT c.verse_id, landed.chain_id
-    FROM candidate_verses c
-    CROSS JOIN LATERAL unnest(ARRAY[c.chain_id] || c.landed_chain_ids) AS landed(chain_id)
+    SELECT DISTINCT vr.verse_id, landed.chain_id
+    FROM verse_rows vr
+    CROSS JOIN LATERAL unnest(ARRAY[vr.chain_id] || vr.landed_chain_ids) AS landed(chain_id)
   ),
   verse_assets AS (
     SELECT DISTINCT vc.verse_id, w.symbol, w.decimals, w.family
@@ -382,13 +395,12 @@ const VALUATION_CTES = `
   )`;
 
 /**
- * Stats ride one cheap aggregate: `candidates` counts already-stored rows
- * (the same unit as `written`, which is Postgres' rowCount), and the unpriced
- * tally is the per-symbol number of verses holding an unpriceable asset.
+ * Stats and the unpriced tally ride one cheap aggregate: `candidates` counts
+ * verses with a stored snapshot.
  */
-const TREASURY_STATS_SQL = `${VALUATION_CTES}
+const TREASURY_STATS_SQL = `${VALUATION_WINDOW_CTES}
   SELECT
-    (SELECT count(*)::text FROM verse_metrics WHERE treasury_assets <> '{}'::jsonb) AS candidates,
+    (SELECT count(*)::text FROM candidate_verses) AS candidates,
     COALESCE((
       SELECT jsonb_object_agg(held.symbol, held.n)
       FROM (
@@ -402,12 +414,11 @@ const TREASURY_STATS_SQL = `${VALUATION_CTES}
     ), '{}'::jsonb) AS unpriced`;
 
 /**
- * The whole pass: value, threshold, and write in one UPDATE. The outer join is
- * on verse_id, so every landed-chain row of the verse receives the same value.
+ * The whole pass: value, threshold, and write in one UPDATE.
  * A verse that already holds the exact value (including NULL) is not rewritten;
  * a NULL transition (unpriced asset appeared/disappeared) always is.
  */
-const TREASURY_UPDATE_SQL = `${VALUATION_CTES},
+const TREASURY_UPDATE_SQL = `${VALUATION_WINDOW_CTES},
   valuation AS (
     SELECT c.verse_id,
            CASE
@@ -420,19 +431,19 @@ const TREASURY_UPDATE_SQL = `${VALUATION_CTES},
     LEFT JOIN valued v ON v.verse_id = c.verse_id
     LEFT JOIN corrupt corrupt_verses ON corrupt_verses.verse_id = c.verse_id
   )
-  UPDATE verse_metrics m
+  UPDATE verse_totals t
   SET treasury_usd = v.usd,
       updated_at = now()
   FROM valuation v
-  WHERE m.verse_id = v.verse_id
+  WHERE t.verse_id = v.verse_id
     AND NOT v.corrupt
     AND (
-      (v.usd IS NULL AND m.treasury_usd IS NOT NULL)
+      (v.usd IS NULL AND t.treasury_usd IS NOT NULL)
       OR (
         v.usd IS NOT NULL
         AND (
-          m.treasury_usd IS NULL
-          OR abs(v.usd - m.treasury_usd) * 10000 > m.treasury_usd * $3::numeric
+          t.treasury_usd IS NULL
+          OR abs(v.usd - t.treasury_usd) * 10000 > t.treasury_usd * $3::numeric
         )
       )
     )
@@ -462,7 +473,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
 
   // The note is this lane's own state: the price hash decides whether the next
   // pass scans at all, and the duration drives the effective interval health
-  // reports. A read/write failure is logged and never blocks a pass.
+  // reports. A read/write failure
+  // is logged and never blocks a pass.
   async function recordPass(result: TreasuryRefreshResult): Promise<void> {
     try {
       await beatHeartbeat(deps.pool, {
@@ -567,26 +579,26 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       const pricesParam = pricesJson(prices);
       const whitelistParam = whitelistJson(deps.whitelist);
 
-      // One cheap aggregate for the stats; the revaluation below is one UPDATE.
+      // One aggregate for the stats; the revaluation below is one UPDATE.
       // Neither statement transfers per-verse rows to Node.
       const stats = await queryLongOnce<{ candidates: string; unpriced: unknown }>(
         deps.pool,
         TREASURY_STATS_SQL,
         [pricesParam, whitelistParam],
       );
-      const candidates = Number(stats.rows[0]?.candidates ?? 0);
-      const unpricedAssets = parseUnpricedAssets(stats.rows[0]?.unpriced);
+      const statsRow = stats.rows[0];
+      const candidates = Number(statsRow?.candidates ?? 0);
+      const unpricedAssets = parseUnpricedAssets(statsRow?.unpriced);
 
-      // Value + threshold + write all happen in Postgres. `written` is the
-      // actual row count (each landed-chain row of an updated verse).
+      // Value + threshold + write all happen in Postgres, one row per verse.
       const update = await queryLongOnce(
         deps.pool,
         TREASURY_UPDATE_SQL,
         [pricesParam, whitelistParam, thresholdBps],
       );
       const written = update.rowCount ?? 0;
-      // Same row unit on both sides: candidates counts stored rows, written is
-      // the UPDATE's rowCount, so the remainder is the stable/corrupt/NULL-skip.
+      // Same unit on both sides: candidates counts verses, written is the
+      // UPDATE's rowCount, so the remainder is the stable/corrupt/NULL-skip.
       const skippedStable = Math.max(0, candidates - written);
 
       const durationMs = Math.max(0, now() - startedAt);
@@ -608,10 +620,14 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     },
 
     async syncBalances(verseId) {
+      // Structural columns (landed chains) come from verse_metrics; the stored
+      // snapshot is verse-level and comes from verse_totals.
       const rows = await query<BalanceRow>(
         deps.pool,
-        `SELECT chain_id, landed_chain_ids, treasury_assets, treasury_usd::text AS treasury_usd
-         FROM verse_metrics WHERE verse_id = $1::numeric ORDER BY chain_id`,
+        `SELECT m.chain_id, t.landed_chain_ids, t.treasury_assets
+         FROM verse_metrics m
+         LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+         WHERE m.verse_id = $1::numeric ORDER BY m.chain_id`,
         [verseId.toString()],
       );
       if (rows.rows.length === 0) {
@@ -639,7 +655,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
 
       if (governor === null || treasuryChainId === null) {
         // No governor yet is "treasury not verifiable", not a real zero:
-        // writing 0 would remove the row from reconcile's missing-treasury
+        // writing 0 would remove the verse from reconcile's missing-treasury
         // repair channel, which requires treasury_usd IS NULL. A stored
         // non-empty snapshot may simply be a momentarily-null subgraph answer,
         // so it is preserved instead of overwritten.

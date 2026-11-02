@@ -246,14 +246,16 @@ async function metricsRow(
   chainId = CHAIN_A,
 ): Promise<MetricsRow | undefined> {
   const { rows } = await pool.query<MetricsRow>(
-    `SELECT verse_id::text AS verse_id, chain_id, stage, raise_asset,
-            genesis_raised::text AS genesis_raised,
-            leverage_interest::text AS leverage_interest,
-            size_uasset::text AS size_uasset,
-            progress_sort::text AS progress_sort,
-            market_cap_uasset::text AS market_cap_uasset,
-            local_holders, created_at
-     FROM verse_metrics WHERE verse_id = $1 AND chain_id = $2`,
+    `SELECT m.verse_id::text AS verse_id, m.chain_id, m.stage, t.raise_asset,
+            m.genesis_raised::text AS genesis_raised,
+            m.leverage_interest::text AS leverage_interest,
+            t.size_uasset::text AS size_uasset,
+            m.progress_sort::text AS progress_sort,
+            t.market_cap_uasset::text AS market_cap_uasset,
+            m.local_holders, m.created_at
+     FROM verse_metrics m
+     LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+     WHERE m.verse_id = $1::numeric AND m.chain_id = $2`,
     [verseId.toString(), chainId],
   );
   return rows[0];
@@ -304,7 +306,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
 
   beforeEach(async () => {
     await migrationPool.query(
-      'TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat',
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
     );
   });
 

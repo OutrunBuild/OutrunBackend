@@ -369,15 +369,17 @@ type VerseOutcome = { verseId: bigint; error: string | null };
 // the other identity columns keep their first-seen values. progress and
 // local_supply coalesce so a missing read never clobbers the last good value,
 // which also makes replaying a row a no-op (idempotent restart mid tie group).
+// Verse-level identity (raise_asset/flash_genesis/landed_chain_ids) and the
+// verse-level size live in verse_totals and are written by UPSERT_TOTALS_SQL.
 const UPSERT_VERSE_SQL = `
   INSERT INTO verse_metrics (
-    verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, created_at,
+    verse_id, chain_id, stage, created_at,
     genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
-    size_uasset, progress_sort, ends_at, unlocks_at, updated_at)
+    progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
-    $1::numeric, $2, $3, $4, $5, $6, to_timestamp($7::double precision),
-    $8::numeric, $9::numeric, $10::numeric, $11, $12::numeric,
-    $13::numeric, $14::numeric, to_timestamp($15::double precision), to_timestamp($16::double precision), now())
+    $1::numeric, $2, $3, to_timestamp($4::double precision),
+    $5::numeric, $6::numeric, $7::numeric, $8, $9::numeric,
+    $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO UPDATE SET
     stage = EXCLUDED.stage,
     genesis_raised = EXCLUDED.genesis_raised,
@@ -385,29 +387,54 @@ const UPSERT_VERSE_SQL = `
     preorder_raised = EXCLUDED.preorder_raised,
     local_holders = EXCLUDED.local_holders,
     local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
-    size_uasset = EXCLUDED.size_uasset,
     progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
     ends_at = EXCLUDED.ends_at,
     unlocks_at = EXCLUDED.unlocks_at,
     updated_at = now()`;
 
-// Verse-level omni write: the value is a verse-level truth, so one statement
-// covers EVERY stored row of the verse regardless of which chain's row carried
-// the changed landed set (spec §8.3: `WHERE verse_id = $1`). Chain ids are
-// uint32, so Number() is exact.
+// Verse-level identity + aggregate size: one row per verse. The landed set is
+// unioned with the stored value so a concurrent chain round cannot drop a
+// chain that just landed. size_uasset is the sum of every landed chain's
+// genesis+leverage (the old per-chain column only held this chain's share).
+const UPSERT_TOTALS_SQL = `
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, updated_at)
+  VALUES ($1::numeric, $2, $3, $4::int[], $5::numeric, now())
+  ON CONFLICT (verse_id) DO UPDATE SET
+    landed_chain_ids = ARRAY(
+      SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
+      ORDER BY u
+    ),
+    size_uasset = EXCLUDED.size_uasset,
+    updated_at = now()`;
+
+// Verse-level omni write: one row per verse in verse_totals. The statement
+// inserts from the existing totals row (created by UPSERT_TOTALS_SQL above),
+// so it never fabricates identity values.
 const OMNI_COMPLETE_SQL = `
-  UPDATE verse_metrics
-  SET omni_raised = $2::numeric, omni_holders = $3, omni_complete = true,
-      omni_as_of = to_timestamp($4::double precision), updated_at = now()
-  WHERE verse_id = $1::numeric`;
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, omni_raised, omni_holders, omni_complete, omni_as_of, updated_at)
+  SELECT t.verse_id, t.raise_asset, $2::numeric, $3, true,
+         to_timestamp($4::double precision), now()
+  FROM verse_totals t WHERE t.verse_id = $1::numeric
+  ON CONFLICT (verse_id) DO UPDATE SET
+    omni_raised = EXCLUDED.omni_raised,
+    omni_holders = EXCLUDED.omni_holders,
+    omni_complete = true,
+    omni_as_of = EXCLUDED.omni_as_of,
+    updated_at = now()`;
 
 // Partial coverage, never-complete rows: null, never a partial sum. Rows that
 // already hold a complete value keep it (spec §8.1: 保留旧值).
 const OMNI_NULL_SQL = `
-  UPDATE verse_metrics
-  SET omni_raised = NULL, omni_holders = NULL, omni_complete = false, omni_as_of = NULL,
-      updated_at = now()
-  WHERE verse_id = $1::numeric AND NOT omni_complete`;
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, omni_raised, omni_holders, omni_complete, omni_as_of, updated_at)
+  SELECT t.verse_id, t.raise_asset, NULL, NULL, false, NULL, now()
+  FROM verse_totals t WHERE t.verse_id = $1::numeric
+  ON CONFLICT (verse_id) DO UPDATE SET
+    omni_raised = NULL, omni_holders = NULL, omni_complete = false, omni_as_of = NULL,
+    updated_at = now()
+  WHERE verse_totals.omni_complete = false`;
 
 // Threshold-change batch path (spec §8.1: one of the 9 combos changed ->
 // refresh progress for all rows of that (chain, asset)). The modulo form keeps
@@ -422,8 +449,10 @@ const PROGRESS_BATCH_SQL = `
                 ELSE trunc(
                   ((g * 100000000 - (g * 100000000) % $3::numeric) / $3::numeric) / 1000000, 6)
            END AS progress
-    FROM (SELECT verse_id, GREATEST(genesis_raised, leverage_interest) AS g
-          FROM verse_metrics WHERE chain_id = $1 AND raise_asset = $2) legs
+    FROM (SELECT m.verse_id, GREATEST(m.genesis_raised, m.leverage_interest) AS g
+          FROM verse_metrics m
+          JOIN verse_totals t ON t.verse_id = m.verse_id
+          WHERE m.chain_id = $1 AND t.raise_asset = $2) legs
   ) q
   WHERE m.verse_id = q.verse_id AND m.chain_id = $1`;
 
@@ -477,15 +506,25 @@ async function writeVerse(
   });
   const complete = missing.length === 0;
 
+  // Verse-level size = every landed chain's genesis+leverage. The old
+  // verse_metrics.size_uasset only carried this chain's share; the site ranks
+  // across chains, so totals holds the sum.
+  let verseSize = size;
+  for (const chain of landedChains) {
+    if (chain === chainId) continue;
+    const sibling = siblingByChain.get(chain);
+    if (sibling !== undefined) {
+      verseSize += BigInt(sibling.genesis_raised) + BigInt(sibling.leverage_interest);
+    }
+  }
+
   let omniCompleteWrite: { raised: string; holders: number; asOfSec: string | null } | null = null;
   let omniNullWrite = false;
   if (complete) {
-    let omniRaised = size;
     let omniHolders = verse.participantCount;
     for (const chain of landedChains) {
       if (chain === chainId) continue;
       const sibling = siblingByChain.get(chain)!;
-      omniRaised += BigInt(sibling.genesis_raised) + BigInt(sibling.leverage_interest);
       omniHolders += sibling.local_holders!;
     }
     // omni_as_of = min watermark across the landed chains; a chain with no
@@ -500,7 +539,7 @@ async function writeVerse(
       if (asOf === null || ts < asOf) asOf = ts;
     }
     omniCompleteWrite = {
-      raised: omniRaised.toString(),
+      raised: verseSize.toString(),
       holders: omniHolders,
       asOfSec: asOf === null ? null : asOf.toString(),
     };
@@ -523,19 +562,23 @@ async function writeVerse(
     verseIdStr,
     chainId,
     verse.stage,
-    raiseAsset,
-    verse.flashGenesis,
-    landedChains,
     verse.registeredAtTimestamp.toString(),
     verse.genesisRaised.toString(),
     verse.leverageInterest.toString(),
     verse.preorderRaised.toString(),
     verse.participantCount,
     supply === undefined ? null : supply.toString(),
-    size.toString(),
     progress === null ? null : progress.toFixed(6),
     verse.endTime.toString(),
     verse.unlockTime.toString(),
+  ]);
+  // Identity + verse-level size: one row per verse, independent of chain count.
+  await query(ctx.deps.pool, UPSERT_TOTALS_SQL, [
+    verseIdStr,
+    raiseAsset,
+    verse.flashGenesis,
+    landedChains,
+    verseSize.toString(),
   ]);
 
   if (omniCompleteWrite !== null) {
@@ -573,16 +616,21 @@ async function processVerses(
   for (const chunk of chunked(ids, STRUCTURE_BATCH_ROWS)) {
     const selfRows = await query<ExistingVerseRow>(
       pool,
-      `SELECT verse_id, stage, local_supply, omni_complete FROM verse_metrics
-       WHERE chain_id = $1 AND verse_id = ANY($2::numeric[])`,
+      `SELECT m.verse_id, m.stage, m.local_supply,
+              COALESCE(t.omni_complete, false) AS omni_complete
+       FROM verse_metrics m
+       LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+       WHERE m.chain_id = $1 AND m.verse_id = ANY($2::numeric[])`,
       [chainId, chunk],
     );
     for (const row of selfRows.rows) existing.set(row.verse_id, row);
     const legRows = await query<SiblingLegRow>(
       pool,
-      `SELECT verse_id, chain_id, landed_chain_ids, genesis_raised, leverage_interest,
-              local_holders
-       FROM verse_metrics WHERE verse_id = ANY($1::numeric[])`,
+      `SELECT m.verse_id, m.chain_id, COALESCE(t.landed_chain_ids, '{}'::int[]) AS landed_chain_ids,
+              m.genesis_raised, m.leverage_interest, m.local_holders
+       FROM verse_metrics m
+       LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+       WHERE m.verse_id = ANY($1::numeric[])`,
       [chunk],
     );
     for (const row of legRows.rows) {

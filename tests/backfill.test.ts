@@ -202,7 +202,7 @@ describe('backfill', () => {
   beforeEach(async () => {
     decimalsByAddress.clear();
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -279,9 +279,11 @@ describe('backfill', () => {
       treasury_assets: Record<string, string>;
       treasury_usd: string;
     }>(
-      `SELECT raise_asset, progress_sort::text AS progress, size_uasset::text AS size,
-              treasury_assets, treasury_usd::text AS treasury_usd
-       FROM verse_metrics WHERE chain_id = $1 ORDER BY verse_id LIMIT 1`,
+      `SELECT t.raise_asset, m.progress_sort::text AS progress, t.size_uasset::text AS size,
+              t.treasury_assets, t.treasury_usd::text AS treasury_usd
+       FROM verse_metrics m
+       JOIN verse_totals t ON t.verse_id = m.verse_id
+       WHERE m.chain_id = $1 ORDER BY m.verse_id LIMIT 1`,
       [CHAIN_A],
     );
     expect(stored.rows[0]?.raise_asset).toBe('UUSD'); // symbol domain, not the address
@@ -405,10 +407,14 @@ describe('backfill', () => {
 
     await pool.query(
       `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-          genesis_raised, size_uasset, updated_at)
-       VALUES ($1::numeric, $2, 'genesis', 'UUSD', false, ARRAY[$2::int],
-               999000000000000000000, 999000000000000000000, now() + interval '1 hour')`,
+         (verse_id, chain_id, stage, genesis_raised, updated_at)
+       VALUES ($1::numeric, $2, 'genesis', 999000000000000000000, now() + interval '1 hour')`,
+      ['1', CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals
+         (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, updated_at)
+       VALUES ($1::numeric, 'UUSD', false, ARRAY[$2::int], 999000000000000000000, now() + interval '1 hour')`,
       ['1', CHAIN_A],
     );
 
@@ -422,8 +428,10 @@ describe('backfill', () => {
     });
 
     const stored = await pool.query<{ genesis: string; size: string }>(
-      `SELECT genesis_raised::text AS genesis, size_uasset::text AS size
-       FROM verse_metrics WHERE verse_id = '1' AND chain_id = $1`,
+      `SELECT m.genesis_raised::text AS genesis, t.size_uasset::text AS size
+       FROM verse_metrics m
+       JOIN verse_totals t ON t.verse_id = m.verse_id
+       WHERE m.verse_id = '1' AND m.chain_id = $1`,
       [CHAIN_A],
     );
     // The live row's metrics survived; only the live-read treasury landed.
@@ -432,8 +440,7 @@ describe('backfill', () => {
       size: '999000000000000000000',
     });
     const treasuryRow = await pool.query<{ treasury_assets: Record<string, string> }>(
-      `SELECT treasury_assets FROM verse_metrics WHERE verse_id = '1' AND chain_id = $1`,
-      [CHAIN_A],
+      `SELECT treasury_assets FROM verse_totals WHERE verse_id = '1'`,
     );
     expect(treasuryRow.rows[0]?.treasury_assets).toEqual({ UUSD: (5n * E18).toString() });
   });
@@ -444,10 +451,14 @@ describe('backfill', () => {
     const treasury = createFakeTreasury(new Set(['1']));
     await pool.query(
       `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-          genesis_raised, size_uasset, updated_at)
-       VALUES ('1', $1, 'genesis', 'UUSD', false, ARRAY[$1::int],
-               1000, 1000, now() - interval '1 day')`,
+         (verse_id, chain_id, stage, genesis_raised, updated_at)
+       VALUES ('1', $1, 'genesis', 1000, now() - interval '1 day')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals
+         (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, updated_at)
+       VALUES ('1', 'UUSD', false, ARRAY[$1::int], 1000, now() - interval '1 day')`,
       [CHAIN_A],
     );
     // Simulate a live lane committing while the backfill's page is in flight.
@@ -460,10 +471,15 @@ describe('backfill', () => {
       await pool.query(
         `UPDATE verse_metrics
          SET genesis_raised = 999000000000000000000,
-             size_uasset = 999000000000000000000,
              updated_at = now()
          WHERE verse_id = '1' AND chain_id = $1`,
         [CHAIN_A],
+      );
+      await pool.query(
+        `UPDATE verse_totals
+         SET size_uasset = 999000000000000000000,
+             updated_at = now()
+         WHERE verse_id = '1'`,
       );
       await new Promise((resolve) => setTimeout(resolve, 10));
     };
@@ -544,10 +560,14 @@ describe('backfill', () => {
     const reader = new FakeReader(rows, 10);
     const treasury = createFakeTreasury(new Set(['8']));
     await pool.query(
-      `INSERT INTO verse_metrics (
-         verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-         omni_complete, updated_at)
-       VALUES ('8', $1, 'genesis', 'UUSD', false, ARRAY[$1::int], true, now() - interval '1 day')`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, updated_at)
+       VALUES ('8', $1, 'genesis', now() - interval '1 day')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (
+         verse_id, raise_asset, flash_genesis, landed_chain_ids, omni_complete, updated_at)
+       VALUES ('8', 'UUSD', false, ARRAY[$1::int], true, now() - interval '1 day')`,
       [CHAIN_A],
     );
 
@@ -555,8 +575,7 @@ describe('backfill', () => {
     expect(result.chains[0]).toMatchObject({ written: 1 });
 
     const stored = await pool.query<{ omni_complete: boolean }>(
-      `SELECT omni_complete FROM verse_metrics WHERE verse_id = '8' AND chain_id = $1`,
-      [CHAIN_A],
+      `SELECT omni_complete FROM verse_totals WHERE verse_id = '8'`,
     );
     expect(stored.rows[0]?.omni_complete).toBe(false);
   });
@@ -566,18 +585,21 @@ describe('backfill', () => {
     const reader = new FakeReader(rows, 10);
     const treasury = createFakeTreasury(new Set(['9']));
     await pool.query(
-      `INSERT INTO verse_metrics (
-         verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-         omni_complete, updated_at)
-       VALUES ('9', $1, 'genesis', 'UUSD', false, ARRAY[$1::int], true, now() - interval '1 day')`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, updated_at)
+       VALUES ('9', $1, 'genesis', now() - interval '1 day')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (
+         verse_id, raise_asset, flash_genesis, landed_chain_ids, omni_complete, updated_at)
+       VALUES ('9', 'UUSD', false, ARRAY[$1::int], true, now() - interval '1 day')`,
       [CHAIN_A],
     );
 
     await backfill(baseDeps(reader, treasury));
 
     const stored = await pool.query<{ omni_complete: boolean }>(
-      `SELECT omni_complete FROM verse_metrics WHERE verse_id = '9' AND chain_id = $1`,
-      [CHAIN_A],
+      `SELECT omni_complete FROM verse_totals WHERE verse_id = '9'`,
     );
     expect(stored.rows[0]?.omni_complete).toBe(true);
   });

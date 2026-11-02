@@ -21,11 +21,7 @@ import { Client, type Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import type { Config } from './config.ts';
-import {
-  recordIndexerReadiness,
-  recordTreasurySummary,
-  WORKER_HEARTBEAT_ID,
-} from './health.ts';
+import { recordIndexerReadiness, WORKER_HEARTBEAT_ID } from './health.ts';
 import type { DirtyStore } from './ingest/dirty.ts';
 import type { GraphReader } from './ingest/graph.ts';
 import type { WatermarkStore } from './ingest/watermark.ts';
@@ -391,12 +387,8 @@ export function startWorker(deps: WorkerDeps): Worker {
         run: async () => {
           const result = await treasuryLane.refreshValuation();
           const retries = await drainTreasuryDirty(treasuryLane, deps.structure.dirty, log);
-          // Health reads the unpriced tally from this record (T9's return value).
-          try {
-            await recordTreasurySummary(deps.pool, result);
-          } catch (error) {
-            log.warn({ error: errorMessage(error) }, 'could not record the treasury lane summary');
-          }
+          // The lane persists its own note (unpriced tally, cursor, pacing);
+          // health reads those fields from the same heartbeat row.
           return { ...result, dirtyRetried: retries.retried, dirtyFailed: retries.failed };
         },
       },

@@ -357,22 +357,18 @@ async function insertRow(
 ): Promise<void> {
   await pool.query(
     `INSERT INTO verse_metrics (
-       verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, created_at,
+       verse_id, chain_id, stage, created_at,
        genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
-       size_uasset, progress_sort, ends_at, unlocks_at, treasury_assets, treasury_usd
+       progress_sort, ends_at, unlocks_at
      ) VALUES (
-       $1::numeric, $2, $3, $4, $5, $6, to_timestamp($7::double precision),
-       $8::numeric, $9::numeric, $10::numeric, $11, $12::numeric,
-       $13::numeric, $14::numeric, to_timestamp($15::double precision),
-       to_timestamp($16::double precision), $17::jsonb, $18::numeric
+       $1::numeric, $2, $3, to_timestamp($4::double precision),
+       $5::numeric, $6::numeric, $7::numeric, $8, $9::numeric,
+       $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision)
      )`,
     [
       verseId.toString(),
       chainId,
       overrides.stage ?? 'genesis',
-      overrides.raiseAsset ?? 'UUSD',
-      overrides.flashGenesis ?? false,
-      overrides.landed ?? [chainId],
       (overrides.createdAt ?? 1_699_999_000).toString(),
       (overrides.normal ?? 0n).toString(),
       (overrides.leverage ?? 0n).toString(),
@@ -381,10 +377,35 @@ async function insertRow(
       overrides.localSupply === undefined || overrides.localSupply === null
         ? null
         : overrides.localSupply.toString(),
-      (overrides.size ?? 0n).toString(),
       overrides.progress ?? null,
       (overrides.endsAt ?? 1_700_100_000).toString(),
       (overrides.unlocksAt ?? 1_700_200_000).toString(),
+    ],
+  );
+  const defaultSize = (overrides.normal ?? 0n) + (overrides.leverage ?? 0n);
+  await pool.query(
+    `INSERT INTO verse_totals (
+       verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
+       treasury_assets, treasury_usd
+     ) VALUES ($1::numeric, $2, $3, $4::int[], $5::numeric, $6::jsonb, $7::numeric)
+     ON CONFLICT (verse_id) DO UPDATE SET
+       raise_asset = EXCLUDED.raise_asset,
+       flash_genesis = EXCLUDED.flash_genesis,
+       landed_chain_ids = (
+         SELECT ARRAY(SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u ORDER BY u)
+       ),
+       size_uasset = EXCLUDED.size_uasset,
+       treasury_assets = CASE
+         WHEN EXCLUDED.treasury_assets = '{}'::jsonb THEN verse_totals.treasury_assets
+         ELSE EXCLUDED.treasury_assets
+       END,
+       treasury_usd = COALESCE(EXCLUDED.treasury_usd, verse_totals.treasury_usd)`,
+    [
+      verseId.toString(),
+      overrides.raiseAsset ?? 'UUSD',
+      overrides.flashGenesis ?? false,
+      overrides.landed ?? [chainId],
+      (overrides.size ?? defaultSize).toString(),
       JSON.stringify(overrides.treasuryAssets ?? {}),
       overrides.treasuryUsd ?? null,
     ],
@@ -445,11 +466,14 @@ async function storedRow(
   verseId: bigint,
 ): Promise<StoredRow | undefined> {
   const { rows } = await pool.query<StoredRow>(
-    `SELECT stage, size_uasset::text AS size_uasset, local_supply::text AS local_supply,
-            local_holders, genesis_raised::text AS genesis_raised,
-            leverage_interest::text AS leverage_interest,
-            treasury_assets, treasury_usd::text AS treasury_usd
-     FROM verse_metrics WHERE chain_id = $1 AND verse_id = $2::numeric`,
+    `SELECT m.stage, t.size_uasset::text AS size_uasset,
+            m.local_supply::text AS local_supply,
+            m.local_holders, m.genesis_raised::text AS genesis_raised,
+            m.leverage_interest::text AS leverage_interest,
+            t.treasury_assets, t.treasury_usd::text AS treasury_usd
+     FROM verse_metrics m
+     LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+     WHERE m.chain_id = $1 AND m.verse_id = $2::numeric`,
     [chainId, verseId.toString()],
   );
   return rows[0];
@@ -587,7 +611,7 @@ describe('reconcile lane', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -643,15 +667,15 @@ describe('reconcile lane', () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 8n, normal: 50n * E18 });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
-      // Stored structure is wrong (size 0) and the row has been dormant > 7 days.
-      await insertFromVerse(pool, graphRow, { size: 0n });
+      // Stored structure is wrong (holder count) and the row has been dormant > 7 days.
+      await insertFromVerse(pool, graphRow, { holders: 999 });
       await markUpdated(pool, CHAIN_A, 8n, RECONCILE_STALE_MS + DAY_MS);
 
       const result = await world.run();
       expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
 
       // The lane does not write the structure column itself.
-      expect((await storedRow(pool, CHAIN_A, 8n))?.size_uasset).toBe('0');
+      expect((await storedRow(pool, CHAIN_A, 8n))?.local_holders).toBe(999);
       expect(await dirtyRows(pool)).toContainEqual({
         chain_id: CHAIN_A,
         verse_id: '8',
@@ -664,7 +688,7 @@ describe('reconcile lane', () => {
       expect(note?.dormantCandidates).toBe(1);
       expect(note?.sampled).toBe(1);
       expect(note?.mismatches).toEqual([
-        { chainId: CHAIN_A, verseId: '8', fields: ['size_uasset'], dormant: true },
+        { chainId: CHAIN_A, verseId: '8', fields: ['local_holders'], dormant: true },
       ]);
     } finally {
       await world.pool.end();
@@ -675,11 +699,11 @@ describe('reconcile lane', () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 9n, normal: 10n * E18 });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
-      await insertFromVerse(pool, graphRow, { size: 5n });
+      await insertFromVerse(pool, graphRow, { holders: 999 });
 
       const result = await world.run();
       expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
-      expect((await storedRow(pool, CHAIN_A, 9n))?.size_uasset).toBe('5');
+      expect((await storedRow(pool, CHAIN_A, 9n))?.local_holders).toBe(999);
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_A, verse_id: '9', lane: 'structure' },
       ]);
@@ -796,8 +820,8 @@ describe('reconcile lane', () => {
     const world = await setupWorld([], { omniLimit: 0 });
     try {
       await pool.query(
-        `INSERT INTO verse_metrics (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids)
-         SELECT g, $1, 'genesis', 'UUSD', false, ARRAY[$1::int]
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+         SELECT g, $1, 'genesis'
          FROM generate_series(1, $2) AS g`,
         [CHAIN_A, 3_000],
       );
@@ -819,8 +843,8 @@ describe('reconcile lane', () => {
     const world = await setupWorld([], { omniLimit: 0 });
     try {
       await pool.query(
-        `INSERT INTO verse_metrics (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids)
-         SELECT g, $1, 'genesis', 'UUSD', false, ARRAY[$1::int]
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+         SELECT g, $1, 'genesis'
          FROM generate_series(1, $2) AS g`,
         [CHAIN_A, 300_000],
       );
@@ -1263,9 +1287,8 @@ describe('reconcile lane', () => {
 
   it('keeps the rotation and supply scans on an index with no Sort', async () => {
     await pool.query(
-      `INSERT INTO verse_metrics
-         (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
-       SELECT g, $1, 'locked', 'UUSD', false, ARRAY[$1::int], 1
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       SELECT g, $1, 'locked'
        FROM generate_series(1, 5000) AS g`,
       [CHAIN_A],
     );

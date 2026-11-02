@@ -181,10 +181,12 @@ type MarketRow = {
 
 async function marketRow(pool: Pool, verseId: bigint, chainId: number): Promise<MarketRow | undefined> {
   const { rows } = await pool.query<MarketRow>(
-    `SELECT local_market_value_uasset::text AS local_market_value_uasset,
-            chain_market_cap_uasset::text AS chain_market_cap_uasset,
-            market_cap_uasset::text AS market_cap_uasset
-     FROM verse_metrics WHERE verse_id = $1 AND chain_id = $2`,
+    `SELECT m.local_market_value_uasset::text AS local_market_value_uasset,
+            m.chain_market_cap_uasset::text AS chain_market_cap_uasset,
+            t.market_cap_uasset::text AS market_cap_uasset
+     FROM verse_metrics m
+     LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+     WHERE m.verse_id = $1::numeric AND m.chain_id = $2`,
     [verseId.toString(), chainId],
   );
   return rows[0];
@@ -206,17 +208,21 @@ async function seedStoredMarket(
     `UPDATE verse_metrics
      SET local_market_value_uasset = $3::numeric,
          chain_market_cap_uasset = $4::numeric,
-         market_cap_uasset = $5::numeric,
-         updated_at = $6::timestamptz
+         updated_at = $5::timestamptz
      WHERE verse_id = $1::numeric AND chain_id = $2`,
     [
       verseId.toString(),
       chainId,
       asNumeric(stored.local),
       asNumeric(stored.chainCap),
-      asNumeric(stored.marketCap),
       OLD_UPDATED_AT,
     ],
+  );
+  await pool.query(
+    `UPDATE verse_totals
+     SET market_cap_uasset = $2::numeric, updated_at = $3::timestamptz
+     WHERE verse_id = $1::numeric`,
+    [verseId.toString(), asNumeric(stored.marketCap), OLD_UPDATED_AT],
   );
 }
 
@@ -245,22 +251,26 @@ async function seedVerse(
   const leverage = p.leverage ?? 0n;
   await pool.query(
     `INSERT INTO verse_metrics (
-       verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-       genesis_raised, leverage_interest, size_uasset, local_supply)
-     VALUES ($1::numeric, $2, $3, $4, false, $5, $6::numeric, $7::numeric, $8::numeric, $9::numeric)`,
+       verse_id, chain_id, stage, genesis_raised, leverage_interest, local_supply)
+     VALUES ($1::numeric, $2, $3, $4::numeric, $5::numeric, $6::numeric)`,
     [
       p.verseId.toString(),
       p.chainId,
       p.stage,
-      // raise_asset is the whitelist symbol (spec §6/§7); the lane resolves it
-      // back to the chain's uAsset address for the pool comparison.
-      'UUSD',
-      p.landed,
       normal.toString(),
       leverage.toString(),
-      (normal + leverage).toString(),
       p.supply === null || p.supply === undefined ? null : p.supply.toString(),
     ],
+  );
+  await pool.query(
+    `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+     VALUES ($1::numeric, 'UUSD', false, $2::int[], $3::numeric)
+     ON CONFLICT (verse_id) DO UPDATE SET
+       landed_chain_ids = (
+         SELECT ARRAY(SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u ORDER BY u)
+       ),
+       size_uasset = verse_totals.size_uasset + EXCLUDED.size_uasset`,
+    [p.verseId.toString(), p.landed, (normal + leverage).toString()],
   );
 }
 
@@ -335,7 +345,7 @@ describe('price lane', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -388,6 +398,11 @@ describe('price lane', () => {
         chain_market_cap_uasset: (20n * E18).toString(),
         market_cap_uasset: expectedCap,
       });
+      // Three landed rows, one verse-level write: market_cap has one version.
+      const { rows: totalsRows } = await pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM verse_totals WHERE verse_id = '7'`,
+      );
+      expect(totalsRows[0]?.count).toBe('1');
 
       expect(await marketRow(pool, 9n, CHAIN_A)).toEqual({
         local_market_value_uasset: (10n * E18).toString(),

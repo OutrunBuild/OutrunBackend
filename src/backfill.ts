@@ -31,7 +31,7 @@ import {
 import { logger } from './logger.ts';
 import { errorMessageOf } from './redact.ts';
 import { createSharedWritePacer } from './pacing.ts';
-import { progressOf, sizeOf, type FundraisingLegs } from './metrics/derive.ts';
+import { progressOf, type FundraisingLegs } from './metrics/derive.ts';
 import {
   buildWhitelist,
   createRaiseAssetResolver,
@@ -204,14 +204,14 @@ async function countPendingTreasuryRetries(pool: Pool, chainId: number): Promise
  */
 const UPSERT_GUARDED_SQL = `
   INSERT INTO verse_metrics (
-    verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, created_at,
+    verse_id, chain_id, stage, created_at,
     genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
-    size_uasset, progress_sort, ends_at, unlocks_at, updated_at)
+    progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
-    $1::numeric, $2, $3, $4, $5, $6, to_timestamp($7::double precision),
-    $8::numeric, $9::numeric, $10::numeric, $11, $12::numeric,
-    $13::numeric, $14::numeric, to_timestamp($15::double precision),
-    to_timestamp($16::double precision), $17::timestamptz)
+    $1::numeric, $2, $3, to_timestamp($4::double precision),
+    $5::numeric, $6::numeric, $7::numeric, $8, $9::numeric,
+    $10::numeric, to_timestamp($11::double precision),
+    to_timestamp($12::double precision), $13::timestamptz)
   ON CONFLICT (verse_id, chain_id) DO UPDATE SET
     stage = EXCLUDED.stage,
     genesis_raised = EXCLUDED.genesis_raised,
@@ -219,13 +219,38 @@ const UPSERT_GUARDED_SQL = `
     preorder_raised = EXCLUDED.preorder_raised,
     local_holders = EXCLUDED.local_holders,
     local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
-    size_uasset = EXCLUDED.size_uasset,
     progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
     ends_at = EXCLUDED.ends_at,
     unlocks_at = EXCLUDED.unlocks_at,
-    omni_complete = CASE WHEN $18::boolean THEN verse_metrics.omni_complete ELSE false END,
     updated_at = EXCLUDED.updated_at
   WHERE verse_metrics.updated_at < EXCLUDED.updated_at`;
+
+/**
+ * Verse-level identity + size for the row written above. size_uasset is the
+ * sum over every stored chain row (the per-chain value is not stored anymore).
+ * `$6` is the same decimals() == 18 assumption check as the metrics upsert:
+ * a mismatch must not let the verse claim omni completeness.
+ */
+const UPSERT_TOTALS_SQL = `
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
+    omni_complete, updated_at)
+  VALUES (
+    $1::numeric, $2, $3, $4::int[],
+    (SELECT COALESCE(SUM(genesis_raised + leverage_interest), 0)
+     FROM verse_metrics WHERE verse_id = $1::numeric),
+    false, $5::timestamptz)
+  ON CONFLICT (verse_id) DO UPDATE SET
+    raise_asset = EXCLUDED.raise_asset,
+    flash_genesis = EXCLUDED.flash_genesis,
+    landed_chain_ids = ARRAY(
+      SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
+      ORDER BY u
+    ),
+    size_uasset = EXCLUDED.size_uasset,
+    omni_complete = CASE WHEN $6::boolean THEN verse_totals.omni_complete ELSE false END,
+    updated_at = EXCLUDED.updated_at
+  WHERE verse_totals.updated_at < EXCLUDED.updated_at`;
 
 /**
  * Spec §3.2's one-off `decimals() == 18` sample: the fundraising legs of every
@@ -403,24 +428,28 @@ async function backfillChain(
           verse.verseId.toString(),
           chainId,
           verse.stage,
-          raiseAsset,
-          verse.flashGenesis,
-          landed,
           verse.registeredAtTimestamp.toString(),
           verse.genesisRaised.toString(),
           verse.leverageInterest.toString(),
           verse.preorderRaised.toString(),
           verse.participantCount,
           supply === undefined ? null : supply.toString(),
-          sizeOf(legs).toString(),
           progress === null ? null : progress.toFixed(6),
           verse.endTime.toString(),
           verse.unlockTime.toString(),
           versionString,
-          decimalsAssumptionOk,
         ]);
         if ((result.rowCount ?? 0) > 0) written += 1;
         else skipped += 1;
+        // One row per verse: identity + the all-chain size, never fanned out.
+        await query(deps.pool, UPSERT_TOTALS_SQL, [
+          verse.verseId.toString(),
+          raiseAsset,
+          verse.flashGenesis,
+          landed,
+          versionString,
+          decimalsAssumptionOk,
+        ]);
       } catch (error) {
         log.error(
           { chainId, verseId: verse.verseId.toString(), error: errorMessage(error) },

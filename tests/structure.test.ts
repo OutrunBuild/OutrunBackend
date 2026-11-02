@@ -478,7 +478,15 @@ async function metricsRow(
   chainId: number,
 ): Promise<MetricsRow | undefined> {
   const { rows } = await pool.query<MetricsRow>(
-    'SELECT * FROM verse_metrics WHERE verse_id = $1 AND chain_id = $2',
+    `SELECT m.verse_id::text AS verse_id, m.chain_id, m.stage,
+            t.raise_asset, t.flash_genesis, t.landed_chain_ids,
+            m.created_at, m.genesis_raised, m.leverage_interest, m.preorder_raised,
+            m.local_supply, m.local_holders, t.size_uasset, m.progress_sort,
+            t.omni_raised, t.omni_holders, t.omni_complete, t.omni_as_of,
+            m.ends_at, m.unlocks_at
+     FROM verse_metrics m
+     LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+     WHERE m.verse_id = $1::numeric AND m.chain_id = $2`,
     [verseId.toString(), chainId],
   );
   return rows[0];
@@ -558,7 +566,7 @@ describe('structure lane: startup self-check', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -621,7 +629,7 @@ describe('structure lane: writes', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -759,7 +767,8 @@ describe('structure lane: writes', () => {
       // omni_raised = A new (110 + 40) + B stored old (50 + 10), on both landed rows
       expect(await metricsRow(pool, 7n, CHAIN_A)).toMatchObject({
         genesis_raised: (110n * E18).toString(),
-        size_uasset: (150n * E18).toString(),
+        // verse-level size is the all-chain sum = A (110+40) + B (50+10).
+        size_uasset: (210n * E18).toString(),
         omni_raised: (210n * E18).toString(),
         omni_holders: 17,
         omni_complete: true,
@@ -774,6 +783,11 @@ describe('structure lane: writes', () => {
       });
       // omni_as_of = min watermark across landed chains (A advanced, B stayed)
       expect(epochOf(rowB?.omni_as_of ?? null)).toBe(1_700_000_050);
+      // Two landed rows, one verse-level identity/omni row.
+      const { rows: totalsRows } = await pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM verse_totals WHERE verse_id = '7'`,
+      );
+      expect(totalsRows[0]?.count).toBe('1');
 
       // The resume cursor is the lookback window: since = bookmark − 10 min.
       const roundTwoScan = world.graphA.requests
@@ -886,10 +900,14 @@ describe('structure lane: writes', () => {
     try {
       await pool.query(
         `INSERT INTO verse_metrics (
-           verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-           genesis_raised, leverage_interest, local_holders, size_uasset, omni_complete)
-         VALUES ('50', $1, 'genesis', 'UUSD', false, ARRAY[$1::int, $2::int],
-                 $3::numeric, 0, 7, $3::numeric, false)`,
+           verse_id, chain_id, stage, genesis_raised, leverage_interest, local_holders)
+         VALUES ('50', $1, 'genesis', $2::numeric, 0, 7)`,
+        [CHAIN_A, (10n * E18).toString()],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals (
+           verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, omni_complete)
+         VALUES ('50', 'UUSD', false, ARRAY[$1::int, $2::int], $3::numeric, false)`,
         [CHAIN_A, CHAIN_B, (10n * E18).toString()],
       );
 
@@ -927,10 +945,14 @@ describe('structure lane: writes', () => {
       // sum marked complete would publish a wrong number.
       await pool.query(
         `INSERT INTO verse_metrics (
-           verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids,
-           genesis_raised, leverage_interest, local_holders, size_uasset, omni_complete)
-         VALUES ('51', $1, 'genesis', 'UUSD', false, ARRAY[$1::int, $2::int],
-                 $3::numeric, 0, NULL, $3::numeric, false)`,
+           verse_id, chain_id, stage, genesis_raised, leverage_interest, local_holders)
+         VALUES ('51', $1, 'genesis', $2::numeric, 0, NULL)`,
+        [CHAIN_A, (10n * E18).toString()],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals (
+           verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, omni_complete)
+         VALUES ('51', 'UUSD', false, ARRAY[$1::int, $2::int], $3::numeric, false)`,
         [CHAIN_A, CHAIN_B, (10n * E18).toString()],
       );
 
@@ -1115,9 +1137,11 @@ describe('structure lane: writes', () => {
 
       expect(await metricsRow(pool, 10n, CHAIN_A)).toMatchObject({
         stage: 'locked', // stage tracks the lifecycle
-        raise_asset: 'UUSD', // first-seen value kept
+        raise_asset: 'UUSD', // first-seen verse identity kept
         flash_genesis: true,
-        landed_chain_ids: [CHAIN_A],
+        // the verse-level landed set is a union, so the changed omnichain list
+        // is added without dropping the first-seen chain.
+        landed_chain_ids: [CHAIN_B, CHAIN_A],
         local_supply: (42n * E18).toString(), // locked transition read once
       });
       expect(epochOf((await metricsRow(pool, 10n, CHAIN_A))?.created_at ?? null)).toBe(1_699_999_000);
@@ -1202,13 +1226,22 @@ describe('structure lane: writes', () => {
     try {
       // Seed rows directly: the threshold path must not need any verse activity.
       await pool.query(
-        `INSERT INTO verse_metrics (verse_id, chain_id, stage, raise_asset, flash_genesis, landed_chain_ids, genesis_raised, leverage_interest, preorder_raised, size_uasset, progress_sort)
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, preorder_raised, progress_sort)
          VALUES
-           (1, $1::int, 'genesis', $2, false, ARRAY[$1::int], 10, 4, 0, 14, 1),
-           (2, $1::int, 'genesis', $2, false, ARRAY[$1::int], 1, 0, 0, 1, 2),
-           (3, $1::int, 'genesis', $4, false, ARRAY[$1::int], 2, 2, 0, 4, 3),
-           (5, $3::int, 'genesis', $2, false, ARRAY[$3::int], 5, 5, 0, 10, 4)`,
-        [CHAIN_A, 'UUSD', CHAIN_B, 'UETH'],
+           (1, $1::int, 'genesis', 10, 4, 0, 1),
+           (2, $1::int, 'genesis', 1, 0, 0, 2),
+           (3, $1::int, 'genesis', 2, 2, 0, 3),
+           (5, $2::int, 'genesis', 5, 5, 0, 4)`,
+        [CHAIN_A, CHAIN_B],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+         VALUES
+           (1, 'UUSD', false, ARRAY[$1::int], 14),
+           (2, 'UUSD', false, ARRAY[$1::int], 1),
+           (3, 'UETH', false, ARRAY[$1::int], 4),
+           (5, 'UUSD', false, ARRAY[$2::int], 10)`,
+        [CHAIN_A, CHAIN_B],
       );
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n);
       setThreshold(world.rpc, LAUNCHER_B, UUSD, 20n);

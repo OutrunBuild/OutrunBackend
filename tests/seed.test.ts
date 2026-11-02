@@ -34,7 +34,7 @@ describe('synthetic seed', () => {
 
   beforeEach(async () => {
     if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
@@ -54,6 +54,11 @@ describe('synthetic seed', () => {
        FROM verse_metrics`,
     );
     expect(counts.rows[0]).toEqual({ rows: '300', chains: '3', verses: '100' });
+    // Verse-level scalars: exactly one row per verse, not one per chain.
+    const totals = await pool.query<{ rows: string }>(
+      'SELECT count(*)::text AS rows FROM verse_totals',
+    );
+    expect(totals.rows[0]?.rows).toBe('100');
 
     // Replaying the seed is a no-op: the same row identity is skipped.
     const second = await seed(pool, { synthetic: 300, chains });
@@ -77,17 +82,19 @@ describe('synthetic seed', () => {
       treasury: string | null;
       created_at: Date;
     }>(
-      `SELECT verse_id::text AS verse_id,
-              raise_asset,
-              genesis_raised::text AS genesis,
-              leverage_interest::text AS leverage,
-              size_uasset::text AS size,
-              progress_sort::text AS progress,
-              market_cap_uasset::text AS market_cap,
-              volume_uasset_24h::text AS volume,
-              treasury_usd::text AS treasury,
-              created_at
-       FROM verse_metrics ORDER BY verse_id`,
+      `SELECT m.verse_id::text AS verse_id,
+              t.raise_asset,
+              m.genesis_raised::text AS genesis,
+              m.leverage_interest::text AS leverage,
+              t.size_uasset::text AS size,
+              m.progress_sort::text AS progress,
+              t.market_cap_uasset::text AS market_cap,
+              t.volume_uasset_24h::text AS volume,
+              t.treasury_usd::text AS treasury,
+              m.created_at
+       FROM verse_metrics m
+       JOIN verse_totals t ON t.verse_id = m.verse_id
+       ORDER BY m.verse_id`,
     );
     expect(rows.rowCount).toBe(60);
 
