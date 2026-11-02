@@ -94,7 +94,12 @@ export type TreasuryLane = {
   refreshValuation(): Promise<TreasuryRefreshResult>;
 };
 
-type BalanceRow = { chain_id: number; landed_chain_ids: number[] };
+type BalanceRow = {
+  chain_id: number;
+  landed_chain_ids: number[];
+  treasury_assets: unknown;
+  treasury_usd: string | null;
+};
 
 type RefreshRow = {
   verse_id: string;
@@ -131,7 +136,7 @@ async function writeTreasury(
   pool: Pool,
   verseId: bigint,
   assets: Record<string, string>,
-  usd: string,
+  usd: string | null,
 ): Promise<boolean> {
   const result = await query(
     pool,
@@ -264,8 +269,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     async syncBalances(verseId) {
       const rows = await query<BalanceRow>(
         deps.pool,
-        `SELECT chain_id, landed_chain_ids FROM verse_metrics
-         WHERE verse_id = $1::numeric ORDER BY chain_id`,
+        `SELECT chain_id, landed_chain_ids, treasury_assets, treasury_usd::text AS treasury_usd
+         FROM verse_metrics WHERE verse_id = $1::numeric ORDER BY chain_id`,
         [verseId.toString()],
       );
       if (rows.rows.length === 0) {
@@ -292,9 +297,26 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       }
 
       if (governor === null || treasuryChainId === null) {
-        // No governor yet: the verse has no treasury, which is a real zero
-        // (never a null and never a partial sum), and there is nothing to read.
-        const written = await writeTreasury(deps.pool, verseId, {}, formatUsdMicros(0n));
+        // No governor yet is "treasury not verifiable", not a real zero:
+        // writing 0 would remove the row from reconcile's missing-treasury
+        // repair channel, which requires treasury_usd IS NULL. A stored
+        // non-empty snapshot may simply be a momentarily-null subgraph answer,
+        // so it is preserved instead of overwritten.
+        const stored = parseTreasuryAssets(rows.rows[0]!.treasury_assets);
+        const hasSnapshot = stored !== null && stored.size > 0;
+        if (hasSnapshot) {
+          log.warn(
+            { verseId: verseId.toString() },
+            'no governor resolved but a treasury snapshot exists; preserving it',
+          );
+          return {
+            verseId: verseId.toString(),
+            treasuryChainId: null,
+            written: false,
+            failedTokens: [],
+          };
+        }
+        const written = await writeTreasury(deps.pool, verseId, {}, null);
         return {
           verseId: verseId.toString(),
           treasuryChainId: null,

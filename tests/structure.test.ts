@@ -683,6 +683,10 @@ describe('structure lane: writes', () => {
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_A, verse_id: '7', lane: 'price', attempts: 0, last_error: null },
         { chain_id: CHAIN_A, verse_id: '11', lane: 'price', attempts: 0, last_error: null },
+        // First sight requests the treasury snapshot too (one governor lookup,
+        // and a multicall only once the verse has a governor).
+        { chain_id: CHAIN_A, verse_id: '7', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '11', lane: 'treasury', attempts: 0, last_error: null },
       ]);
     } finally {
       await world.pool.end();
@@ -780,6 +784,10 @@ describe('structure lane: writes', () => {
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_B, verse_id: '7', lane: 'price', attempts: 0, last_error: null },
         { chain_id: CHAIN_A, verse_id: '7', lane: 'price', attempts: 0, last_error: null },
+        // First-sight treasury requests from round 1 are still queued (this
+        // test never runs the treasury drain).
+        { chain_id: CHAIN_B, verse_id: '7', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '7', lane: 'treasury', attempts: 0, last_error: null },
       ]);
     } finally {
       await world.pool.end();
@@ -945,6 +953,7 @@ describe('structure lane: writes', () => {
         // the poison verse only queues for structure retry: nothing was written,
         // so the price lane has nothing new to recompute
         { chain_id: CHAIN_A, verse_id: '21', lane: 'structure', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '20', lane: 'treasury', attempts: 0, last_error: null },
       ]);
       // watermark advanced past the poison row (single-row failure must not block it)
       const { rows } = await pool.query<{ last_activity_ts: string; last_activity_verse: string | null }>(
@@ -991,6 +1000,7 @@ describe('structure lane: writes', () => {
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_A, verse_id: '40', lane: 'price', attempts: 0, last_error: null },
         { chain_id: CHAIN_A, verse_id: '41', lane: 'structure', attempts: 1, last_error: expect.stringContaining('missing') },
+        { chain_id: CHAIN_A, verse_id: '40', lane: 'treasury', attempts: 0, last_error: null },
       ]);
     } finally {
       await world.pool.end();
@@ -1080,11 +1090,14 @@ describe('structure lane: writes', () => {
       expect(after?.omni_raised).toBe(before?.omni_raised);
       expect(after?.omni_holders).toBe(before?.omni_holders);
       expect(after?.omni_complete).toBe(before?.omni_complete);
-      // re-enqueueing the price row is a no-op: one row per (chain, verse, lane)
+      // re-enqueueing a row is a no-op: one row per (chain, verse, lane)
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_A, verse_id: '30', lane: 'price', attempts: 0, last_error: null },
         { chain_id: CHAIN_A, verse_id: '31', lane: 'price', attempts: 0, last_error: null },
         { chain_id: CHAIN_A, verse_id: '32', lane: 'price', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '30', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '31', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '32', lane: 'treasury', attempts: 0, last_error: null },
       ]);
     } finally {
       await world.pool.end();

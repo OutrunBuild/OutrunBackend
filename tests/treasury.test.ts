@@ -378,7 +378,7 @@ describe('treasury lane', () => {
     }
   });
 
-  it('writes zero for a verse without a governor and never reads balances', async () => {
+  it('leaves treasury_usd null for a verse without a governor and never reads balances', async () => {
     const world = setupWorld({});
     try {
       await seedRow(pool, { verseId: 21n, chainId: CHAIN_A, landed: [CHAIN_A, CHAIN_B] });
@@ -392,8 +392,40 @@ describe('treasury lane', () => {
         failedTokens: [],
       });
       expect(world.ports.multicalls).toBe(0);
-      expect((await treasuryRow(pool, 21n, CHAIN_A))?.treasury_usd).toBe('0.000000');
+      // NULL keeps the row in reconcile's missing-treasury repair channel; a
+      // zero here would look like a verified empty treasury forever.
+      expect((await treasuryRow(pool, 21n, CHAIN_A))?.treasury_usd).toBeNull();
       expect((await treasuryRow(pool, 21n, CHAIN_B))?.treasury_assets).toEqual({});
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('preserves a stored snapshot when the governor briefly reads as absent', async () => {
+    const world = setupWorld({});
+    try {
+      // Momentarily-null subgraph governor: the verse already has balances.
+      await seedRow(pool, {
+        verseId: 23n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UUSD: (7n * 10n ** 18n).toString() },
+      });
+      await pool.query(
+        `UPDATE verse_metrics SET treasury_usd = 7 WHERE verse_id = '23'::numeric`,
+      );
+
+      const result = await world.lane.syncBalances(23n);
+      expect(result).toEqual({
+        verseId: '23',
+        treasuryChainId: null,
+        written: false,
+        failedTokens: [],
+      });
+      expect((await treasuryRow(pool, 23n, CHAIN_A))?.treasury_assets).toEqual({
+        UUSD: (7n * 10n ** 18n).toString(),
+      });
+      expect((await treasuryRow(pool, 23n, CHAIN_A))?.treasury_usd).toBe('7.000000');
     } finally {
       await world.pool.end();
     }

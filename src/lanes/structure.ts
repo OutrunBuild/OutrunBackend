@@ -507,6 +507,14 @@ async function writeVerse(
   }
 
   await ctx.deps.dirty.enqueueDirty(chainId, verse.verseId, 'price');
+  // First sight also requests the treasury snapshot: treasury balances are
+  // event-driven and otherwise only backfill/reconcile would ever read them,
+  // so a verse registered after launch would keep an empty snapshot forever.
+  // The treasury lane resolves the governor first, so an unsettled verse costs
+  // one Graph lookup, not seven balance calls (spec §16).
+  if (prior === undefined) {
+    await ctx.deps.dirty.enqueueDirty(chainId, verse.verseId, 'treasury');
+  }
 }
 
 async function processVerses(
