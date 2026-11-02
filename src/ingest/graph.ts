@@ -1,6 +1,11 @@
 // Graph reader: hand-written GraphQL documents over fetch (no client library).
 // Paging is keyset style — The Graph caps responses at 1000 rows and deep
 // `skip` is unusable, so pages advance the (lastActivityAt, id) cursor instead.
+// `id_gt` alone is NOT a safe tie-break across page boundaries: ids are compared
+// lexicographically and globally, so a row with a later `lastActivityAt` but a
+// smaller id would be excluded forever. The walk therefore drains one timestamp
+// group at a time (`lastActivityAt_gte = lte = ts AND id_gt lastId`) and only
+// then advances with `lastActivityAt_gt ts`, which carries no id filter.
 // Every document also reads `_meta { block { number } }` so callers get the
 // chain's index head alongside the data. BigInt-typed fields arrive as JSON
 // strings and convert to bigint exactly once here; they never touch Number.
@@ -51,9 +56,10 @@ export type VersePage = {
 export type GraphReader = {
   /**
    * Walk verses with lastActivityAt >= since (ties broken by id ascending)
-   * page by page until exhausted. Yields one VersePage per request; the cursor
-   * advances to the last row of each page, so ties split across pages are
-   * neither duplicated nor dropped. `limit` is the page size (capped at
+   * page by page until exhausted. Yields one VersePage per request. Each
+   * timestamp group is drained with an id cursor before the walk advances to
+   * `lastActivityAt_gt ts`, so a later timestamp whose id sorts before the
+   * previous cursor is still visited. `limit` is the page size (capped at
    * GRAPH_PAGE_MAX) and defaults to it.
    */
   fetchChangedVerses(
@@ -82,9 +88,33 @@ const VERSE_FIELDS = `
     omnichainIds
     lastActivityAt`;
 
-const CHANGED_VERSES_QUERY = `query ChangedVerses($since: BigInt!, $afterId: ID!, $first: Int!) {
+const CHANGED_VERSES_START_QUERY = `query ChangedVersesStart($since: BigInt!, $first: Int!) {
   verses(
-    where: { lastActivityAt_gte: $since, id_gt: $afterId }
+    where: { lastActivityAt_gte: $since }
+    first: $first
+    orderBy: lastActivityAt
+    orderDirection: asc
+  ) {${VERSE_FIELDS}}
+  _meta { block { number } }
+}`;
+
+// Drain the rest of one timestamp group. `id_gt` only ever compares ids WITHIN
+// this group, so a global lexicographic ordering cannot hide a row.
+const CHANGED_VERSES_TIE_QUERY = `query ChangedVersesTie($ts: BigInt!, $afterId: ID!, $first: Int!) {
+  verses(
+    where: { lastActivityAt_gte: $ts, lastActivityAt_lte: $ts, id_gt: $afterId }
+    first: $first
+    orderBy: lastActivityAt
+    orderDirection: asc
+  ) {${VERSE_FIELDS}}
+  _meta { block { number } }
+}`;
+
+// Advance to strictly later activity. No id filter: the whole next group is
+// in scope regardless of its ids.
+const CHANGED_VERSES_AFTER_QUERY = `query ChangedVersesAfter($afterTs: BigInt!, $first: Int!) {
+  verses(
+    where: { lastActivityAt_gt: $afterTs }
     first: $first
     orderBy: lastActivityAt
     orderDirection: asc
@@ -202,30 +232,70 @@ export function createGraphReader(config: Config): GraphReader {
   return {
     async *fetchChangedVerses(chainId, since, afterId, limit = GRAPH_PAGE_MAX) {
       const first = Math.min(limit, GRAPH_PAGE_MAX);
-      let cursorTs = since;
-      let cursorId = afterId;
+      // Three cursor modes: `start` (first page, no id filter), `tie` (one
+      // timestamp group, id_gt inside it) and `after` (strictly later activity,
+      // no id filter). A full page always hands over to `tie` at its last
+      // (ts, id), so a page boundary inside a group is drained by id next.
+      let mode: 'start' | 'tie' | 'after' = afterId === '' ? 'start' : 'tie';
+      let tieTs = since;
+      let tieId = afterId;
+      let afterTs = since;
       while (true) {
-        const { verses, headBlock } = await execute(config, chainId, CHANGED_VERSES_QUERY, {
-          since: cursorTs.toString(),
-          afterId: cursorId,
-          first,
-        });
-        if (verses.length === 0) return;
+        let query: string;
+        let variables: Record<string, unknown>;
+        if (mode === 'start') {
+          query = CHANGED_VERSES_START_QUERY;
+          variables = { since: since.toString(), first };
+        } else if (mode === 'tie') {
+          query = CHANGED_VERSES_TIE_QUERY;
+          variables = { ts: tieTs.toString(), afterId: tieId, first };
+        } else {
+          query = CHANGED_VERSES_AFTER_QUERY;
+          variables = { afterTs: afterTs.toString(), first };
+        }
+        const { verses, headBlock } = await execute(config, chainId, query, variables);
+
+        if (verses.length === 0) {
+          // An exhausted tie group is not the end of the walk: rows with a
+          // later timestamp still follow.
+          if (mode === 'tie') {
+            afterTs = tieTs;
+            mode = 'after';
+            continue;
+          }
+          return;
+        }
+
         const last = verses[verses.length - 1]!;
         const lastTs = BigInt(last.lastActivityAt);
-        // The endpoint promises (lastActivityAt asc, id asc) with unique ids,
-        // so every page's last row must move the cursor strictly forward; a
-        // port that repeats a full page would otherwise loop forever.
-        if (lastTs < cursorTs || (lastTs === cursorTs && last.id <= cursorId)) {
+        if (mode === 'tie' && (lastTs !== tieTs || last.id <= tieId)) {
           throw new GraphError(
-            `subgraph for chain ${chainId} returned a page that does not advance the keyset cursor`,
+            `subgraph for chain ${chainId} returned a tie page that does not advance the id cursor`,
             chainId,
           );
         }
+        if (mode === 'after' && lastTs <= afterTs) {
+          throw new GraphError(
+            `subgraph for chain ${chainId} returned an activity page that does not advance the timestamp cursor`,
+            chainId,
+          );
+        }
+
         yield { verses: verses.map(decodeVerse), headBlock };
-        if (verses.length < first) return;
-        cursorTs = lastTs;
-        cursorId = last.id;
+
+        if (verses.length < first) {
+          if (mode === 'tie') {
+            // The group is fully drained; later timestamps may still exist.
+            afterTs = tieTs;
+            mode = 'after';
+            continue;
+          }
+          return;
+        }
+        // Full page: continue inside the last row's timestamp group by id.
+        tieTs = lastTs;
+        tieId = last.id;
+        mode = 'tie';
       }
     },
 

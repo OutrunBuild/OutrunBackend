@@ -132,13 +132,27 @@ function byKeyset(a: FakeVerse, b: FakeVerse): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-/** Faithful graph-node semantics for `lastActivityAt_gte` + `id_gt` + first. */
+/** Faithful graph-node semantics for the three reader documents. */
 function keysetPage(dataset: FakeVerse[], variables: Record<string, unknown>): FakeVerse[] {
-  const since = BigInt(String(variables.since));
-  const afterId = String(variables.afterId ?? '');
   const first = Number(variables.first);
+  if (variables.afterTs !== undefined) {
+    const afterTs = BigInt(String(variables.afterTs));
+    return dataset
+      .filter((row) => BigInt(row.lastActivityAt) > afterTs)
+      .sort(byKeyset)
+      .slice(0, first);
+  }
+  if (variables.ts !== undefined) {
+    const ts = BigInt(String(variables.ts));
+    const afterId = String(variables.afterId ?? '');
+    return dataset
+      .filter((row) => BigInt(row.lastActivityAt) === ts && row.id > afterId)
+      .sort(byKeyset)
+      .slice(0, first);
+  }
+  const since = BigInt(String(variables.since));
   return dataset
-    .filter((row) => BigInt(row.lastActivityAt) >= since && row.id > afterId)
+    .filter((row) => BigInt(row.lastActivityAt) >= since)
     .sort(byKeyset)
     .slice(0, first);
 }
@@ -181,7 +195,7 @@ describe('createGraphReader / fetchChangedVerses', () => {
     await graph.close();
   });
 
-  it('walks a 1500-row page set in two keyset pages without duplicates or gaps', async () => {
+  it('walks a 1500-row page set without duplicates or gaps', async () => {
     const reader = createGraphReader(loadConfig(envPointingAt(graph.url)));
 
     const collected: string[] = [];
@@ -192,13 +206,16 @@ describe('createGraphReader / fetchChangedVerses', () => {
       expect(page.headBlock).toBe(424242n);
     }
 
-    expect(pageLengths).toEqual([1000, 500]);
-    expect(graph.requests).toHaveLength(2);
+    // The page boundary lands inside the ts=333 tie group, so the tie drain
+    // finishes that group (2 rows) before the strict-activity page follows.
+    expect(pageLengths).toEqual([1000, 2, 498]);
+    // start page, one empty tie-group probe, then the strict-activity page
+    expect(graph.requests).toHaveLength(3);
     // exactly the dataset, in the endpoint's (lastActivityAt, id) order
     expect(collected).toEqual(sortedIds);
   });
 
-  it('sends the keyset filter shape and advances both cursor components', async () => {
+  it('sends the start/tie/after filter shapes and advances both cursor components', async () => {
     graph.requests.length = 0;
     const reader = createGraphReader(loadConfig(envPointingAt(graph.url)));
 
@@ -207,11 +224,9 @@ describe('createGraphReader / fetchChangedVerses', () => {
       pages.push(page);
     }
 
-    const [first, second] = graph.requests;
-    expect(first?.variables).toEqual({ since: '0', afterId: '', first: 1000 });
+    const [first, tie, after] = graph.requests;
+    expect(first?.variables).toEqual({ since: '0', first: 1000 });
     for (const request of graph.requests) {
-      expect(request.query).toContain('lastActivityAt_gte: $since');
-      expect(request.query).toContain('id_gt: $afterId');
       expect(request.query).toContain('first: $first');
       expect(request.query).toContain('orderBy: lastActivityAt');
       expect(request.query).toContain('orderDirection: asc');
@@ -219,13 +234,51 @@ describe('createGraphReader / fetchChangedVerses', () => {
       expect(request.query).toContain('block');
       expect(request.query).toContain('number');
     }
-    // page 2 continues from the last row of page 1 — both ts and id
+    // The first page drains its last timestamp group by id, then the walk
+    // advances with lastActivityAt_gt (no id filter).
     const pageOneLast = pages[0]!.verses[pages[0]!.verses.length - 1]!;
-    expect(second?.variables).toEqual({
-      since: pageOneLast.lastActivityAt.toString(),
+    expect(tie?.query).toContain('lastActivityAt_gte: $ts');
+    expect(tie?.query).toContain('lastActivityAt_lte: $ts');
+    expect(tie?.query).toContain('id_gt: $afterId');
+    expect(tie?.variables).toEqual({
+      ts: pageOneLast.lastActivityAt.toString(),
       afterId: pageOneLast.id,
       first: 1000,
     });
+    expect(after?.query).toContain('lastActivityAt_gt: $afterTs');
+    expect(after?.query).not.toContain('id_gt');
+    expect(after?.variables).toEqual({
+      afterTs: pageOneLast.lastActivityAt.toString(),
+      first: 1000,
+    });
+  });
+
+  it('never drops a low-id row with later activity across a page boundary', async () => {
+    // Ids are lexicographic strings: `421614-1` sorts before `421614-10`. A
+    // global `id_gt` cursor would exclude the later-activity row forever.
+    const rows: FakeVerse[] = [
+      { ...buildDataset()[0]!, id: '421614-9', verseId: '9', lastActivityAt: '100' },
+      { ...buildDataset()[0]!, id: '421614-10', verseId: '10', lastActivityAt: '100' },
+      { ...buildDataset()[0]!, id: '421614-1', verseId: '1', lastActivityAt: '200' },
+      { ...buildDataset()[0]!, id: '421614-2', verseId: '2', lastActivityAt: '200' },
+    ];
+    const straddle = await startFakeGraph(keysetHandler(rows));
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(straddle.url)));
+      const collected: string[] = [];
+      for await (const page of reader.fetchChangedVerses(421614, 0n, '', 2)) {
+        collected.push(...page.verses.map((row) => row.id));
+      }
+      expect(collected).toEqual(['421614-10', '421614-9', '421614-1', '421614-2']);
+      // The tie cursor never advances past an id the walk has not visited.
+      const tieRequests = straddle.requests.filter((request) => request.variables.ts !== undefined);
+      expect(tieRequests.map((request) => request.variables.afterId)).toEqual([
+        '421614-9',
+        '421614-2',
+      ]);
+    } finally {
+      await straddle.close();
+    }
   });
 
   it('decodes numeric fields as BigInt and keeps 2^200-scale verse ids exact', async () => {

@@ -117,13 +117,27 @@ function byKeyset(a: FakeVerse, b: FakeVerse): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-/** Faithful graph-node semantics for `lastActivityAt_gte` + `id_gt` + first. */
+/** Faithful graph-node semantics for the reader's start/tie/after documents. */
 function keysetPage(dataset: FakeVerse[], variables: Record<string, unknown>): FakeVerse[] {
-  const since = BigInt(String(variables.since));
-  const afterId = String(variables.afterId ?? '');
   const first = Number(variables.first);
+  if (variables.afterTs !== undefined) {
+    const afterTs = BigInt(String(variables.afterTs));
+    return dataset
+      .filter((row) => BigInt(row.lastActivityAt) > afterTs)
+      .sort(byKeyset)
+      .slice(0, first);
+  }
+  if (variables.ts !== undefined) {
+    const ts = BigInt(String(variables.ts));
+    const afterId = String(variables.afterId ?? '');
+    return dataset
+      .filter((row) => BigInt(row.lastActivityAt) === ts && row.id > afterId)
+      .sort(byKeyset)
+      .slice(0, first);
+  }
+  const since = BigInt(String(variables.since));
   return dataset
-    .filter((row) => BigInt(row.lastActivityAt) >= since && row.id > afterId)
+    .filter((row) => BigInt(row.lastActivityAt) >= since)
     .sort(byKeyset)
     .slice(0, first);
 }
@@ -182,7 +196,7 @@ class FakeGraph {
       const top = [...this.rows].sort((a, b) => (BigInt(a.lastActivityAt) < BigInt(b.lastActivityAt) ? 1 : -1))[0];
       return { data: { verses: top === undefined ? [] : [{ lastActivityAt: top.lastActivityAt }] } };
     }
-    if (query.includes('lastActivityAt_gte')) {
+    if (query.includes('lastActivityAt_gte') || query.includes('lastActivityAt_gt')) {
       return {
         data: { verses: keysetPage(this.rows, variables), _meta: { block: { number: '777' } } },
       };
@@ -747,13 +761,12 @@ describe('structure lane: writes', () => {
       // omni_as_of = min watermark across landed chains (A advanced, B stayed)
       expect(epochOf(rowB?.omni_as_of ?? null)).toBe(1_700_000_050);
 
-      // The resume cursor is the lookback window: since = bookmark − 10 min, empty id cursor.
+      // The resume cursor is the lookback window: since = bookmark − 10 min.
       const roundTwoScan = world.graphA.requests
         .slice(requestsBefore.a)
         .find((request) => request.query.includes('lastActivityAt_gte'));
       expect(roundTwoScan?.variables).toEqual({
         since: (1_700_000_100n - STRUCTURE_LOOKBACK_SECONDS).toString(),
-        afterId: '',
         first: 1000,
       });
 
