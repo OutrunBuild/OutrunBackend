@@ -8,7 +8,15 @@
 // keeps this lane off every column it does not own. Null propagation follows
 // spec §3.3: any landed chain whose price/supply/stage cannot be resolved, or
 // that has no verse_metrics row yet, nulls the verse sum — never a partial
-// sum — while the resolvable chains still refresh their own local columns.
+// sum. One owner rule sits on top: every read failure here is transient
+// (subgraph indexing lag, one chain's Graph outage, a worker restart, a pool
+// not yet initialized), so a verse that already holds a complete stored sum
+// keeps it untouched for the round instead of dropping out of the ranking.
+// The stored value is a complete sum from an earlier round; keeping it is
+// strictly better than replacing it with null, and never writing a partial
+// sum (or refreshing some chains while keeping others) keeps the row internally
+// consistent — the per-chain contributions still add up to the verse total.
+// Only a verse that has never been computed writes null.
 // Money-path numerics are bigint in memory and strings across SQL.
 import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
 import type { Logger } from 'pino';
@@ -215,7 +223,11 @@ export type PriceLaneDeps = {
   batchSize?: number;
 };
 
-export type PriceLaneResult = { scanned: number; written: number };
+/**
+ * Verses examined / written, plus the verses whose stored complete sum was
+ * kept because a landed chain could not be read this round (`staleKept`).
+ */
+export type PriceLaneResult = { scanned: number; written: number; staleKept: number };
 
 type VerseChainRow = {
   verse_id: string;
@@ -226,6 +238,7 @@ type VerseChainRow = {
   leverage_interest: string;
   preorder_raised: string;
   local_supply: string | null;
+  market_cap_uasset: string | null;
   landed_chain_ids: number[];
 };
 
@@ -289,7 +302,13 @@ function uAssetDecimals(
 
 type VerseWriteRow = { chainId: number; localValue: string | null; chainCap: string | null };
 
-type VerseWrite = { verseId: bigint; marketCap: string | null; rows: VerseWriteRow[] };
+type VerseWrite = {
+  verseId: bigint;
+  marketCap: string | null;
+  rows: VerseWriteRow[];
+  /** Landed chains this round could not read (why `marketCap` came out null). */
+  unreadableChains: number[];
+};
 
 /**
  * One statement, one transaction: every landed-chain row of the verse gets the
@@ -342,11 +361,13 @@ function computeVerse(
 
   const contributions: ChainContributionRow[] = [];
   const writeRows: VerseWriteRow[] = [];
+  const unreadableChains: number[] = [];
   let unresolvable = false;
   for (const chainId of [...landed].sort((a, b) => a - b)) {
     const row = byChain.get(chainId);
     if (row === undefined) {
       unresolvable = true; // landed chain without a row: no conclusion, no partial sum
+      unreadableChains.push(chainId);
       continue;
     }
     const legs: FundraisingLegs = {
@@ -385,10 +406,12 @@ function computeVerse(
     }
     if (stage === null) {
       unresolvable = true; // unknown stage: no contribution conclusion may be drawn
+      unreadableChains.push(chainId);
       writeRows.push({ chainId, localValue: null, chainCap: null });
       continue;
     }
     const chainCap = chainMarketCap(stage, legs, localValue);
+    if (chainCap === null) unreadableChains.push(chainId); // locked/unlocked: price or supply missing
     contributions.push({ stage, legs, valueOrNull: localValue });
     writeRows.push({
       chainId,
@@ -397,7 +420,12 @@ function computeVerse(
     });
   }
   const marketCap = unresolvable ? null : sumMarketCap(contributions);
-  return { verseId, marketCap: marketCap === null ? null : marketCap.toString(), rows: writeRows };
+  return {
+    verseId,
+    marketCap: marketCap === null ? null : marketCap.toString(),
+    rows: writeRows,
+    unreadableChains,
+  };
 }
 
 /**
@@ -428,7 +456,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
     }
   }
   const verseIds = [...candidates.values()].sort(byBigint);
-  if (verseIds.length === 0) return { scanned: 0, written: 0 };
+  if (verseIds.length === 0) return { scanned: 0, written: 0, staleKept: 0 };
 
   // Batch-load every candidate verse's rows (all landed chains at once).
   const rowsByVerse = new Map<string, VerseChainRow[]>();
@@ -438,7 +466,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       `SELECT verse_id::text AS verse_id, chain_id, stage, raise_asset,
               genesis_raised::text AS genesis_raised, leverage_interest::text AS leverage_interest,
               preorder_raised::text AS preorder_raised, local_supply::text AS local_supply,
-              landed_chain_ids
+              market_cap_uasset::text AS market_cap_uasset, landed_chain_ids
        FROM verse_metrics WHERE verse_id = ANY($1::numeric[])`,
       [chunk.map((verseId) => verseId.toString())],
     );
@@ -480,6 +508,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
   }
 
   let written = 0;
+  let staleKept = 0;
   const outcomes = new Map<string, string | null>();
   for (const verseId of verseIds) {
     const verseIdStr = verseId.toString();
@@ -492,6 +521,10 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       continue;
     }
     try {
+      // Rows are written as one verse-level value, so any non-null row carries
+      // the last complete sum this verse holds.
+      const storedMarketCap =
+        rows.find((row) => row.market_cap_uasset !== null)?.market_cap_uasset ?? null;
       const write = computeVerse(
         verseId,
         rows,
@@ -502,6 +535,23 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
         (chainId, raiseAsset) =>
           uAssetDecimals(deps.config.treasuryWhitelist, chainId, raiseAsset),
       );
+      if (write.marketCap === null && storedMarketCap !== null) {
+        // A null recompute means at least one landed chain was unreadable this
+        // round (pool/supply/stage read or missing row) — transient causes
+        // only. The stored value is a complete sum from an earlier round, so
+        // keep every column (and updated_at) exactly as stored: replacing it
+        // with null would drop the verse from the ranking and back for a full
+        // round, and writing only the readable chains would leave the row's
+        // per-chain contributions disagreeing with its verse total. Never a
+        // partial sum.
+        log.warn(
+          { verseId: verseIdStr, chainId: write.unreadableChains[0] ?? null },
+          'price lane could not read a landed chain; keeping the stored market cap',
+        );
+        staleKept += 1;
+        outcomes.set(verseIdStr, null);
+        continue;
+      }
       if (write.rows.length > 0) {
         const { sql, params } = buildVerseUpdate(write);
         await query(deps.pool, sql, params);
@@ -524,5 +574,5 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       await deps.dirty.clearDirty([row]);
     }
   }
-  return { scanned: verseIds.length, written };
+  return { scanned: verseIds.length, written, staleKept };
 }

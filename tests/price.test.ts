@@ -64,6 +64,8 @@ class FakePriceGraph {
   readonly requests: RecordedRequest[] = [];
   hours: FakeHour[] = [];
   pools: FakePool[] = [];
+  /** When set, every request answers HTTP 503 (a chain-wide Graph outage). */
+  failing = false;
 
   private readonly server: Server;
 
@@ -88,6 +90,12 @@ class FakePriceGraph {
           query: string;
           variables?: Record<string, unknown>;
         };
+        if (target.failing) {
+          res.statusCode = 503;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ errors: [{ message: 'fake price graph is down' }] }));
+          return;
+        }
         target.requests.push({ query: body.query, variables: body.variables ?? {} });
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(target.respond(body.variables ?? {}, body.query)));
@@ -180,6 +188,45 @@ async function marketRow(pool: Pool, verseId: bigint, chainId: number): Promise<
     [verseId.toString(), chainId],
   );
   return rows[0];
+}
+
+type StoredMarket = { local: bigint | null; chainCap: bigint | null; marketCap: bigint | null };
+
+const OLD_UPDATED_AT = '2020-01-01T00:00:00Z';
+
+/** Write the three market columns as a previous round would have left them. */
+async function seedStoredMarket(
+  pool: Pool,
+  verseId: bigint,
+  chainId: number,
+  stored: StoredMarket,
+): Promise<void> {
+  const asNumeric = (value: bigint | null) => (value === null ? null : value.toString());
+  await pool.query(
+    `UPDATE verse_metrics
+     SET local_market_value_uasset = $3::numeric,
+         chain_market_cap_uasset = $4::numeric,
+         market_cap_uasset = $5::numeric,
+         updated_at = $6::timestamptz
+     WHERE verse_id = $1::numeric AND chain_id = $2`,
+    [
+      verseId.toString(),
+      chainId,
+      asNumeric(stored.local),
+      asNumeric(stored.chainCap),
+      asNumeric(stored.marketCap),
+      OLD_UPDATED_AT,
+    ],
+  );
+}
+
+async function updatedAtOf(pool: Pool, verseId: bigint, chainId: number): Promise<string | undefined> {
+  const { rows } = await pool.query<{ updated_at: string }>(
+    `SELECT updated_at::text AS updated_at FROM verse_metrics
+     WHERE verse_id = $1::numeric AND chain_id = $2`,
+    [verseId.toString(), chainId],
+  );
+  return rows[0]?.updated_at;
 }
 
 async function seedVerse(
@@ -322,7 +369,7 @@ describe('price lane', () => {
       await seedDirty(pool, CHAIN_A, 99n);
 
       const result = await world.run();
-      expect(result).toEqual({ scanned: 3, written: 2 }); // 7, 9, 99; 99 has no rows to write
+      expect(result).toEqual({ scanned: 3, written: 2, staleKept: 0 }); // 7, 9, 99; 99 has no rows to write
 
       // The verse-level cap is identical on every landed row; per-chain columns differ.
       const expectedCap = (220n * E18).toString(); // 100 + 100 + (6+4) x 2
@@ -403,7 +450,7 @@ describe('price lane', () => {
       world.graphA.hours.push(hour(CHAIN_A, 17n, now - 60n));
 
       const result = await world.run();
-      expect(result).toEqual({ scanned: 4, written: 4 });
+      expect(result).toEqual({ scanned: 4, written: 4, staleKept: 0 });
 
       expect(await marketRow(pool, 12n, CHAIN_A)).toEqual({
         local_market_value_uasset: (50n * E18).toString(),
@@ -436,7 +483,7 @@ describe('price lane', () => {
       const firstC = await marketRow(pool, 7n, CHAIN_C);
 
       const second = await world.run();
-      expect(second).toEqual({ scanned: 1, written: 1 });
+      expect(second).toEqual({ scanned: 1, written: 1, staleKept: 0 });
       expect(await marketRow(pool, 7n, CHAIN_A)).toEqual(firstA);
       expect(await marketRow(pool, 7n, CHAIN_C)).toEqual(firstC);
       expect(await dirtyState(pool)).toEqual([]);
@@ -463,7 +510,7 @@ describe('price lane', () => {
       world.deps.writeRate = 8;
       const result = await world.run();
       const elapsed = Date.now() - startedAt;
-      expect(result).toEqual({ scanned: 2, written: 2 });
+      expect(result).toEqual({ scanned: 2, written: 2, staleKept: 0 });
       expect(elapsed).toBeGreaterThanOrEqual(450); // 4 rows / 8 rows per second = 500ms
     } finally {
       await world.pool.end();
@@ -486,7 +533,7 @@ describe('price lane', () => {
       world.graphA.hours.push(hour(CHAIN_A, 26n, now - 60n));
 
       const result = await world.run();
-      expect(result).toEqual({ scanned: 2, written: 2 });
+      expect(result).toEqual({ scanned: 2, written: 2, staleKept: 0 });
 
       expect(await marketRow(pool, 26n, CHAIN_A)).toMatchObject({
         market_cap_uasset: (5n * E18).toString(),
@@ -524,12 +571,154 @@ describe('price lane', () => {
         },
       };
       const result = await runPriceLane({ ...world.deps, config: sixDecimals });
-      expect(result).toEqual({ scanned: 1, written: 1 });
+      expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
       expect(await marketRow(pool, 30n, CHAIN_A)).toEqual({
         local_market_value_uasset: '5000000',
         chain_market_cap_uasset: '5000000',
         market_cap_uasset: '5000000',
       });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the stored complete market cap when a landed chain read fails', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      // Verse 40 landed on A+B and already holds a complete sum from an
+      // earlier round. B's Graph is down: the round must write nothing.
+      await seedVerse(pool, { verseId: 40n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
+      await seedVerse(pool, { verseId: 40n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B], leverage: 5n * E18, supply: 25n * E18 });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 40n, Q97));
+      world.graphA.hours.push(hour(CHAIN_A, 40n, now - 60n));
+      const stored: StoredMarket = {
+        local: 110n * E18,
+        chainCap: 110n * E18,
+        marketCap: 220n * E18,
+      };
+      await seedStoredMarket(pool, 40n, CHAIN_A, stored);
+      await seedStoredMarket(pool, 40n, CHAIN_B, stored);
+      const beforeA = await marketRow(pool, 40n, CHAIN_A);
+      const beforeB = await marketRow(pool, 40n, CHAIN_B);
+      const beforeUpdatedAt = await updatedAtOf(pool, 40n, CHAIN_A);
+
+      world.graphB.failing = true;
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 1, written: 0, staleKept: 1 });
+
+      // All three columns and updated_at stay exactly as stored on every row.
+      expect(await marketRow(pool, 40n, CHAIN_A)).toEqual(beforeA);
+      expect(await marketRow(pool, 40n, CHAIN_B)).toEqual(beforeB);
+      expect(await updatedAtOf(pool, 40n, CHAIN_A)).toBe(beforeUpdatedAt);
+      expect(await updatedAtOf(pool, 40n, CHAIN_B)).toBe(beforeUpdatedAt);
+      expect(await dirtyState(pool)).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('writes null, never a partial sum, when the stored market cap is null', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      // Verse 41 landed on A+B and has never been computed: A is readable,
+      // B's Graph is down. The null sum is written as today — no partial sum
+      // from A alone, and nothing counted as kept.
+      await seedVerse(pool, { verseId: 41n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
+      await seedVerse(pool, { verseId: 41n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B], leverage: 5n * E18, supply: 25n * E18 });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 41n, Q97));
+      world.graphA.hours.push(hour(CHAIN_A, 41n, now - 60n));
+
+      world.graphB.failing = true;
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+
+      expect(await marketRow(pool, 41n, CHAIN_A)).toEqual({
+        local_market_value_uasset: (100n * E18).toString(),
+        chain_market_cap_uasset: (100n * E18).toString(),
+        market_cap_uasset: null,
+      });
+      expect(await marketRow(pool, 41n, CHAIN_B)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: null,
+        market_cap_uasset: null,
+      });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('refreshes every landed row when all chains are readable', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      // Verse 42 holds an outdated stored sum; with both chains readable the
+      // round replaces it everywhere instead of keeping it.
+      await seedVerse(pool, { verseId: 42n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
+      await seedVerse(pool, { verseId: 42n, chainId: CHAIN_B, stage: 'genesis', landed: [CHAIN_A, CHAIN_B], normal: 6n * E18, leverage: 4n * E18 });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 42n, Q97));
+      world.graphA.hours.push(hour(CHAIN_A, 42n, now - 60n));
+      const staleStored: StoredMarket = {
+        local: 999n * E18,
+        chainCap: 999n * E18,
+        marketCap: 999n * E18,
+      };
+      await seedStoredMarket(pool, 42n, CHAIN_A, staleStored);
+      await seedStoredMarket(pool, 42n, CHAIN_B, staleStored);
+
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+
+      const expectedCap = (120n * E18).toString(); // A: 100, B: (6+4) x 2
+      expect(await marketRow(pool, 42n, CHAIN_A)).toEqual({
+        local_market_value_uasset: (100n * E18).toString(),
+        chain_market_cap_uasset: (100n * E18).toString(),
+        market_cap_uasset: expectedCap,
+      });
+      expect(await marketRow(pool, 42n, CHAIN_B)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: (20n * E18).toString(),
+        market_cap_uasset: expectedCap,
+      });
+      expect(await updatedAtOf(pool, 42n, CHAIN_A)).not.toBe(OLD_UPDATED_AT);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('isolates the kept-stale verse: a readable verse in the same round still refreshes', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      // Verse 50 lives only on A: readable, so it refreshes. Verse 51 also
+      // landed on B, whose Graph is down: its stored sum is kept.
+      await seedVerse(pool, { verseId: 50n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], normal: 5n * E18, supply: 400n * E18 });
+      await seedVerse(pool, { verseId: 51n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
+      await seedVerse(pool, { verseId: 51n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B], leverage: 5n * E18, supply: 25n * E18 });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 50n, Q97), poolUAsset0(CHAIN_A, 51n, Q97));
+      world.graphA.hours.push(hour(CHAIN_A, 50n, now - 60n), hour(CHAIN_A, 51n, now - 60n));
+      const stored50: StoredMarket = { local: 500n * E18, chainCap: 500n * E18, marketCap: 500n * E18 };
+      const stored51: StoredMarket = { local: 600n * E18, chainCap: 600n * E18, marketCap: 700n * E18 };
+      await seedStoredMarket(pool, 50n, CHAIN_A, stored50);
+      await seedStoredMarket(pool, 51n, CHAIN_A, stored51);
+      await seedStoredMarket(pool, 51n, CHAIN_B, stored51);
+      const before51A = await marketRow(pool, 51n, CHAIN_A);
+      const before51B = await marketRow(pool, 51n, CHAIN_B);
+      const beforeUpdatedAt51 = await updatedAtOf(pool, 51n, CHAIN_A);
+
+      world.graphB.failing = true;
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 2, written: 1, staleKept: 1 });
+
+      expect(await marketRow(pool, 50n, CHAIN_A)).toEqual({
+        local_market_value_uasset: (100n * E18).toString(),
+        chain_market_cap_uasset: (100n * E18).toString(),
+        market_cap_uasset: (100n * E18).toString(),
+      });
+      expect(await marketRow(pool, 51n, CHAIN_A)).toEqual(before51A);
+      expect(await marketRow(pool, 51n, CHAIN_B)).toEqual(before51B);
+      expect(await updatedAtOf(pool, 51n, CHAIN_A)).toBe(beforeUpdatedAt51);
     } finally {
       await world.pool.end();
     }
