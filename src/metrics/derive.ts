@@ -107,13 +107,17 @@ export function chainMarketCap(
   }
 }
 
-/** Σ per-chain contributions. A single unresolvable chain yields null — never a
- *  partial sum (spec: 部分链缺失一律 null). */
-export function sumMarketCap(rows: readonly ChainContributionRow[]): bigint | null {
+/** Σ per-chain contributions over the readable chains. A chain whose own
+ *  inputs are unreadable (missing row, pool/supply/stage) contributes
+ *  nothing instead of nulling the aggregate — 口径裁定 F-007: a missing chain
+ *  must never null the whole value; publish the readable chains' sum. An
+ *  empty readable set yields 0n; the caller skips the write in that case so
+ *  a locked verse is never mistaken for a refund verse at 0. */
+export function sumMarketCap(rows: readonly ChainContributionRow[]): bigint {
   let sum = 0n;
   for (const row of rows) {
     const contribution = chainMarketCap(row.stage, row.legs, row.valueOrNull);
-    if (contribution === null) return null;
+    if (contribution === null) continue;
     sum += contribution;
   }
   return sum;

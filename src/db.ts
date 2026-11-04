@@ -1,15 +1,16 @@
 // Database pool construction (spec §3.5): every pool pins a 5 s server-side
 // statement timeout and a 1 s connection deadline, so a stuck scan cannot hold
-// a worker lane (or a health probe) open indefinitely. The two known long
-// scans (reconcile's row count and its supply page) opt into a higher timeout
-// per query via queryLong; no other query does.
+// a worker lane (or a health probe) open indefinitely. The four known long
+// scans (reconcile's row count, its supply page, its omni-incomplete scan,
+// and its landed-set divergence probe) opt into a higher timeout per query via
+// queryLong; no other query does.
 import { Pool, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 
 /** Spec §3.5: statement_timeout = 5s. */
 export const DB_STATEMENT_TIMEOUT_MS = 5_000;
 /** Spec §3.5: connectionTimeoutMillis = 1000. */
 export const DB_CONNECTION_TIMEOUT_MS = 1_000;
-/** The elevated timeout the two documented full-table scans may use. */
+/** The elevated timeout the documented long scans may use. */
 export const DB_LONG_STATEMENT_TIMEOUT_MS = 120_000;
 
 /** Build a pool with the spec timeouts; `max` follows the caller's role budget. */

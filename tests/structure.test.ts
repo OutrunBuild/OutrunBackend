@@ -466,6 +466,7 @@ type MetricsRow = {
   progress_sort: string | null;
   omni_raised: string | null;
   omni_holders: number | null;
+  omni_supply: string | null;
   omni_complete: boolean;
   omni_as_of: Date | null;
   ends_at: Date | null;
@@ -482,7 +483,7 @@ async function metricsRow(
             t.raise_asset, t.flash_genesis, t.landed_chain_ids,
             m.created_at, m.genesis_raised, m.leverage_interest, m.preorder_raised,
             m.local_supply, m.local_holders, t.size_uasset, m.progress_sort,
-            t.omni_raised, t.omni_holders, t.omni_complete, t.omni_as_of,
+            t.omni_raised, t.omni_holders, t.omni_supply, t.omni_complete, t.omni_as_of,
             m.ends_at, m.unlocks_at
      FROM verse_metrics m
      LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
@@ -680,6 +681,8 @@ describe('structure lane: writes', () => {
       expect(verse7?.omni_holders).toBe(11);
       expect(verse7?.omni_complete).toBe(true);
       expect(verse7?.omni_as_of).toBeNull();
+      // supply is a post-lock quantity: genesis publishes omni without it
+      expect(verse7?.omni_supply).toBeNull();
 
       const verse11 = await metricsRow(pool, 11n, CHAIN_A);
       expect(verse11?.progress_sort).toBeNull();
@@ -818,7 +821,83 @@ describe('structure lane: writes', () => {
     }
   });
 
-  it('writes null omni (never a partial sum) when a landed chain has no row yet', async () => {
+  it('omni_supply publishes per landed subset, keeps the last complete sum, re-aggregates on heal', async () => {
+    const world = await setupWorld(
+      [
+        fakeVerse({
+          chainId: CHAIN_A,
+          verseId: 22n,
+          ts: 1_700_000_400n,
+          stage: 'locked',
+          normal: 100n * E18,
+          leverage: 40n * E18,
+          holders: 11,
+          landed: [CHAIN_A, CHAIN_B],
+        }),
+      ],
+      [],
+    );
+    world.rpc.memecoinOf.set('22', MEMECOIN_V9);
+    world.rpc.supplyOf.set(MEMECOIN_V9, 300n * E18);
+    try {
+      // Round 1: only chain A holds a row. The landed subset {A} is complete,
+      // so its supply publishes as the verse sum (live-rung subset semantics).
+      await world.run();
+      expect(await metricsRow(pool, 22n, CHAIN_A)).toMatchObject({
+        local_supply: (300n * E18).toString(),
+        omni_raised: (140n * E18).toString(),
+        omni_supply: (300n * E18).toString(),
+      });
+
+      // Round 2: chain B lands at locked but its supply read fails. The
+      // landed set grows and omni_raised picks B's legs up; the supply sum is
+      // one input short, so the last complete sum survives — never a partial.
+      world.rpc.supplyOf.set(MEMECOIN_V9, 'FAIL');
+      world.graphB.rows.push(
+        fakeVerse({
+          chainId: CHAIN_B,
+          verseId: 22n,
+          ts: 1_700_000_500n,
+          stage: 'locked',
+          normal: 50n * E18,
+          leverage: 10n * E18,
+          holders: 6,
+          landed: [CHAIN_A, CHAIN_B],
+        }),
+      );
+      await world.run();
+      expect(await metricsRow(pool, 22n, CHAIN_A)).toMatchObject({
+        omni_raised: (200n * E18).toString(),
+        omni_supply: (300n * E18).toString(), // kept: B's supply never landed
+      });
+      expect(await metricsRow(pool, 22n, CHAIN_B)).toMatchObject({
+        local_supply: null,
+        omni_raised: (200n * E18).toString(),
+        omni_supply: (300n * E18).toString(),
+      });
+
+      // Round 3: B's supply read recovers (its null supply stays in the
+      // retry set) — the sum re-aggregates over both landed chains.
+      world.rpc.supplyOf.set(MEMECOIN_V9, 300n * E18);
+      await world.run();
+      expect(await metricsRow(pool, 22n, CHAIN_A)).toMatchObject({
+        omni_supply: (600n * E18).toString(),
+      });
+      expect(await metricsRow(pool, 22n, CHAIN_B)).toMatchObject({
+        local_supply: (300n * E18).toString(),
+        omni_supply: (600n * E18).toString(),
+      });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('derives the landed set from stored rows, not the request list', async () => {
+    // B is in the registration request set but its delivery never landed: B
+    // has no Graph entity and never gains a row. The request id must not
+    // enter the landed set — a verse is not blocked from omni by a chain
+    // that will never land (failed delivery; retry past endTime reverts
+    // RegistrationExpired forever).
     const world = await setupWorld([
       fakeVerse({
         chainId: CHAIN_A,
@@ -827,24 +906,68 @@ describe('structure lane: writes', () => {
         normal: 10n * E18,
         leverage: 4n * E18,
         holders: 5,
-        landed: [CHAIN_A, CHAIN_B], // B never landed a row
+        landed: [CHAIN_A, CHAIN_B], // request set: B was requested, never landed
       }),
     ]);
     try {
       await world.run();
       expect(await metricsRow(pool, 8n, CHAIN_A)).toMatchObject({
         size_uasset: (14n * E18).toString(),
-        omni_raised: null,
-        omni_holders: null,
-        omni_complete: false,
-        omni_as_of: null,
+        landed_chain_ids: [CHAIN_A],
+        omni_raised: (14n * E18).toString(),
+        omni_holders: 5,
+        omni_complete: true,
       });
     } finally {
       await world.pool.end();
     }
   });
 
-  it('keeps the last complete omni when a later landed chain is missing', async () => {
+  it('publishes omni over the landed subset when the request set names a chain that never lands', async () => {
+    // Request ⊃ landed: A and B both hold the verse, C's delivery failed and
+    // no retry can succeed past endTime. The omni sums cover exactly the
+    // landed chains; C never enters verse_totals.landed_chain_ids.
+    const world = await setupWorld(
+      [
+        fakeVerse({
+          chainId: CHAIN_A,
+          verseId: 52n,
+          ts: 1_700_000_200n,
+          normal: 10n * E18,
+          leverage: 2n * E18,
+          holders: 4,
+          landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        }),
+      ],
+      [
+        fakeVerse({
+          chainId: CHAIN_B,
+          verseId: 52n,
+          ts: 1_700_000_250n,
+          normal: 5n * E18,
+          leverage: 3n * E18,
+          holders: 6,
+          landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        }),
+      ],
+    );
+    try {
+      await world.run();
+      // A legs (10+2) + B legs (5+3); holders 4 + 6 — over the landed subset.
+      for (const chainId of [CHAIN_A, CHAIN_B]) {
+        expect(await metricsRow(pool, 52n, chainId)).toMatchObject({
+          landed_chain_ids: [CHAIN_B, CHAIN_A], // ascending, as written
+          omni_raised: (20n * E18).toString(),
+          omni_holders: 10,
+          omni_complete: true,
+        });
+      }
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the last complete omni when the stored landed set names a chain with no row', async () => {
     const verse = fakeVerse({
       chainId: CHAIN_A,
       verseId: 9n,
@@ -862,18 +985,24 @@ describe('structure lane: writes', () => {
         omni_complete: true,
       });
 
-      // The verse later reports a bigger landed set whose sibling row is missing.
-      verse.omnichainIds = [String(CHAIN_A), String(CHAIN_B)];
+      // The legs grow and the stored set names B, whose row never arrived —
+      // the pre-repair state (request-set seeding) until the rebuild
+      // migration runs. 口径裁定 F-007: B contributes nothing; the readable
+      // chains' sum is published, never a null and never a kept stale value.
       verse.totalGenesisFunds = (30n * E18).toString();
       verse.lastActivityAt = '1700000300';
+      await pool.query(
+        `UPDATE verse_totals SET landed_chain_ids = ARRAY[$1::int, $2::int]
+         WHERE verse_id = '9'`,
+        [CHAIN_A, CHAIN_B],
+      );
       await world.run();
 
       expect(await metricsRow(pool, 9n, CHAIN_A)).toMatchObject({
         size_uasset: (32n * E18).toString(),
-        // partial coverage after a complete round: keep the old omni, not null and not a partial sum
-        omni_raised: (12n * E18).toString(),
+        omni_raised: (32n * E18).toString(),
         omni_holders: 4,
-        omni_complete: true,
+        omni_complete: false, // B stays unreadable: the reconcile omni queue keeps retrying
       });
     } finally {
       await world.pool.end();
@@ -926,7 +1055,7 @@ describe('structure lane: writes', () => {
     }
   });
 
-  it('keeps omni incomplete when a landed sibling has no stored holder count', async () => {
+  it('publishes the readable chains and stays incomplete when a sibling holder count is missing', async () => {
     const world = await setupWorld(
       [],
       [
@@ -941,8 +1070,8 @@ describe('structure lane: writes', () => {
       ],
     );
     try {
-      // local_holders NULL is a missing input, not a zero: a partial holder
-      // sum marked complete would publish a wrong number.
+      // A NULL local_holders makes the chain unreadable: it contributes
+      // nothing to the published sum and keeps omni_complete false.
       await pool.query(
         `INSERT INTO verse_metrics (
            verse_id, chain_id, stage, genesis_raised, leverage_interest, local_holders)
@@ -960,11 +1089,55 @@ describe('structure lane: writes', () => {
 
       for (const chainId of [CHAIN_A, CHAIN_B]) {
         expect(await metricsRow(pool, 51n, chainId)).toMatchObject({
-          omni_raised: null,
-          omni_holders: null,
+          // A legs 10 + B legs 5; holders 4 (B only — A's NULL drops out)
+          omni_raised: (15n * E18).toString(),
+          omni_holders: 4,
           omni_complete: false,
         });
       }
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('publishes the readable-chain omni when the stored set names a chain with no row', async () => {
+    // Deploy-window shape: the stored set still names a request-only chain
+    // (pre-repair row, rebuild migration not run yet) — 口径裁定 F-007: the
+    // readable chains' sum is published, never a null whole value.
+    const world = await setupWorld([
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 53n,
+        ts: 1_700_000_300n,
+        normal: 10n * E18,
+        holders: 5,
+        landed: [CHAIN_A],
+      }),
+    ]);
+    try {
+      // A pre-existing sibling row on B imports the poisoned stored set
+      // {B, C}; C holds no row and never lands.
+      await pool.query(
+        `INSERT INTO verse_metrics (
+           verse_id, chain_id, stage, genesis_raised, leverage_interest, local_holders)
+         VALUES ('53', $1, 'genesis', $2::numeric, 0, 3)`,
+        [CHAIN_B, (4n * E18).toString()],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals (
+           verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, omni_complete)
+         VALUES ('53', 'UUSD', false, ARRAY[$1::int, $2::int], $3::numeric, false)`,
+        [CHAIN_B, CHAIN_C, (14n * E18).toString()],
+      );
+
+      await world.run();
+
+      expect(await metricsRow(pool, 53n, CHAIN_A)).toMatchObject({
+        landed_chain_ids: [CHAIN_B, CHAIN_A, CHAIN_C], // stored superset kept until the rebuild
+        omni_raised: (14n * E18).toString(), // A legs 10 + B legs 4
+        omni_holders: 8, // 5 + 3 — C (rowless) contributes nothing
+        omni_complete: false,
+      });
     } finally {
       await world.pool.end();
     }
@@ -1139,9 +1312,9 @@ describe('structure lane: writes', () => {
         stage: 'locked', // stage tracks the lifecycle
         raise_asset: 'UUSD', // first-seen verse identity kept
         flash_genesis: true,
-        // the verse-level landed set is a union, so the changed omnichain list
-        // is added without dropping the first-seen chain.
-        landed_chain_ids: [CHAIN_B, CHAIN_A],
+        // the request list is not a landed source: the changed omnichain list
+        // does not grow the stored set (row presence only).
+        landed_chain_ids: [CHAIN_A],
         local_supply: (42n * E18).toString(), // locked transition read once
       });
       expect(epochOf((await metricsRow(pool, 10n, CHAIN_A))?.created_at ?? null)).toBe(1_699_999_000);

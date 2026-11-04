@@ -89,6 +89,8 @@ export type ReconcileState = {
   dormantCandidates: number;
   /** Whole-table rotation period (max over chains); null when unknown. */
   coverageDays: number | null;
+  /** Verses whose landed_chain_ids != the stored-row set; null = probe failed. */
+  landedDivergent: number | null;
   /** Swallowed failures in the last round. */
   errors: number;
   /** True when the last round did not complete on every configured chain. */
@@ -305,6 +307,7 @@ function parseReconcile(note: string | null, beatAt: Date | null): ReconcileStat
     missing: 0,
     dormantCandidates: 0,
     coverageDays: null,
+    landedDivergent: null,
     errors: 0,
     partial: false,
     partialChains: [],
@@ -328,6 +331,7 @@ function parseReconcile(note: string | null, beatAt: Date | null): ReconcileStat
     missing: safeCount(record.missing),
     dormantCandidates: safeCount(record.dormantCandidates),
     coverageDays: nullableCount(record.coverageDays),
+    landedDivergent: nullableCount(record.landedDivergent),
     errors: safeCount(record.errors),
     partial: record.partial === true,
     partialChains: chainIdList(record.partialChains),

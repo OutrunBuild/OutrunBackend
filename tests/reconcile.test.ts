@@ -496,6 +496,7 @@ type ReconcileNote = {
   supplyUpdated: number;
   treasuryQueued: number;
   omniQueued: number;
+  landedDivergent: number | null;
   sampled: number;
   coverageDays: number | null;
   errors: number;
@@ -1164,6 +1165,174 @@ describe('reconcile lane', () => {
       ]);
       const note = await reconcileNote(pool);
       expect(note?.omniQueued).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('queues omni_supply repair once every landed row is past genesis with a supply', async () => {
+    const world = await setupWorld([], { sampleSize: 0, omniLimit: 10 });
+    // Complete omni family on every fixture so the older omni_pending arms
+    // stay silent and only the omni_supply arm decides.
+    const complete = async (verseId: string, supply: string | null): Promise<void> => {
+      await pool.query(
+        `UPDATE verse_totals SET omni_raised = $2, omni_holders = $3,
+                omni_supply = $4, omni_complete = true
+         WHERE verse_id = $1::numeric`,
+        [verseId, (1n * E18).toString(), 1, supply],
+      );
+    };
+    try {
+      // 40: sealed with a stored supply, supply sum never written -> repair.
+      await insertRow(pool, CHAIN_A, 40n, {
+        landed: [CHAIN_A],
+        stage: 'locked',
+        localSupply: 5n * E18,
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await complete('40', null);
+      // 41: genesis row — no supply by design, nothing to aggregate yet.
+      await insertRow(pool, CHAIN_A, 41n, { landed: [CHAIN_A], stage: 'genesis' });
+      await complete('41', null);
+      // 42: sealed but the supply read never landed — the daily re-read owns
+      // healing local_supply; the omni queue waits for the input.
+      await insertRow(pool, CHAIN_A, 42n, {
+        landed: [CHAIN_A],
+        stage: 'locked',
+        localSupply: null,
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await complete('42', null);
+      // 43: sealed with every supply known but a stale keep-last sum -> repair.
+      await insertRow(pool, CHAIN_A, 43n, {
+        landed: [CHAIN_A],
+        stage: 'locked',
+        localSupply: 5n * E18,
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await complete('43', (9n * E18).toString());
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0, partial: false });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '40', lane: 'structure' },
+        { chain_id: CHAIN_A, verse_id: '43', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.omniQueued).toBe(2);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('the omni_supply arm sums across chains and stays silent on ghost landed ids', async () => {
+    const world = await setupWorld([], { sampleSize: 0, omniLimit: 10 });
+    const complete = async (verseId: string, supply: string | null): Promise<void> => {
+      await pool.query(
+        `UPDATE verse_totals SET omni_raised = $2, omni_holders = $3,
+                omni_supply = $4, omni_complete = true
+         WHERE verse_id = $1::numeric`,
+        [verseId, (1n * E18).toString(), 1, supply],
+      );
+    };
+    try {
+      // 44: rows on A and B, both past genesis with supplies. The sum spans
+      // the sibling chain's row — a stale A-only value must trip the arm.
+      await insertRow(pool, CHAIN_A, 44n, {
+        landed: [CHAIN_A, CHAIN_B],
+        stage: 'locked',
+        localSupply: 5n * E18,
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await insertRow(pool, CHAIN_B, 44n, {
+        landed: [CHAIN_A, CHAIN_B],
+        stage: 'locked',
+        localSupply: 7n * E18,
+        normal: 7n * E18,
+        size: 7n * E18,
+      });
+      await complete('44', (5n * E18).toString()); // stale: Σ = 12n, stored = 5n
+      // 45: the stored landed set names a chain with no row (ghost). The
+      // outer guard excludes the verse from the queue entirely — the arm
+      // must not enqueue it no matter how stale the sum looks.
+      await insertRow(pool, CHAIN_A, 45n, {
+        landed: [CHAIN_A, CHAIN_B],
+        stage: 'locked',
+        localSupply: 5n * E18,
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await complete('45', (5n * E18).toString());
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0, partial: false });
+      // The queue scans per chain, so a two-chain verse enqueues once per
+      // chain it holds a row on (idempotent re-aggregation, keyed by chain).
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_B, verse_id: '44', lane: 'structure' },
+        { chain_id: CHAIN_A, verse_id: '44', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.omniQueued).toBe(2);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('probes landed-set divergence against the stored-row set in both directions', async () => {
+    const world = await setupWorld([], { sampleSize: 0, omniLimit: 10, runIntervalMs: 0 });
+    try {
+      // Verse 30 is clean. Verse 31's stored set names CHAIN_B, which holds
+      // no row — the request-set shape (superset). Verse 32 holds rows on A
+      // and B but its stored set only names A — the clobber shape (subset).
+      await insertRow(pool, CHAIN_A, 30n, {
+        landed: [CHAIN_A],
+        normal: 5n * E18,
+        size: 5n * E18,
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      await insertRow(pool, CHAIN_A, 31n, {
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 5n * E18,
+        size: 5n * E18,
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      await insertRow(pool, CHAIN_A, 32n, {
+        landed: [CHAIN_A],
+        normal: 5n * E18,
+        size: 5n * E18,
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      await pool.query(
+        `INSERT INTO verse_metrics (
+           verse_id, chain_id, stage, genesis_raised, leverage_interest, local_holders)
+         VALUES ('32', $1, 'genesis', 0, 0, 1)`,
+        [CHAIN_B],
+      );
+
+      const result = await world.run();
+      expect(result.landedDivergent).toBe(2);
+      const note = await reconcileNote(pool);
+      expect(note?.landedDivergent).toBe(2);
+
+      // Healing both sets to the row-derived shape clears the probe.
+      await pool.query(
+        `UPDATE verse_totals SET landed_chain_ids = ARRAY[$1::int] WHERE verse_id = '31'`,
+        [CHAIN_A],
+      );
+      await pool.query(
+        `UPDATE verse_totals SET landed_chain_ids = ARRAY[$1::int, $2::int] WHERE verse_id = '32'`,
+        // ascending, as every lane writer emits (array equality is ordered)
+        [CHAIN_B, CHAIN_A],
+      );
+      expect(await world.run()).toMatchObject({ landedDivergent: 0 });
     } finally {
       await world.pool.end();
     }

@@ -43,7 +43,9 @@ export type VerseRow = {
   endTime: bigint;
   unlockTime: bigint;
   registeredAtTimestamp: bigint;
-  /** Landed chain ids (schema `omnichainIds: [BigInt!]!`). */
+  /** Registration request chain ids (schema `omnichainIds: [BigInt!]!`) — the
+   * requested set, not landing evidence: a chain whose delivery failed never
+   * creates the verse there. */
   omnichainIds: bigint[];
   lastActivityAt: bigint;
 };

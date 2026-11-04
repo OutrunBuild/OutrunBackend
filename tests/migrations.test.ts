@@ -57,7 +57,7 @@ const VERSE_TOTALS_COLUMNS: readonly ExpectedColumn[] = [
   ['flash_genesis', 'boolean', true, 'false'],
   ['landed_chain_ids', 'integer[]', true, `'{}'::integer[]`],
   ['market_cap_uasset', 'numeric(78,0)', false, ''],
-  ['size_uasset', 'numeric(78,0)', true, '0'],
+  ['size_uasset', 'numeric(78,0)', false, ''],
   ['omni_raised', 'numeric(78,0)', false, ''],
   ['omni_holders', 'integer', false, ''],
   ['omni_supply', 'numeric(78,0)', false, ''],
@@ -270,7 +270,14 @@ describe('migrations/001_init (spec §6 schema)', () => {
   });
 
   itDb('creates the six spec tables with exact columns, primary keys, and indexes', async () => {
-    await migrate('down', 0); // normalize leftovers from earlier runs
+    // Canonical reset, not migrate('down', 0): down trusted the pgmigrations
+    // ledger, so a drifted database (ledger ahead of schema) crashed right
+    // here — down-002 drops a column the schema no longer has. Dropping
+    // public clears the ledger with the tables (both live in public), so
+    // migrate up rebuilds from any reachable state.
+    // Single simple-query statement: pg runs it as one implicit transaction,
+    // so an interrupted run cannot strand the database between the two.
+    await pool.query('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public');
     await migrate('up');
 
     const tables = await publicTables(pool);
@@ -450,9 +457,14 @@ describe('migrations/001_init (spec §6 schema)', () => {
     expect(thirtyPercent).toBeLessThanOrEqual(500);
   });
 
-  itDb('steps down the two most recent migrations and restores them on up', async () => {
-    // 005 (verse_totals) and 004 (the index) are the two most recent steps.
-    await migrate('down', 2);
+  // Five schema migrations (008 nullable size + 007 data backfill + 006
+  // rebuild + 005 table split + 004 index) can exceed the 5s default on slow
+  // disks; a timeout would strand the runner's advisory lock and fail every
+  // later test in this file.
+  itDb('steps down the five most recent migrations and restores them on up', async () => {
+    // 008 (nullable size), 007 (omni_supply backfill), 006 (landed rebuild),
+    // 005 (verse_totals) and 004 (the index) are the five most recent steps.
+    await migrate('down', 5);
     expect(await publicTables(pool)).toContain('verse_metrics');
     const { rows: gone } = await pool.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM pg_indexes
@@ -466,8 +478,11 @@ describe('migrations/001_init (spec §6 schema)', () => {
        WHERE schemaname = 'public' AND indexname = 'verse_metrics_stage_verse'`,
     );
     expect(restored[0]?.count).toBe('1');
-  });
+  }, 20000);
 
+  // Same advisory-lock rationale as the step-down test above: this schema
+  // backfill (005) hugs the 5s default on slow runs and a timeout would
+  // strand the runner's lock.
   itDb('backfills verse-level values into one totals row per verse', async () => {
     await migrate('down', 0);
     await migrate('up', 4);
@@ -556,7 +571,201 @@ describe('migrations/001_init (spec §6 schema)', () => {
       { verse_id: '2', chain_id: 421614, size_uasset: '0', market_cap_uasset: '200' },
     ]);
     expect(await publicTables(pool)).not.toContain('verse_totals');
+  }, 20000);
+
+  itDb('rebuilds landed_chain_ids from stored rows without touching omni values', async () => {
+    await migrate('down', 0);
+    await migrate('up', 5);
+    // Verse 3: two stored rows, but the stored set still carries a
+    // request-only chain id (11155111 never landed). Verse 4: an orphan
+    // totals row with no metrics rows at all.
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('3', 421614, 'genesis'), ('3', 84532, 'genesis')`,
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (
+         verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
+         omni_raised, omni_holders, omni_complete)
+       VALUES ('3', 'UUSD', false, ARRAY[421614, 84532, 11155111], 20, '15', 7, false),
+              ('4', 'UUSD', false, ARRAY[421614], 5, NULL, NULL, false)`,
+    );
+
+    await migrate('up', 1);
+
+    const { rows } = await pool.query<{
+      verse_id: string;
+      landed_chain_ids: number[];
+      omni_raised: string | null;
+      omni_holders: number | null;
+      omni_complete: boolean;
+    }>(
+      `SELECT verse_id::text AS verse_id, landed_chain_ids,
+              omni_raised::text AS omni_raised, omni_holders, omni_complete
+       FROM verse_totals ORDER BY verse_id`,
+    );
+    for (const row of rows) row.landed_chain_ids.sort((a, b) => a - b);
+    expect(rows).toEqual([
+      {
+        verse_id: '3',
+        // Bidirectional equality with the stored-row set: the request-only
+        // id is gone and both landed chains remain.
+        landed_chain_ids: [84532, 421614],
+        // omni columns are the heal chain's job (reconcile + structure), not
+        // the migration's — keep-last and NULL semantics must survive it.
+        omni_raised: '15',
+        omni_holders: 7,
+        omni_complete: false,
+      },
+      {
+        verse_id: '4',
+        landed_chain_ids: [], // orphan: no rows, no landed chains
+        omni_raised: null,
+        omni_holders: null,
+        omni_complete: false,
+      },
+    ]);
   });
+
+  // 007 is the one-time catch-up for omni_supply's first runtime writer; the
+  // same advisory-lock rationale as the step-down test applies to its bulk
+  // UPDATE on slow disks.
+  itDb('backfills omni_supply from stored supplies, guarded against partials', async () => {
+    await migrate('down', 0);
+    await migrate('up', 6); // schema through 006; omni_supply still unwritten
+    // 10: complete family, both rows past genesis with supplies -> summed.
+    // 11: one supply missing -> stays NULL (SUM ignores NULLs; the guard
+    //     must not let the other chain's value publish as a partial sum).
+    // 12: a genesis row -> stays NULL (supply is a post-lock quantity).
+    // 13: complete inputs, stale stored value -> overwritten with the sum.
+    // 14: landed set names a chain with no row (ghost) -> untouched.
+    // 15: landed set lost a chain that holds a row (clobber) -> untouched.
+    // 16: inputs complete but omni_complete=false -> stays NULL (the lane
+    //     only writes omni_supply alongside a complete omni family).
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, local_supply) VALUES
+         ('10', 421614, 'locked', 5), ('10', 84532, 'locked', 7),
+         ('11', 421614, 'locked', 5), ('11', 84532, 'locked', NULL),
+         ('12', 421614, 'genesis', 5),
+         ('13', 421614, 'locked', 5),
+         ('14', 421614, 'locked', 5),
+         ('15', 421614, 'locked', 5), ('15', 84532, 'locked', 7),
+         ('16', 421614, 'locked', 5)`,
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, omni_complete, omni_supply) VALUES
+         ('10', 'UUSD', ARRAY[84532, 421614], true, NULL),
+         ('11', 'UUSD', ARRAY[84532, 421614], true, NULL),
+         ('12', 'UUSD', ARRAY[421614], true, NULL),
+         ('13', 'UUSD', ARRAY[421614], true, 3),
+         ('14', 'UUSD', ARRAY[421614, 84532], true, 999),
+         ('15', 'UUSD', ARRAY[421614], true, 888),
+         ('16', 'UUSD', ARRAY[421614], false, NULL)`,
+    );
+
+    await migrate('up', 1);
+
+    const { rows: after } = await pool.query<{ verse_id: string; omni_supply: string | null }>(
+      `SELECT verse_id::text AS verse_id, omni_supply::text AS omni_supply
+       FROM verse_totals ORDER BY verse_id`,
+    );
+    expect(after).toEqual([
+      { verse_id: '10', omni_supply: '12' },
+      { verse_id: '11', omni_supply: null },
+      { verse_id: '12', omni_supply: null },
+      { verse_id: '13', omni_supply: '5' },
+      { verse_id: '14', omni_supply: '999' }, // untouched: landed != row set
+      { verse_id: '15', omni_supply: '888' }, // untouched: landed != row set
+      { verse_id: '16', omni_supply: null },
+    ]);
+
+    // Down/up round trip: backfillable verses reproduce their values, but
+    // the guarded verses' stale fixtures are legitimately gone — down wipes
+    // every non-null value, and re-up cannot restore values the guards
+    // refuse to write (that is the guards working).
+    await migrate('down', 1);
+    await migrate('up', 1);
+    const { rows: rerun } = await pool.query<{ verse_id: string; omni_supply: string | null }>(
+      `SELECT verse_id::text AS verse_id, omni_supply::text AS omni_supply
+       FROM verse_totals ORDER BY verse_id`,
+    );
+    expect(rerun).toEqual([
+      { verse_id: '10', omni_supply: '12' },
+      { verse_id: '11', omni_supply: null },
+      { verse_id: '12', omni_supply: null },
+      { verse_id: '13', omni_supply: '5' },
+      { verse_id: '14', omni_supply: null },
+      { verse_id: '15', omni_supply: null },
+      { verse_id: '16', omni_supply: null },
+    ]);
+
+    // Down restores the pre-007 state: no real values in the column.
+    await migrate('down', 1);
+    const { rows: down } = await pool.query<{ verse_id: string; omni_supply: string | null }>(
+      `SELECT verse_id::text AS verse_id, omni_supply::text AS omni_supply
+       FROM verse_totals ORDER BY verse_id`,
+    );
+    for (const row of down) expect(row.omni_supply).toBeNull();
+  }, 20000);
+
+  itDb('makes size_uasset nullable and recomputes never-computed zeros', async () => {
+    await migrate('down', 0);
+    await migrate('up', 7); // schema through 007; size_uasset still NOT NULL DEFAULT 0
+    // 20: totals row the price lane created first (DEFAULT 0) while the stored
+    //     chain rows already sum to 3e18 — the default masked the real value.
+    // 21: computed size that is a true zero (verse raised nothing) -> stays 0.
+    // 22: computed non-zero size -> recompute writes the same value.
+    // 23: orphan totals row with no metrics rows -> NULL (never computed).
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest) VALUES
+         ('20', 421614, 'genesis', 2000000000000000000, 1000000000000000000),
+         ('21', 421614, 'genesis', 0, 0),
+         ('22', 421614, 'genesis', 5000000000000000000, 0)`,
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, size_uasset) VALUES
+         ('20', 'UUSD', DEFAULT),
+         ('21', 'UUSD', 0),
+         ('22', 'UUSD', 5000000000000000000),
+         ('23', 'UETH', DEFAULT)`,
+    );
+
+    await migrate('up', 1);
+
+    const sizeRows = () =>
+      pool
+        .query<{ verse_id: string; size_uasset: string | null }>(
+          `SELECT verse_id::text AS verse_id, size_uasset::text AS size_uasset
+           FROM verse_totals ORDER BY verse_id`,
+        )
+        .then(({ rows }) => rows);
+    expect(await sizeRows()).toEqual([
+      { verse_id: '20', size_uasset: '3000000000000000000' }, // DEFAULT 0 -> recomputed sum
+      { verse_id: '21', size_uasset: '0' }, // true zero stays zero
+      { verse_id: '22', size_uasset: '5000000000000000000' }, // computed value unchanged
+      { verse_id: '23', size_uasset: null }, // orphan row: never computed
+    ]);
+
+    // Post-008 first inserts (the price lane's path) leave the column NULL instead
+    // of fabricating a 0 — the site's F-007 fallback then renders a null slot.
+    await pool.query(`INSERT INTO verse_totals (verse_id, raise_asset) VALUES ('24', 'UBNB')`);
+    const { rows: fresh } = await pool.query<{ size_uasset: string | null }>(
+      `SELECT size_uasset::text AS size_uasset FROM verse_totals WHERE verse_id = '24'`,
+    );
+    expect(fresh[0]?.size_uasset).toBeNull();
+
+    // Down/up round trip: Down zeroes the legal NULLs to restore the constraint,
+    // and re-Up recomputes every row back to the same values.
+    await migrate('down', 1);
+    await migrate('up', 1);
+    expect(await sizeRows()).toEqual([
+      { verse_id: '20', size_uasset: '3000000000000000000' },
+      { verse_id: '21', size_uasset: '0' },
+      { verse_id: '22', size_uasset: '5000000000000000000' },
+      { verse_id: '23', size_uasset: null },
+      { verse_id: '24', size_uasset: null },
+    ]);
+  }, 20000);
 
   itDb('removes all spec tables on down', async () => {
     await migrate('down', 0);
@@ -575,6 +784,9 @@ describe('migrations/001_init (spec §6 schema)', () => {
       '003_dirty_due_index',
       '004_stage_verse_index',
       '005_verse_totals',
+      '006_landed_from_rows',
+      '007_omni_supply_backfill',
+      '008_size_uasset_nullable',
     ]);
 
     const secondUp = await migrate('up');

@@ -170,10 +170,12 @@ describe('sumMarketCap', () => {
     expect(sumMarketCap([genesisRow, lockedRow, refundRow])).toBe(1_097n * E18 + 1_234_567_890n);
   });
 
-  it('returns null when any locked/unlocked chain value is missing', () => {
+  it('skips a chain whose value is missing — the sum stays partial', () => {
     const missing: ChainContributionRow = { stage: 'locked', legs, valueOrNull: null };
-    expect(sumMarketCap([genesisRow, missing])).toBeNull();
-    expect(sumMarketCap([missing])).toBeNull();
+    expect(sumMarketCap([genesisRow, missing])).toBe(1_097n * E18);
+    // No readable contribution at all: the empty sum is 0n and the caller skips
+    // the write (a locked verse must not publish a fabricated 0).
+    expect(sumMarketCap([missing])).toBe(0n);
   });
 
   it('returns 0n for an empty row set', () => {

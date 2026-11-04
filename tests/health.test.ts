@@ -142,8 +142,11 @@ describe('health report', () => {
       nulls: 3,
     });
     expect(over[0]?.nullRatio).toBeCloseTo(0.075, 10);
-    // size_uasset is NOT NULL in verse_totals and is never reported.
-    expect(report.verseSortKeyNullRatios.some((row) => row.column === 'size_uasset')).toBe(false);
+    // Since 008 size_uasset is nullable (never-computed = NULL per the F-007
+    // fallback 口径): rows without a computed size report like any other gap.
+    const size = report.verseSortKeyNullRatios.find((row) => row.column === 'size_uasset');
+    expect(size).toMatchObject({ column: 'size_uasset', rows: 40, nulls: 40 });
+    expect(size?.nullRatio).toBeCloseTo(1, 10);
   });
 
   it('reports heartbeat age and staleness', async () => {

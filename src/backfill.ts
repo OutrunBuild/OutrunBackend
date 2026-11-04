@@ -227,8 +227,10 @@ const UPSERT_GUARDED_SQL = `
 
 /**
  * Verse-level identity + size for the row written above. size_uasset is the
- * sum over every stored chain row (the per-chain value is not stored anymore).
- * `$6` is the same decimals() == 18 assumption check as the metrics upsert:
+ * sum over every stored chain row (the per-chain value is not stored anymore),
+ * and landed_chain_ids is likewise derived from stored rows — the Graph's
+ * omnichainIds is the registration request set, not landing evidence.
+ * `$5` is the same decimals() == 18 assumption check as the metrics upsert:
  * a mismatch must not let the verse claim omni completeness.
  */
 const UPSERT_TOTALS_SQL = `
@@ -236,10 +238,12 @@ const UPSERT_TOTALS_SQL = `
     verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
     omni_complete, updated_at)
   VALUES (
-    $1::numeric, $2, $3, $4::int[],
+    $1::numeric, $2, $3,
+    (SELECT COALESCE(ARRAY(SELECT chain_id FROM verse_metrics
+                           WHERE verse_id = $1::numeric ORDER BY chain_id), '{}'::int[])),
     (SELECT COALESCE(SUM(genesis_raised + leverage_interest), 0)
      FROM verse_metrics WHERE verse_id = $1::numeric),
-    false, $5::timestamptz)
+    false, $4::timestamptz)
   ON CONFLICT (verse_id) DO UPDATE SET
     raise_asset = EXCLUDED.raise_asset,
     flash_genesis = EXCLUDED.flash_genesis,
@@ -248,7 +252,7 @@ const UPSERT_TOTALS_SQL = `
       ORDER BY u
     ),
     size_uasset = EXCLUDED.size_uasset,
-    omni_complete = CASE WHEN $6::boolean THEN verse_totals.omni_complete ELSE false END,
+    omni_complete = CASE WHEN $5::boolean THEN verse_totals.omni_complete ELSE false END,
     updated_at = EXCLUDED.updated_at
   WHERE verse_totals.updated_at < EXCLUDED.updated_at`;
 
@@ -422,7 +426,6 @@ async function backfillChain(
       const threshold = thresholds.get(raiseAsset);
       const progress = progressOf(legs, threshold === undefined ? null : threshold);
       const supply = supplies.get(verse.verseId.toString());
-      const landed = verse.omnichainIds.map((chain) => Number(chain));
       try {
         const result = await query(deps.pool, UPSERT_GUARDED_SQL, [
           verse.verseId.toString(),
@@ -446,7 +449,6 @@ async function backfillChain(
           verse.verseId.toString(),
           raiseAsset,
           verse.flashGenesis,
-          landed,
           versionString,
           decimalsAssumptionOk,
         ]);

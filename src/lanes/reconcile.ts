@@ -97,6 +97,8 @@ export type ReconcileResult = {
   mismatched: number;
   errors: number;
   partial: boolean;
+  /** Verses whose landed_chain_ids != the stored-row set; null = probe failed. */
+  landedDivergent: number | null;
   /** True when the self-gate found the previous round too recent. */
   skipped?: boolean;
 };
@@ -148,6 +150,8 @@ export type ReconcileDiffReport = {
   supplyUpdated: number;
   treasuryQueued: number;
   omniQueued: number;
+  /** Verses whose landed_chain_ids != the stored-row set; null = probe failed. */
+  landedDivergent: number | null;
   /** Rows compared against the Graph this round (the rotation window). */
   sampled: number;
   /**
@@ -265,14 +269,35 @@ export const ROTATION_SQL = `
 
 // Omni backfill channel: rows whose verse-level sum was never written while
 // every landed sibling row exists. The sibling NOT EXISTS keeps legitimately
-// incomplete verses (a landed chain has no row yet) out of the queue.
+// incomplete verses (a landed chain has no row yet) out of the queue. The
+// omni_supply arm waits for its inputs the same way: supply is a post-lock
+// quantity (a genesis row legitimately has none) and a missing supply is
+// healed by the daily re-read below, so the arm fires only once every landed
+// row is past genesis and holds a supply — covering both never-written sums
+// and stale keep-last sums left behind after a sibling's supply healed.
 const OMNI_PENDING_SQL = `
   SELECT m.verse_id::text AS verse_id
   FROM verse_metrics m
   LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
   WHERE m.chain_id = $1
     AND m.verse_id >= $2::numeric
-    AND (COALESCE(t.omni_complete, false) = false OR t.omni_raised IS NULL)
+    AND (
+      COALESCE(t.omni_complete, false) = false
+      OR t.omni_raised IS NULL
+      OR (
+        t.omni_supply IS DISTINCT FROM (
+          SELECT SUM(sibling.local_supply) FROM verse_metrics sibling
+          WHERE sibling.verse_id = m.verse_id
+            AND sibling.chain_id = ANY(t.landed_chain_ids)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM verse_metrics sibling
+          WHERE sibling.verse_id = m.verse_id
+            AND sibling.chain_id = ANY(t.landed_chain_ids)
+            AND (sibling.stage = 'genesis' OR sibling.local_supply IS NULL)
+        )
+      )
+    )
     AND NOT EXISTS (
       SELECT 1
       FROM unnest(t.landed_chain_ids) AS landed(chain_id)
@@ -283,6 +308,21 @@ const OMNI_PENDING_SQL = `
     )
   ORDER BY m.verse_id
   LIMIT $3`;
+
+// Landed-set integrity probe: the stored landed set must equal, in both
+// directions, the chain ids that actually hold rows. A request-only id that
+// never landed (pre-repair seeding, or a wrong-order deploy re-poisoning
+// after migration 006) permanently nulls omni and market cap; a chain the
+// set lost to a migration/write race under-counts both forever. The omni
+// queue above cannot see either shape, so detection lives here. Read-only by
+// charter: a non-zero count is a runbook alarm (re-run the 006 UPDATE with
+// the lanes paused), never a lane write.
+const LANDED_DIVERGENT_SQL = `
+  SELECT count(*)::int AS divergent
+  FROM verse_totals t
+  WHERE t.landed_chain_ids IS DISTINCT FROM
+    (SELECT ARRAY(SELECT m.chain_id FROM verse_metrics m
+                  WHERE m.verse_id = t.verse_id ORDER BY m.chain_id))`;
 
 // Exported for the plan-regression test: the cursor always exists (-1 starts
 // before every non-negative verse id), so the PK range is usable on page one.
@@ -320,10 +360,18 @@ const INSERT_MISSING_SQL = `
     to_timestamp($11::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO NOTHING`;
 
+// landed_chain_ids is derived from stored rows (the chain row above was just
+// inserted), never from the Graph's omnichainIds: the request set is not
+// landing evidence, and a requested chain that never landed must not enter
+// the set.
 const INSERT_MISSING_TOTALS_SQL = `
   INSERT INTO verse_totals (
     verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, updated_at)
-  VALUES ($1::numeric, $2, $3, $4::int[], $5::numeric, now())
+  VALUES (
+    $1::numeric, $2, $3,
+    (SELECT COALESCE(ARRAY(SELECT chain_id FROM verse_metrics
+                           WHERE verse_id = $1::numeric ORDER BY chain_id), '{}'::int[])),
+    $4::numeric, now())
   ON CONFLICT (verse_id) DO NOTHING`;
 
 function treasuryMissing(row: CandidateRow): boolean {
@@ -547,7 +595,6 @@ async function insertMissingRow(
         graphRow.verseId.toString(),
         raiseAsset,
         graphRow.flashGenesis,
-        graphRow.omnichainIds.map((chain) => Number(chain)),
         sizeOf(legs).toString(),
       ]);
     }
@@ -825,7 +872,9 @@ async function queueOmniPending(
   try {
     // No +1 probe: the wrap rule is "empty window only", so an exactly-full
     // window keeps advancing and a short window is not treated as the end.
-    const page = await query<{ verse_id: string }>(deps.pool, OMNI_PENDING_SQL, [
+    // The supply arm's correlated subqueries run per row on the wrap-to-end
+    // scan over healthy verses, so this is one of the known long scans.
+    const page = await queryLong<{ verse_id: string }>(deps.pool, OMNI_PENDING_SQL, [
       chainId,
       cursor.toString(),
       limit,
@@ -1013,7 +1062,14 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
       { runIntervalMs },
       'reconcile skipped: the previous round is younger than the daily interval',
     );
-    return { fixed: 0, mismatched: 0, errors: 0, partial: false, skipped: true };
+    return {
+      fixed: 0,
+      mismatched: 0,
+      errors: 0,
+      partial: false,
+      landedDivergent: null,
+      skipped: true,
+    };
   }
 
   const chains: ReconcileChainReport[] = [];
@@ -1077,9 +1133,31 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
     }
   }
 
+  // Verse-level integrity probe (see LANDED_DIVERGENT_SQL): one count over
+  // all verses, so it runs at round level, not per chain. The third known
+  // full-table scan, hence queryLong (see db.ts). A failed probe is reported
+  // as null — it must not fail the round's real findings.
+  let landedDivergent: number | null = null;
+  try {
+    const probe = await queryLong<{ divergent: number }>(deps.pool, LANDED_DIVERGENT_SQL, []);
+    landedDivergent = probe.rows[0]?.divergent ?? null;
+  } catch (error) {
+    log.error({ error: errorMessage(error) }, 'landed-set divergence probe failed');
+  }
+
   const sum = (pick: (chain: ReconcileChainReport) => number): number =>
     chains.reduce((total, chain) => total + pick(chain), 0);
   const missing = sum((chain) => chain.missing);
+  if (landedDivergent !== null && landedDivergent > 0) {
+    log.warn(
+      { landedDivergent, missing },
+      'landed_chain_ids diverges from stored rows (request-set poison or a migration/write race). '
+        + 'A non-zero missing count this round means the divergence may be the missing-row '
+        + "repair's own transient (a row was inserted but its totals union lands next structure "
+        + 'round) — wait one round before running the 006 rebuild UPDATE playbook; when you do, '
+        + 'pause the lanes first',
+    );
+  }
   const supplyUpdated = sum((chain) => chain.supplyUpdated);
   const partialChains = chains.filter((chain) => chain.partial).map((chain) => chain.chainId);
   const coverageValues = chains
@@ -1094,6 +1172,7 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
     supplyUpdated,
     treasuryQueued: sum((chain) => chain.treasuryQueued),
     omniQueued: sum((chain) => chain.omniQueued),
+    landedDivergent,
     sampled: sum((chain) => chain.sampled),
     coverageDays: coverageValues.length === 0 ? null : Math.max(...coverageValues),
     errors: sum((chain) => chain.errors),
@@ -1127,5 +1206,6 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
     mismatched: report.mismatched,
     errors: report.errors + (reportWritten ? 0 : 1),
     partial: report.partial || !reportWritten,
+    landedDivergent,
   };
 }
