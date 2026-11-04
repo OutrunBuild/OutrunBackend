@@ -24,7 +24,7 @@ import type { DirtyStore, DirtyRow } from '../ingest/dirty.ts';
 import type { GraphReader, VerseRow } from '../ingest/graph.ts';
 import type { WatermarkStore } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
-import { errorMessageOf } from '../redact.ts';
+import { errorMessageOf, isAbortError } from '../redact.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
 import {
   createRaiseAssetResolver,
@@ -272,13 +272,17 @@ const READINESS_QUERY = `query IndexerReadiness {
  * applies exactly the same rule as the lane (the lane re-checks at round start;
  * the worker uses this to refuse to write at all until the indexer is ready).
  */
-export async function probeIndexerReadiness(endpoint: string): Promise<string | null> {
+export async function probeIndexerReadiness(
+  endpoint: string,
+  timeoutMs: number,
+): Promise<string | null> {
   let response: Response;
   try {
     response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ query: READINESS_QUERY }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (cause) {
     return `probe request failed: ${errorMessage(cause)}`;
@@ -286,7 +290,10 @@ export async function probeIndexerReadiness(endpoint: string): Promise<string | 
   let body: { data?: { verses?: { lastActivityAt?: string }[] }; errors?: { message: string }[] };
   try {
     body = (await response.json()) as typeof body;
-  } catch {
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      return `probe timed out after ${timeoutMs}ms (HTTP ${response.status})`;
+    }
     return `probe returned non-JSON (HTTP ${response.status})`;
   }
   if (!response.ok) return `probe answered HTTP ${response.status}`;
@@ -858,7 +865,7 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
     const reason =
       endpoint === undefined
         ? 'no subgraph endpoint configured'
-        : await probeIndexerReadiness(endpoint);
+        : await probeIndexerReadiness(endpoint, deps.config.graphRequestTimeoutMs);
     if (reason !== null) {
       log.error(
         { chainId, indexerNotReady: true, reason },

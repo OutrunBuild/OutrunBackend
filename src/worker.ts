@@ -273,7 +273,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       if (endpoint === undefined) {
         return { ready: false, chainId, reason: 'no subgraph endpoint configured' };
       }
-      const reason = await probeIndexerReadiness(endpoint);
+      const reason = await probeIndexerReadiness(endpoint, deps.config.graphRequestTimeoutMs);
       if (reason !== null) return { ready: false, chainId, reason };
     }
     return { ready: true, chainId: null, reason: null };

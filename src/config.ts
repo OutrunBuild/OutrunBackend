@@ -33,6 +33,8 @@ export type Config = {
   recomputePort: number;
   /** Per-request deadline for POST /recompute; the site awaits it after a write. */
   recomputeTimeoutMs: number;
+  /** Per-request deadline for every subgraph fetch; a hung endpoint fails the round instead of pinning a lane. */
+  graphRequestTimeoutMs: number;
   recomputeToken: string;
   /** USD price snapshot cache lifetime; the price lane refreshes on this cadence. */
   priceSnapshotTtlMs: number;
@@ -103,6 +105,9 @@ const envSchema = z.object({
   // A site write awaits the recompute call; cap the request well below the
   // structure lane's 5-minute round so a slow batch can never pin the caller.
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
+  // A hung subgraph (connection accepted, no answer) would otherwise pin each
+  // lane request for undici's 300 s default; 15 s matches the site's graph port.
+  GRAPH_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
   // Matches the price lane's 10-minute cadence: one feed read per lane tick.
   PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
   // 300 bps = 3%: a revaluation inside this band keeps the stored row version.
@@ -204,6 +209,7 @@ export function loadConfig(env: Env = process.env): Config {
     searchMaxPages: parsedEnv.data.SEARCH_MAX_PAGES,
     recomputePort: parsedEnv.data.RECOMPUTE_PORT,
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
+    graphRequestTimeoutMs: parsedEnv.data.GRAPH_REQUEST_TIMEOUT_MS,
     priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,
     treasuryRevalueThresholdBps: parsedEnv.data.TREASURY_REVALUE_THRESHOLD_BPS,
     treasuryTargetCycleSeconds: parsedEnv.data.TREASURY_TARGET_CYCLE_SECONDS,

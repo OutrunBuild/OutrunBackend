@@ -31,7 +31,7 @@ import {
 import type { Logger } from 'pino';
 
 import { logger as defaultLogger } from './logger.ts';
-import { errorMessageOf } from './redact.ts';
+import { errorMessageOf, isAbortError } from './redact.ts';
 import type { TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
 import {
   createUsdSnapshotReader,
@@ -135,7 +135,7 @@ type GovernorBody = {
  * governor deployed; a malformed answer is an error, never a silent null.
  */
 export function createGraphGovernorReader(
-  config: Pick<Config, 'subgraphUrls'>,
+  config: Pick<Config, 'subgraphUrls' | 'graphRequestTimeoutMs'>,
 ): TreasuryGovernorReader {
   return {
     async resolveGovernor(chainId, verseId) {
@@ -152,6 +152,7 @@ export function createGraphGovernorReader(
             query: GOVERNOR_QUERY,
             variables: { id: `${chainId}-${verseId.toString()}` },
           }),
+          signal: AbortSignal.timeout(config.graphRequestTimeoutMs),
         });
       } catch (cause) {
         throw new Error(
@@ -161,7 +162,12 @@ export function createGraphGovernorReader(
       let body: GovernorBody;
       try {
         body = (await response.json()) as GovernorBody;
-      } catch {
+      } catch (cause) {
+        if (isAbortError(cause)) {
+          throw new Error(
+            `governor read for chain ${chainId} timed out after ${config.graphRequestTimeoutMs}ms (HTTP ${response.status})`,
+          );
+        }
         throw new Error(
           `governor read for chain ${chainId} returned non-JSON (HTTP ${response.status})`,
         );

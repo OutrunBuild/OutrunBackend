@@ -32,6 +32,10 @@ type FakeGraph = {
   url: string;
   captured: Captured[];
   respond: { data: unknown } | { errors: { message: string }[] };
+  /** When true the server accepts requests but never answers (hang scenario). */
+  hang: boolean;
+  /** When true the server answers headers but never sends the body (body-hang scenario). */
+  hangBody: boolean;
   close(): Promise<void>;
 };
 
@@ -41,6 +45,8 @@ async function startFakeGraph(): Promise<FakeGraph> {
     url: '',
     captured,
     respond: { data: {} },
+    hang: false,
+    hangBody: false,
     async close() {
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error === undefined ? resolve() : reject(error))),
@@ -52,6 +58,14 @@ async function startFakeGraph(): Promise<FakeGraph> {
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Captured);
+      if (fake.hang) return;
+      if (fake.hangBody) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        // writeHead alone defers the flush until the first body chunk; force
+        // the headers out so the fetch resolves and only the body hangs.
+        res.flushHeaders();
+        return;
+      }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify(fake.respond));
     });
@@ -79,7 +93,10 @@ describe('runtime governor reader', () => {
   it('reads the governor by the entity primary key id', async () => {
     graph.captured.length = 0;
     graph.respond = { data: { verse: { governor: GOVERNOR } } };
-    const reader = createGraphGovernorReader({ subgraphUrls: { [CHAIN_A]: graph.url } });
+    const reader = createGraphGovernorReader({
+      subgraphUrls: { [CHAIN_A]: graph.url },
+      graphRequestTimeoutMs: 15_000,
+    });
 
     const resolved = await reader.resolveGovernor(CHAIN_A, 7n);
 
@@ -91,11 +108,45 @@ describe('runtime governor reader', () => {
 
   it('treats a zero address as "no governor yet" and a Graph error as a failure', async () => {
     graph.respond = { data: { verse: { governor: ZERO } } };
-    const reader = createGraphGovernorReader({ subgraphUrls: { [CHAIN_A]: graph.url } });
+    const reader = createGraphGovernorReader({
+      subgraphUrls: { [CHAIN_A]: graph.url },
+      graphRequestTimeoutMs: 15_000,
+    });
     expect(await reader.resolveGovernor(CHAIN_A, 1n)).toBeNull();
 
     graph.respond = { errors: [{ message: 'unknown field governor' }] };
     await expect(reader.resolveGovernor(CHAIN_A, 1n)).rejects.toThrow(/governor query errors/);
+  });
+
+  it('fails fast when the subgraph hangs instead of pinning the caller', async () => {
+    graph.hang = true;
+    const reader = createGraphGovernorReader({
+      subgraphUrls: { [CHAIN_A]: graph.url },
+      graphRequestTimeoutMs: 50,
+    });
+
+    const startedAt = Date.now();
+    await expect(reader.resolveGovernor(CHAIN_A, 1n)).rejects.toThrow(
+      /governor read for chain \d+ failed/,
+    );
+    // The deadline, not the runner's 5 s test timeout, must bound the wait.
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+
+    graph.hang = false;
+  });
+
+  it('reports a body-phase timeout as a timeout, not as non-JSON', async () => {
+    graph.hangBody = true;
+    const reader = createGraphGovernorReader({
+      subgraphUrls: { [CHAIN_A]: graph.url },
+      graphRequestTimeoutMs: 50,
+    });
+
+    await expect(reader.resolveGovernor(CHAIN_A, 1n)).rejects.toThrow(
+      /governor read for chain \d+ timed out after 50ms \(HTTP 200\)/,
+    );
+
+    graph.hangBody = false;
   });
 });
 

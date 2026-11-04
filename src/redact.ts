@@ -36,3 +36,12 @@ export function redactUrl(text: string): string {
 export function errorMessageOf(error: unknown): string {
   return redactUrl(error instanceof Error ? error.message : String(error));
 }
+
+/**
+ * True for the abort/timeout DOMException names an AbortSignal deadline raises
+ * (`TimeoutError` from AbortSignal.timeout, `AbortError` from a manual abort),
+ * so a caller can tell a deadline-interrupted read from a bad payload.
+ */
+export function isAbortError(cause: unknown): boolean {
+  return cause instanceof Error && (cause.name === 'TimeoutError' || cause.name === 'AbortError');
+}

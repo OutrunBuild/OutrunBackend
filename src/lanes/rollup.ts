@@ -32,7 +32,7 @@ import type { Config } from '../config.ts';
 import { createSharedWritePacer } from '../pacing.ts';
 import { GraphError } from '../ingest/graph.ts';
 import { logger as defaultLogger } from '../logger.ts';
-import { errorMessageOf } from '../redact.ts';
+import { errorMessageOf, isAbortError } from '../redact.ts';
 
 /** The Graph hard cap on rows returned per query. */
 const GRAPH_PAGE_MAX = 1000;
@@ -154,6 +154,7 @@ async function execute(
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(config.graphRequestTimeoutMs),
     });
   } catch (cause) {
     throw new GraphError(
@@ -164,7 +165,13 @@ async function execute(
   let body: RollupGraphBody;
   try {
     body = (await response.json()) as RollupGraphBody;
-  } catch {
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      throw new GraphError(
+        `subgraph for chain ${chainId} timed out after ${config.graphRequestTimeoutMs}ms (HTTP ${response.status})`,
+        chainId,
+      );
+    }
     throw new GraphError(
       `subgraph for chain ${chainId} returned non-JSON (HTTP ${response.status})`,
       chainId,

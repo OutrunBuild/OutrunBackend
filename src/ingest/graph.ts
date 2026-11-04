@@ -10,7 +10,7 @@
 // chain's index head alongside the data. BigInt-typed fields arrive as JSON
 // strings and convert to bigint exactly once here; they never touch Number.
 import type { Config } from '../config.ts';
-import { errorMessageOf } from '../redact.ts';
+import { errorMessageOf, isAbortError } from '../redact.ts';
 
 /** The Graph hard cap on rows returned per query. */
 export const GRAPH_PAGE_MAX = 1000;
@@ -172,6 +172,7 @@ async function execute(
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(config.graphRequestTimeoutMs),
     });
   } catch (cause) {
     throw new GraphError(
@@ -182,7 +183,13 @@ async function execute(
   let body: GraphResponseBody;
   try {
     body = (await response.json()) as GraphResponseBody;
-  } catch {
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      throw new GraphError(
+        `subgraph for chain ${chainId} timed out after ${config.graphRequestTimeoutMs}ms (HTTP ${response.status})`,
+        chainId,
+      );
+    }
     throw new GraphError(
       `subgraph for chain ${chainId} returned non-JSON (HTTP ${response.status})`,
       chainId,
