@@ -8,8 +8,10 @@ OutrunDapp at runtime; chain facts were copied into `config/chains.json` once
 Responsibilities (growing task by task):
 
 - Read onchain state for every memeverse across the three testnets (RPC + subgraph).
-- Recompute verse metrics (sort keys + aggregate card values) into the local
-  `verse_metrics` table — a derived index of onchain reads, rebuildable via backfill.
+- Recompute verse metrics into two local derived tables, rebuildable via backfill:
+  `verse_metrics` (one row per chain — sort keys and per-chain inputs) and
+  `verse_totals` (one row per verse — aggregate card values: market cap, treasury,
+  omni totals, 24h volume, staking APR, size).
 - Expose a recompute trigger endpoint guarded by a shared token.
 
 ## Runtime shape
@@ -40,18 +42,15 @@ pnpm dev                    # node --watch src/worker.ts
 
 ## Scripts
 
-| Script          | Command                        | Purpose                                             |
-| --------------- | ------------------------------ | --------------------------------------------------- |
-| `pnpm dev`      | `node --watch src/worker.ts`   | Worker with file-watch restart                      |
-| `pnpm test`     | `vitest run`                   | Unit tests                                          |
-| `pnpm typecheck`| `tsc --noEmit`                 | Type check (TS 7.0.2, no emit)                      |
-| `pnpm migrate`  | `node-pg-migrate`              | Apply SQL migrations from `migrations/`             |
-| `pnpm backfill` | `node src/backfill.ts`         | Rebuild verse_metrics from onchain reads            |
-| `pnpm health`   | `node src/health.ts`           | Service health probe                                |
-| `pnpm seed`     | `node src/seed.ts`             | Seed local database                                 |
-
-(Worker/backfill/health/seed entry files land with later tasks; the scripts are
-declared from day one so the surface is fixed.)
+| Script          | Command                        | Purpose                                                 |
+| --------------- | ------------------------------ | ------------------------------------------------------- |
+| `pnpm dev`      | `node --watch src/worker.ts`   | Worker with file-watch restart                          |
+| `pnpm test`     | `vitest run`                   | Unit tests                                              |
+| `pnpm typecheck`| `tsc --noEmit`                 | Type check (TS 7.0.2, no emit)                          |
+| `pnpm migrate`  | `node-pg-migrate`              | Apply SQL migrations from `migrations/`                 |
+| `pnpm backfill` | `node src/backfill.ts`         | Rebuild verse_metrics + verse_totals from onchain reads |
+| `pnpm health`   | `node src/health.ts`           | Service health probe                                    |
+| `pnpm seed`     | `node src/seed.ts`             | Seed local database                                     |
 
 ## Configuration
 
@@ -118,6 +117,7 @@ Re-copy from those sources when deployments change; never import OutrunDapp code
 ## Database
 
 Local Postgres 16 via `docker-compose.yml` (host `5433:5432`, healthcheck on
-`pg_isready`). `verse_metrics` stays a derived index of onchain reads — onchain
-RPC/subgraph remains the single source of truth; this table only holds sort keys
-and card values and is fully rebuildable (`pnpm backfill`).
+`pg_isready`). `verse_metrics` and `verse_totals` stay derived indexes of onchain
+reads — onchain RPC/subgraph remains the single source of truth; `verse_metrics`
+holds one row per chain (sort keys and per-chain inputs), `verse_totals` holds one
+row per verse (aggregate card values); both are fully rebuildable (`pnpm backfill`).
