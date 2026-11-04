@@ -18,7 +18,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Address } from 'viem';
 
 import { ConfigError, parseChainsConfig } from '../src/config.ts';
-import { health } from '../src/health.ts';
+import { health, TREASURY_LANE_ID } from '../src/health.ts';
 import {
   buildWhitelist,
   createTreasuryPriceResolver,
@@ -33,6 +33,7 @@ import {
 import {
   createTreasuryLane,
   treasuryBudgetPerSecond,
+  TREASURY_MAX_WINDOW_ROWS,
   type TreasuryBalanceReader,
   type TreasuryGovernorReader,
 } from '../src/lanes/treasury.ts';
@@ -218,6 +219,53 @@ async function rowUpdatedAt(pool: Pool, verseId: bigint): Promise<string> {
     [verseId.toString()],
   );
   return rows[0]?.updated_at ?? '';
+}
+
+// A pool wrapper that records every revaluation UPDATE's window parameters
+// ($3 = cursor, $4 = window rows) and can fail the Nth one on demand. The
+// lane only ever touches query/connect/release, so a plain object suffices.
+function instrumentedPool(
+  real: Pool,
+  updates: Array<{ cursor: string; win: string }>,
+  failAt: { current: number | null } = { current: null },
+): Pool {
+  let updateIndex = 0;
+  return {
+    query: (text: string, params?: unknown[]) => real.query(text, params as unknown[]),
+    end: () => real.end(),
+    async connect() {
+      const client = await real.connect();
+      return {
+        query: async (text: string, params?: unknown[]) => {
+          if (/UPDATE\s+verse_totals/i.test(String(text))) {
+            updateIndex += 1;
+            updates.push({ cursor: String(params?.[2]), win: String(params?.[3]) });
+            if (failAt.current === updateIndex) {
+              failAt.current = null;
+              throw new Error('sub-batch statement boom');
+            }
+          }
+          return client.query(text, params as unknown[]);
+        },
+        release: () => client.release(),
+      };
+    },
+  } as unknown as Pool;
+}
+
+/** Seed `rows` verses on one chain, every one holding 1 UETH. */
+async function seedUniformRows(db: Pool, rows: number): Promise<void> {
+  await db.query(
+    `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+     SELECT g, $1, 'locked' FROM generate_series(1, $2::int) AS g`,
+    [CHAIN_A, rows],
+  );
+  await db.query(
+    `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, treasury_assets)
+     SELECT g, 'UUSD', ARRAY[$1::int], '{"UETH":"1000000000000000000"}'::jsonb
+     FROM generate_series(1, $2::int) AS g`,
+    [CHAIN_A, rows],
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +868,9 @@ describe('treasury lane', () => {
     expect(treasuryBudgetPerSecond(1_000_000, 3600)).toBe(278);
     expect(treasuryBudgetPerSecond(5, 3600)).toBe(10);
     expect(treasuryBudgetPerSecond(0, 3600)).toBe(10);
+    // The statement ceiling is what keeps the round's statements inside the
+    // fixed 120 s budget at the million-verse design scale; ~20 s measured.
+    expect(TREASURY_MAX_WINDOW_ROWS).toBe(50_000);
   });
 
   it('rolls a 10k-row table exactly once per cycle at a constant rate', async () => {
@@ -880,6 +931,157 @@ describe('treasury lane', () => {
         measuredCycleSeconds: rows / budget,
         cursor: '0',
       });
+  });
+
+  it("caps one statement's window and rotates in committed sub-batches", async () => {
+    const rows = 30;
+    await seedUniformRows(pool, rows);
+
+    // A fresh price vector every round defeats the unchanged-price skip.
+    let round = 0;
+    const ports = createFakePorts();
+    const updates: Array<{ cursor: string; win: string }> = [];
+    const lane = createTreasuryLane({
+      pool: instrumentedPool(pool, updates),
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      targetCycleSeconds: 3,
+      maxWindowRows: 4,
+      logger: silentLogger,
+    });
+
+    // budget = ceil(30 / 3) = 10 rows per round, capped at 4 per statement:
+    // every round runs as 4 + 4 + 2 committed sub-batches.
+    round += 1;
+    const first = await lane.refreshValuation();
+    expect(first).toMatchObject({
+      candidates: 10,
+      written: 10,
+      cursor: '11',
+      budgetPerSecond: 10,
+      measuredCycleSeconds: 3,
+    });
+    expect(updates).toEqual([
+      { cursor: '0', win: '4' },
+      { cursor: '5', win: '4' },
+      { cursor: '9', win: '2' },
+    ]);
+
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 10, cursor: '21' });
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 10, cursor: '0' });
+
+    // The whole table was covered exactly once through the capped sub-batches.
+    const { rows: nullRows } = await pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
+    );
+    expect(nullRows[0]?.count).toBe('0');
+  });
+
+  it('persists the cursor at the last committed sub-batch when a later statement fails', async () => {
+    const rows = 30;
+    await seedUniformRows(pool, rows);
+
+    let round = 0;
+    const ports = createFakePorts();
+    const updates: Array<{ cursor: string; win: string }> = [];
+    const failAt = { current: 2 };
+    const lane = createTreasuryLane({
+      pool: instrumentedPool(pool, updates, failAt),
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      targetCycleSeconds: 3,
+      maxWindowRows: 4,
+      logger: silentLogger,
+    });
+
+    round += 1;
+    // Sub-batch 1 (verses 1-4) commits; sub-batch 2's UPDATE dies, so the
+    // round fails after — not before — the committed boundary.
+    await expect(lane.refreshValuation()).rejects.toThrow('sub-batch statement boom');
+    const { rows: noteRows } = await pool.query<{ note: string }>(
+      'SELECT note FROM service_heartbeat WHERE id = $1',
+      [TREASURY_LANE_ID],
+    );
+    expect(JSON.parse(noteRows[0]?.note ?? '{}').cursor).toBe('5');
+    const { rows: writtenRows } = await pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NOT NULL',
+    );
+    expect(writtenRows[0]?.count).toBe('4');
+
+    // The next rounds resume exactly at the committed boundary and finish the
+    // table exactly once (idempotent replay never re-values a committed verse).
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 10, cursor: '15' });
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 10, cursor: '25' });
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 6, cursor: '0' });
+    const { rows: nullRows } = await pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
+    );
+    expect(nullRows[0]?.count).toBe('0');
+  });
+
+  it('re-runs instead of skipping after a failed round, then skips once complete', async () => {
+    const rows = 30;
+    await seedUniformRows(pool, rows);
+
+    let round = 0;
+    const ports = createFakePorts();
+    const updates: Array<{ cursor: string; win: string }> = [];
+    const failAt = { current: 2 };
+    const lane = createTreasuryLane({
+      pool: instrumentedPool(pool, updates, failAt),
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      targetCycleSeconds: 3,
+      maxWindowRows: 4,
+      logger: silentLogger,
+    });
+
+    // Round 1 dies on sub-batch 2; verses 5+ still carry no value at all.
+    round += 1;
+    await expect(lane.refreshValuation()).rejects.toThrow('sub-batch statement boom');
+
+    // Round 2 runs at the SAME price vector: the interrupted round must not
+    // have armed the whole-pass skip, or the unvalued tail would keep stale
+    // (here: missing) values for as long as the feed stands still.
+    const second = await lane.refreshValuation();
+    expect(second).toMatchObject({
+      skippedUnchangedPrices: false,
+      written: 10,
+      cursor: '15',
+    });
+
+    // A round that DOES complete records the price vector, so the identical
+    // next tick skips — the rotation's designed steady state is preserved.
+    const third = await lane.refreshValuation();
+    expect(third).toMatchObject({
+      skippedUnchangedPrices: true,
+      skipped: true,
+      cursor: '15',
+    });
+
+    // Fresh prices finish the cycle from the committed boundary.
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 10, cursor: '25' });
+    round += 1;
+    expect(await lane.refreshValuation()).toMatchObject({ written: 6, cursor: '0' });
+    const { rows: nullRows } = await pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
+    );
+    expect(nullRows[0]?.count).toBe('0');
   });
 });
 

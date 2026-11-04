@@ -10,7 +10,9 @@
 // contiguous verse_id range after a persisted cursor, sized as
 // budget-per-second × round-seconds with budget = ceil(rows / targetCycle).
 // One full cycle therefore covers every verse once at a constant rate, whatever
-// the table size; the cursor lives in the lane's heartbeat note.
+// the table size; the cursor lives in the lane's heartbeat note. Rounds larger
+// than TREASURY_MAX_WINDOW_ROWS run as committed sub-batches, so no single
+// statement's cost grows with the table.
 //
 // treasury_assets stores base-unit integer strings, e.g. {"USDC":"123"}.
 // USD math is BigInt end to end; no value passes through Number.
@@ -46,6 +48,15 @@ const DEFAULT_REVALUE_THRESHOLD_BPS = 300;
 const DEFAULT_TARGET_CYCLE_SECONDS = 3600;
 /** Floor for the per-second budget: small tables still get a workable window. */
 const MIN_BUDGET_PER_SECOND = 10;
+/**
+ * Ceiling on one statement's window, in rows. A round sized above this runs as
+ * multiple committed sub-batches (cursor advancing per sub-batch), so a single
+ * statement's cost never grows with the table: the statement budget in db.ts
+ * is a fixed 120 s, while the window formula alone would hand the statement a
+ * rows/3-row window at any table size. Measured on the million-verse design
+ * scale, a 50k-row window values + writes in ~20 s.
+ */
+export const TREASURY_MAX_WINDOW_ROWS = 50_000;
 
 // ---------------------------------------------------------------------------
 // Ports: the only RPC read (balances) + governor resolution (subgraph)
@@ -93,6 +104,11 @@ export type TreasuryLaneDeps = {
    * to whole seconds, at least 1). The window is budgetPerSecond × this.
    */
   roundSeconds?: number;
+  /**
+   * Ceiling on one statement's window in rows (default
+   * TREASURY_MAX_WINDOW_ROWS); a larger round runs as committed sub-batches.
+   */
+  maxWindowRows?: number;
   /** Clock seam for the pass-duration measurement (milliseconds). */
   now?: () => number;
   logger?: Logger;
@@ -543,13 +559,22 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     1,
     Math.floor(deps.roundSeconds ?? configuredIntervalMs / 1000),
   );
+  const maxWindowRows = Math.max(
+    1,
+    Math.floor(deps.maxWindowRows ?? TREASURY_MAX_WINDOW_ROWS),
+  );
   const now = deps.now ?? (() => Date.now());
 
   // The note is this lane's own state: the price hash decides whether the next
   // pass scans at all, the cursor is the rolling window position, and the
   // duration drives the effective interval health reports. A read/write failure
   // is logged and never blocks a pass.
-  async function recordPass(result: TreasuryRefreshResult): Promise<void> {
+  // Intermediate sub-batch notes persist progress with a null price hash (an
+  // interrupted round must not arm the skip); the round-completing note and
+  // every returned result carry the real hash.
+  async function recordPass(
+    result: Omit<TreasuryRefreshResult, 'priceHash'> & { priceHash: string | null },
+  ): Promise<void> {
     try {
       await beatHeartbeat(deps.pool, {
         id: TREASURY_LANE_ID,
@@ -661,8 +686,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       const pricesParam = pricesJson(prices);
       const whitelistParam = whitelistJson(deps.whitelist);
 
-      // The budget is derived from the table size once per pass; the window is
-      // budget × round seconds, so the rate stays constant as rows grow.
+      // The budget is derived from the table size once per pass; the round
+      // covers budget × round seconds, so the rate stays constant as rows grow.
       const counted = await queryLongOnce<{ rows: string }>(
         deps.pool,
         'SELECT count(*)::text AS rows FROM verse_totals',
@@ -670,52 +695,97 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       );
       const rows = Number(counted.rows[0]?.rows ?? 0);
       const budgetPerSecond = treasuryBudgetPerSecond(rows, targetCycleSeconds);
-      const windowSize = Math.max(1, budgetPerSecond * roundSeconds);
+      const roundRows = Math.max(1, budgetPerSecond * roundSeconds);
+      // One statement never spans more than maxWindowRows: a bigger round runs
+      // as committed sub-batches, so statement cost stays bounded whatever the
+      // table size (the 120 s statement budget in db.ts does not scale with it).
+      const windowSize = Math.min(roundRows, maxWindowRows);
 
-      const cursor = previous.cursor ?? 0n;
-      // One window aggregate for the stats; the revaluation below is one UPDATE.
-      // Neither statement transfers per-verse rows to Node.
-      const stats = await queryLongOnce<{
-        window_rows: string;
-        last_verse_id: string | null;
-        has_more: boolean;
-        candidates: string;
-        unpriced: unknown;
-      }>(deps.pool, TREASURY_STATS_SQL, [
-        pricesParam,
-        whitelistParam,
-        cursor.toString(),
-        windowSize.toString(),
-      ]);
-      const statsRow = stats.rows[0];
-      const candidates = Number(statsRow?.candidates ?? 0);
-      const unpricedAssets = parseUnpricedAssets(statsRow?.unpriced);
+      let cursor = previous.cursor ?? 0n;
+      let remaining = roundRows;
+      let candidates = 0;
+      let written = 0;
+      let elapsedMs = 0;
+      const unpricedAssets: Partial<Record<TreasurySymbol, number>> = {};
 
-      // Value + threshold + write all happen in Postgres, one row per verse.
-      const update = await queryLongOnce(
-        deps.pool,
-        TREASURY_UPDATE_SQL,
-        [pricesParam, whitelistParam, cursor.toString(), windowSize.toString(), thresholdBps],
-      );
-      const written = update.rowCount ?? 0;
-      // Same unit on both sides: candidates counts verses, written is the
-      // UPDATE's rowCount, so the remainder is the stable/corrupt/NULL-skip.
-      const skippedStable = Math.max(0, candidates - written);
+      while (remaining > 0) {
+        const win = Math.min(windowSize, remaining);
+        // One window aggregate for the stats; the revaluation is one UPDATE.
+        // Neither statement transfers per-verse rows to Node.
+        const stats = await queryLongOnce<{
+          window_rows: string;
+          last_verse_id: string | null;
+          has_more: boolean;
+          candidates: string;
+          unpriced: unknown;
+        }>(deps.pool, TREASURY_STATS_SQL, [
+          pricesParam,
+          whitelistParam,
+          cursor.toString(),
+          win.toString(),
+        ]);
+        const statsRow = stats.rows[0];
+        candidates += Number(statsRow?.candidates ?? 0);
+        for (const [symbol, count] of Object.entries(
+          parseUnpricedAssets(statsRow?.unpriced),
+        )) {
+          unpricedAssets[symbol as TreasurySymbol] =
+            (unpricedAssets[symbol as TreasurySymbol] ?? 0) + count;
+        }
 
-      const windowRows = Number(statsRow?.window_rows ?? 0);
-      const lastVerseId = statsRow?.last_verse_id ?? null;
-      const nextCursor =
-        statsRow?.has_more === true && windowRows > 0 && lastVerseId !== null
-          ? BigInt(lastVerseId) + 1n
-          : 0n;
+        // Value + threshold + write all happen in Postgres, one row per verse.
+        const update = await queryLongOnce(
+          deps.pool,
+          TREASURY_UPDATE_SQL,
+          [pricesParam, whitelistParam, cursor.toString(), win.toString(), thresholdBps],
+        );
+        written += update.rowCount ?? 0;
 
-      const durationMs = Math.max(0, now() - startedAt);
+        const windowRows = Number(statsRow?.window_rows ?? 0);
+        const lastVerseId = statsRow?.last_verse_id ?? null;
+        cursor =
+          statsRow?.has_more === true && windowRows > 0 && lastVerseId !== null
+            ? BigInt(lastVerseId) + 1n
+            : 0n;
+        remaining -= windowRows;
+
+        // The note is persisted per committed sub-batch: the cursor never runs
+        // ahead of committed work, a mid-round crash resumes at the boundary,
+        // and replaying a committed sub-batch is a threshold no-op.
+        elapsedMs = Math.max(0, now() - startedAt);
+        await recordPass({
+          candidates,
+          written,
+          // Same unit on both sides: candidates counts verses, written is the
+          // UPDATEs' rowCount sum, so the remainder is stable/corrupt/NULL-skip.
+          skippedStable: Math.max(0, candidates - written),
+          skippedUnchangedPrices: false,
+          durationMs: elapsedMs,
+          unpricedAssets,
+          // An interrupted round must never arm the whole-pass skip: only the
+          // sub-batch that completes (or wraps) the round records this round's
+          // price vector, so a mid-round crash — or a swallowed note write —
+          // leaves a null hash and the next tick re-runs from the committed
+          // boundary instead of freezing the unvalued tail at old prices.
+          priceHash: remaining <= 0 || cursor === 0n ? priceHash : null,
+          intervalMs: Math.max(configuredIntervalMs, elapsedMs * 2),
+          lastDurationMs: elapsedMs,
+          targetCycleSeconds,
+          budgetPerSecond,
+          measuredCycleSeconds:
+            rows > 0 && budgetPerSecond > 0 ? Math.ceil(rows / budgetPerSecond) : null,
+          cursor: cursor.toString(),
+        });
+        if (cursor === 0n) break; // wrapped past the end of the table
+      }
+
+      const durationMs = elapsedMs;
       const intervalMs = Math.max(configuredIntervalMs, durationMs * 2);
       logIntervalGrowth(previous.intervalMs, intervalMs, durationMs);
-      const result: TreasuryRefreshResult = {
+      return {
         candidates,
         written,
-        skippedStable,
+        skippedStable: Math.max(0, candidates - written),
         skippedUnchangedPrices: false,
         durationMs,
         unpricedAssets,
@@ -726,10 +796,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         budgetPerSecond,
         measuredCycleSeconds:
           rows > 0 && budgetPerSecond > 0 ? Math.ceil(rows / budgetPerSecond) : null,
-        cursor: nextCursor.toString(),
+        cursor: cursor.toString(),
       };
-      await recordPass(result);
-      return result;
     },
 
     async syncBalances(verseId) {
