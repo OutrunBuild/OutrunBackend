@@ -21,7 +21,18 @@ const SPEC_TABLES = [
   'threshold_state',
   'dirty',
   'service_heartbeat',
+  'rollup_apr_state',
 ] as const;
+
+const ROLLUP_APR_STATE_COLUMNS: readonly ExpectedColumn[] = [
+  ['chain_id', 'integer', true, ''],
+  ['changed_through', 'bigint', false, ''],
+  ['sweep_cursor', 'text', false, ''],
+  ['swept_at', 'bigint', false, ''],
+  ['failures', 'integer', true, '0'],
+  ['bootstrapped', 'boolean', true, 'false'],
+  ['swept_head', 'bigint', false, ''],
+];
 
 // [column_name, format_type output, attnotnull, pg_get_expr default ('' when none)]
 type ExpectedColumn = readonly [string, string, boolean, string];
@@ -42,6 +53,9 @@ const VERSE_METRICS_COLUMNS: readonly ExpectedColumn[] = [
   ['ends_at', 'timestamp with time zone', false, ''],
   ['unlocks_at', 'timestamp with time zone', false, ''],
   ['updated_at', 'timestamp with time zone', true, 'now()'],
+  // migration 009: the borrowed principal behind the leveraged leg; NULL only on rows
+  // written before the column existed (no default — unknown is never a fabricated 0).
+  ['leverage_debt', 'numeric(78,0)', false, ''],
 ];
 
 const VERSE_VOLUME_HOUR_COLUMNS: readonly ExpectedColumn[] = [
@@ -61,13 +75,20 @@ const VERSE_TOTALS_COLUMNS: readonly ExpectedColumn[] = [
   ['omni_raised', 'numeric(78,0)', false, ''],
   ['omni_holders', 'integer', false, ''],
   ['omni_supply', 'numeric(78,0)', false, ''],
-  ['volume_uasset_24h', 'numeric(78,0)', false, ''],
+  ['volume_uasset_24h', 'numeric(78,0)', false, '0'],
   ['staking_apr', 'numeric(20,6)', false, ''],
   ['treasury_assets', 'jsonb', true, `'{}'::jsonb`],
   ['treasury_usd', 'numeric(38,6)', false, ''],
   ['omni_complete', 'boolean', true, 'false'],
   ['omni_as_of', 'timestamp with time zone', false, ''],
   ['updated_at', 'timestamp with time zone', true, 'now()'],
+  // migration 011: the accrual behind the stored APR; the quiet-window decay
+  // reads it locally instead of re-reading every vault from the Graph.
+  ['last_rate_at', 'bigint', false, ''],
+  ['apr_chain_id', 'integer', false, ''],
+  // migration 013: the write-side version of the treasury columns — the DB
+  // clock captured before the balance read produced the stored snapshot.
+  ['treasury_as_of', 'timestamp with time zone', false, ''],
 ];
 
 const SYNC_STATE_COLUMNS: readonly ExpectedColumn[] = [
@@ -96,6 +117,7 @@ const DIRTY_COLUMNS: readonly ExpectedColumn[] = [
   ['attempts', 'integer', true, '0'],
   ['next_attempt_at', 'timestamp with time zone', true, ''],
   ['last_error', 'text', false, ''],
+  ['invalidated_at', 'timestamp with time zone', true, 'now()'],
 ];
 
 const SERVICE_HEARTBEAT_COLUMNS: readonly ExpectedColumn[] = [
@@ -269,7 +291,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
     await pool.end();
   });
 
-  itDb('creates the six spec tables with exact columns, primary keys, and indexes', async () => {
+  itDb('creates the spec tables with exact columns, primary keys, and indexes', async () => {
     // Canonical reset, not migrate('down', 0): down trusted the pgmigrations
     // ledger, so a drifted database (ledger ahead of schema) crashed right
     // here — down-002 drops a column the schema no longer has. Dropping
@@ -316,6 +338,14 @@ describe('migrations/001_init (spec §6 schema)', () => {
     // 005: verse-level scalars moved to a one-row-per-verse table.
     expect(await columnsOf(pool, 'verse_totals')).toEqual(VERSE_TOTALS_COLUMNS);
     expect(await primaryKeyOf(pool, 'verse_totals')).toEqual(['PRIMARY KEY (verse_id)']);
+    // 011: the rollup lane's per-chain watermark/sweep cursor.
+    expect(await columnsOf(pool, 'rollup_apr_state')).toEqual(ROLLUP_APR_STATE_COLUMNS);
+    expect(await primaryKeyOf(pool, 'rollup_apr_state')).toEqual(['PRIMARY KEY (chain_id)']);
+    const { rows: decayIndex } = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM pg_indexes
+       WHERE schemaname = 'public' AND indexname = 'verse_totals_decay_due'`,
+    );
+    expect(decayIndex[0]?.count).toBe('1');
     const { rows: totalsIndexRows } = await pool.query<{
       indexname: string;
       indexdef: string;
@@ -455,17 +485,30 @@ describe('migrations/001_init (spec §6 schema)', () => {
     // 30% selectivity: the ordered index yields the page almost immediately.
     const thirtyPercent = await examined('unlocked');
     expect(thirtyPercent).toBeLessThanOrEqual(500);
-  });
+    // The 100k-row fixture + ANALYZE + two EXPLAIN ANALYZE passes exceed the
+    // 5s default on slow disks; a timeout here would strand the advisory lock.
+  }, 20000);
 
-  // Five schema migrations (008 nullable size + 007 data backfill + 006
-  // rebuild + 005 table split + 004 index) can exceed the 5s default on slow
-  // disks; a timeout would strand the runner's advisory lock and fail every
-  // later test in this file.
-  itDb('steps down the five most recent migrations and restores them on up', async () => {
-    // 008 (nullable size), 007 (omni_supply backfill), 006 (landed rebuild),
-    // 005 (verse_totals) and 004 (the index) are the five most recent steps.
-    await migrate('down', 5);
+  // 012 (dirty invalidation) + 011 (rollup watermark) + 010 (zero-threshold
+  // data repair) + the six schema migrations (009 leverage_debt + 008 nullable
+  // size + 007 data backfill + 006 rebuild + 005 table split + 004 index) can
+  // exceed the 5s default on slow disks; a timeout would strand the runner's
+  // advisory lock and fail every later test in this file.
+  itDb('steps down the twelve most recent migrations and restores them on up', async () => {
+    // 015 (volume default zero), 014 (rollup sweep head), 013 (treasury
+    // snapshot version), 012 (dirty invalidation), 011 (rollup APR state), 010
+    // (zero-threshold repair), 009 (leverage_debt), 008 (nullable size), 007
+    // (omni_supply backfill), 006 (landed rebuild), 005 (verse_totals) and 004
+    // (the index) are the twelve most recent steps.
+    await migrate('down', 12);
     expect(await publicTables(pool)).toContain('verse_metrics');
+    // 011's down must remove the lane-state table and its decay index.
+    expect(await publicTables(pool)).not.toContain('rollup_apr_state');
+    const { rows: decayIndex } = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM pg_indexes
+       WHERE schemaname = 'public' AND indexname = 'verse_totals_decay_due'`,
+    );
+    expect(decayIndex[0]?.count).toBe('0');
     const { rows: gone } = await pool.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM pg_indexes
        WHERE schemaname = 'public' AND indexname = 'verse_metrics_stage_verse'`,
@@ -767,6 +810,150 @@ describe('migrations/001_init (spec §6 schema)', () => {
     ]);
   }, 20000);
 
+  itDb('adds a nullable leverage_debt and queues every leveraged row for a re-read', async () => {
+    await migrate('down', 0);
+    await migrate('up', 8); // schema through 008; leverage_debt not yet a column
+    // 30: leveraged genesis row -> queued. 31: nothing leveraged -> not queued (the
+    // reader resolves its unknown debt to 0). 32: leveraged, already past genesis ->
+    // queued too (the column must hold the principal on every row).
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest) VALUES
+         ('30', 421614, 'genesis', 20000000000000000000, 2000000000000000000),
+         ('31', 421614, 'genesis', 1000000000000000000, 0),
+         ('32', 84532, 'locked', 5000000000000000000, 1000000000000000000)`,
+    );
+    // An organic structure retry of verse 32 keeps its attempt counter.
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at, last_error)
+       VALUES (84532, '32', 'structure', 3, now(), 'transient')`,
+    );
+
+    await migrate('up', 1);
+
+    const debtRows = () =>
+      pool
+        .query<{ verse_id: string; leverage_debt: string | null }>(
+          `SELECT verse_id::text AS verse_id, leverage_debt::text AS leverage_debt
+           FROM verse_metrics ORDER BY verse_id`,
+        )
+        .then(({ rows }) => rows);
+    // No row can be recomputed here (the debt needs the on-chain interest rate).
+    expect(await debtRows()).toEqual([
+      { verse_id: '30', leverage_debt: null },
+      { verse_id: '31', leverage_debt: null },
+      { verse_id: '32', leverage_debt: null },
+    ]);
+    const { rows: queued } = await pool.query<{
+      chain_id: number;
+      verse_id: string;
+      attempts: number;
+      last_error: string | null;
+    }>(
+      `SELECT chain_id, verse_id::text AS verse_id, attempts, last_error
+       FROM dirty WHERE lane = 'structure' ORDER BY verse_id`,
+    );
+    expect(queued).toEqual([
+      { chain_id: 421614, verse_id: '30', attempts: 0, last_error: null },
+      { chain_id: 84532, verse_id: '32', attempts: 3, last_error: 'transient' }, // DO NOTHING
+    ]);
+
+    // Apply the remaining migrations (010, 011, 012, 013, 014) and verify a
+    // second up is a no-op.
+    await migrate('up');
+    await migrate('up');
+    expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
+
+    // Down drops 015 (volume default), 014 (rollup sweep head), 013 (treasury
+    // snapshot version), 012 (dirty invalidation), 011 (rollup state), 010 (its
+    // data repair is a no-op here) and 009 (the column), leaving the queued
+    // re-reads (they only reprocess rows).
+    await migrate('down', 7);
+    expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
+      'leverage_debt',
+    );
+    // 013's snapshot version goes with its migration; the verse_totals row
+    // itself survives (005-008 stay applied).
+    expect((await columnsOf(pool, 'verse_totals')).map((column) => column[0])).not.toContain(
+      'treasury_as_of',
+    );
+    expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
+  }, 20000);
+
+  itDb('drops a pre-fix zero-threshold marker while keeping consistent combos', async () => {
+    await migrate('down', 0);
+    await migrate('up', 9); // through 009; 010 not yet applied
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, progress_sort) VALUES
+         ('40', 421614, 'genesis', 10, 0, 50),
+         ('41', 421614, 'genesis', 10, 0, NULL),
+         ('42', 84532, 'genesis', 10, 0, NULL)`,
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset) VALUES
+         ('40', 'UUSD', false, ARRAY[421614], 10),
+         ('41', 'UUSD', false, ARRAY[421614], 10),
+         ('42', 'UUSD', false, ARRAY[84532], 10)`,
+    );
+    await pool.query(
+      `INSERT INTO threshold_state (chain_id, u_asset, min_total_fund, observed_at) VALUES
+         (421614, 'UUSD', 0, now()),
+         (421614, 'UETH', 20, now()),
+         (84532, 'UUSD', 0, now())`,
+    );
+
+    await migrate('up', 1); // 010
+
+    const { rows } = await pool.query<{
+      chain_id: number;
+      u_asset: string;
+      min_total_fund: string;
+    }>(
+      `SELECT chain_id, u_asset, min_total_fund::text AS min_total_fund
+       FROM threshold_state ORDER BY chain_id, u_asset`,
+    );
+    expect(rows).toEqual([
+      { chain_id: 84532, u_asset: 'UUSD', min_total_fund: '0' },
+      { chain_id: 421614, u_asset: 'UETH', min_total_fund: '20' },
+    ]);
+  }, 20000);
+
+  itDb('keeps the ledger order when the wall clock steps back between two migrations', async () => {
+    // node-pg-migrate stamps run_on with NOW() at each migration's transaction
+    // start and reads the ledger in run_on order. A clock that steps backwards
+    // (an NTP correction on a VM) then makes a later migration look older than
+    // an earlier one: every later runner call fails its order check, and with
+    // --no-check-order a `down` picks the wrong migration. The ledger is
+    // therefore read in insertion order (patches/node-pg-migrate@9.0.0.patch);
+    // this test guards that patch.
+    await migrate('up'); // a complete ledger, whatever the previous test left
+    // The rewrite below must not outlive this test: the suite runs against the
+    // shared DATABASE_URL_TEST, and a ledger left in the stepped shape would
+    // make an unpatched runner fail on the next use of that database. A run
+    // filtered with -t never reaches the later tests that reset the schema.
+    const before = await pool.query<{ id: number; run_on: Date }>(
+      'SELECT id, run_on FROM pgmigrations ORDER BY id',
+    );
+    try {
+      // Every migration after the first now looks older than it, as a step back
+      // right after 001 would have made it.
+      await pool.query(
+        `UPDATE pgmigrations SET run_on = run_on - interval '1 hour' WHERE name <> '001_init'`,
+      );
+
+      await expect(migrate('up')).resolves.toEqual([]);
+      const reverted = await migrate('down', 1);
+      expect(reverted.map((migration) => migration.name)).toEqual(['015_volume_default_zero']);
+      // The step-shaped ledger no longer blocks anything: the newest migration
+      // went first and comes straight back.
+      const reapplied = await migrate('up');
+      expect(reapplied.map((migration) => migration.name)).toEqual(['015_volume_default_zero']);
+    } finally {
+      for (const row of before.rows) {
+        await pool.query('UPDATE pgmigrations SET run_on = $2 WHERE id = $1', [row.id, row.run_on]);
+      }
+    }
+  }, 20000);
+
   itDb('removes all spec tables on down', async () => {
     await migrate('down', 0);
 
@@ -787,6 +974,13 @@ describe('migrations/001_init (spec §6 schema)', () => {
       '006_landed_from_rows',
       '007_omni_supply_backfill',
       '008_size_uasset_nullable',
+      '009_leverage_debt',
+      '010_threshold_state_zero_repair',
+      '011_rollup_apr_state',
+      '012_dirty_invalidated_at',
+      '013_treasury_as_of',
+      '014_rollup_swept_head',
+      '015_volume_default_zero',
     ]);
 
     const secondUp = await migrate('up');

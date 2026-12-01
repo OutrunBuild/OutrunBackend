@@ -4,13 +4,16 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  node-pg-migrate@9.0.0: e89cca2894fed98e7ab6d7d76475ef782837ef8db12b42883e5efc3adcabf6b5
+
 importers:
 
   .:
     dependencies:
       node-pg-migrate:
         specifier: 9.0.0
-        version: 9.0.0(@types/pg@8.23.1)(pg@8.23.1)
+        version: 9.0.0(patch_hash=e89cca2894fed98e7ab6d7d76475ef782837ef8db12b42883e5efc3adcabf6b5)(@types/pg@8.23.1)(pg@8.23.1)
       pg:
         specifier: 8.23.1
         version: 8.23.1
@@ -1125,7 +1128,7 @@ snapshots:
 
   nanoid@3.3.20: {}
 
-  node-pg-migrate@9.0.0(@types/pg@8.23.1)(pg@8.23.1):
+  node-pg-migrate@9.0.0(patch_hash=e89cca2894fed98e7ab6d7d76475ef782837ef8db12b42883e5efc3adcabf6b5)(@types/pg@8.23.1)(pg@8.23.1):
     dependencies:
       glob: 13.0.6
       jiti: 2.7.0

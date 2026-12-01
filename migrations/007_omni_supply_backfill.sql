@@ -2,7 +2,7 @@
 -- omni_supply's first runtime writer lives in the structure lane (the F-008
 -- fix); this migration is its one-time catch-up over the verses whose inputs
 -- were already complete while the column was still dead. Guards mirror the
--- runtime contract exactly, so only states OMNI_COMPLETE_SQL could have
+-- runtime contract exactly, so only states OMNI_WRITE_SQL could have
 -- produced are written — never a partial sum:
 --   * omni_complete: the omni family is complete (the lane only writes
 --     omni_supply alongside a complete raised/holders write);

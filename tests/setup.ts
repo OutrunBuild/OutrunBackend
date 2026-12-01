@@ -2,8 +2,9 @@ import { Pool } from 'pg';
 
 // Local default for DATABASE_URL_TEST: PostgreSQL 16 peer auth over the unix
 // socket, no credentials involved. Other environments set DATABASE_URL_TEST to
-// their own test database; emptying it makes the DB-backed suites skip
-// (it.skipIf in the tests). It must point at a dedicated, disposable database:
+// their own test database; emptying it makes the DB-backed suites skip (the
+// pooled suites are gated with describe.skipIf / it.skipIf). It must point at a
+// dedicated, disposable database:
 // migrations.test resets it with DROP SCHEMA public CASCADE (wiping every
 // object in public), and the connecting role must own that schema.
 process.env.DATABASE_URL_TEST ??= 'postgres:///outrun_test?host=/var/run/postgresql';

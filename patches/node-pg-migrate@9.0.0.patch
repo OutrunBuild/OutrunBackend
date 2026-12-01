@@ -1,0 +1,32 @@
+diff --git a/dist/bundle/index.js b/dist/bundle/index.js
+index 4f2dcddfd228fd6cb9624a8cf72852b7310a85e6..ebe1f61978176fcab2c2cf6cac78567fbeed5c0f 100644
+--- a/dist/bundle/index.js
++++ b/dist/bundle/index.js
+@@ -3513,7 +3513,10 @@ async function getRunMigrations(db, options) {
+ 		schema,
+ 		name: migrationsTable
+ 	});
+-	return db.column(nameColumn, `SELECT ${nameColumn} FROM ${fullTableName} ORDER BY ${runOnColumn}, ${idColumn}`);
++	// The ledger's order is its insertion order. run_on is a wall-clock stamp:
++	// a clock that steps back makes a later migration look older, which broke
++	// the order check and made `down` pick the wrong migration.
++	return db.column(nameColumn, `SELECT ${nameColumn} FROM ${fullTableName} ORDER BY ${idColumn}`);
+ }
+ function getMigrationsToRun(options, runNames, migrations) {
+ 	if (options.direction === "down") {
+diff --git a/dist/legacy/runner.js b/dist/legacy/runner.js
+index 77dde2d820ee26f0ac1507c668e900061ef1c36b..5fc6b77e89a4c136254c11a05df83407197589eb 100644
+--- a/dist/legacy/runner.js
++++ b/dist/legacy/runner.js
+@@ -78,7 +78,10 @@ async function getRunMigrations(db, options) {
+ 		schema,
+ 		name: migrationsTable
+ 	});
+-	return db.column(nameColumn, `SELECT ${nameColumn} FROM ${fullTableName} ORDER BY ${runOnColumn}, ${idColumn}`);
++	// The ledger's order is its insertion order. run_on is a wall-clock stamp:
++	// a clock that steps back makes a later migration look older, which broke
++	// the order check and made `down` pick the wrong migration.
++	return db.column(nameColumn, `SELECT ${nameColumn} FROM ${fullTableName} ORDER BY ${idColumn}`);
+ }
+ function getMigrationsToRun(options, runNames, migrations) {
+ 	if (options.direction === "down") {
