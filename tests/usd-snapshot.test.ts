@@ -193,6 +193,80 @@ describe('usd snapshot reader', () => {
     expect(world.roundCalls).toBe(2);
   });
 
+  it('drops the retained native price once the held feed round is stale, even when every refresh fails', async () => {
+    const world = createFeedWorld({ answer: 2_000n * USD_SCALE });
+    expect((await world.reader.read()).priceFamily.native).toBe(2_000n * USD_SCALE);
+
+    // The feed chain stays unreachable: the success-path staleness check never
+    // runs again, so the retained price must age out on the failure path too.
+    world.fail = true;
+    // The held round was written 60 s before the first read: still inside the bound.
+    world.nowMs += MAX_PRICE_AGE_SEC * 1_000 - 60_000;
+    const kept = await world.reader.read();
+    expect(kept.priceFamily.native).toBe(2_000n * USD_SCALE);
+
+    world.nowMs += 61_000;
+    const stale = await world.reader.read();
+    expect(stale.priceFamily.native).toBeNull();
+    expect(stale.priceFamily.uusd).toBe(USD_SCALE);
+    expect(stale.priceFamily.stable).toBe(USD_SCALE);
+    expect(stale.priceFamily.bnb).toBeNull();
+  });
+
+  it('ages the cached native price out of current() without a new read once the held round is stale', async () => {
+    const world = createFeedWorld({ answer: 2_000n * USD_SCALE });
+    await world.reader.read();
+    expect(world.reader.current().priceFamily.native).toBe(2_000n * USD_SCALE);
+
+    // The treasury pass only reads current(); a feed chain that goes silent for
+    // longer than the heartbeat bound must not leave an old price behind it.
+    world.nowMs += MAX_PRICE_AGE_SEC * 1_000 + 61_000;
+    const snapshot = world.reader.current();
+    expect(snapshot.priceFamily.native).toBeNull();
+    expect(snapshot.priceFamily.uusd).toBe(USD_SCALE);
+    expect(snapshot.priceFamily.stable).toBe(USD_SCALE);
+    expect(world.roundCalls).toBe(1);
+  });
+
+  it('applies the same bound on a TTL cache hit, not only on a fresh or a failed read', async () => {
+    const nowSec = Math.floor(NOW_MS / 1_000);
+    // Fresh when read, but it crosses the heartbeat bound inside the TTL window.
+    const world = createFeedWorld({ updatedAt: BigInt(nowSec - MAX_PRICE_AGE_SEC + 300) });
+    expect((await world.reader.read()).priceFamily.native).toBe(2_500n * USD_SCALE);
+
+    world.nowMs += 301_000; // inside the 10-minute TTL, one second past the bound
+    expect((await world.reader.read()).priceFamily.native).toBeNull();
+    // A cache hit: the bound was applied to the retained round, without a read.
+    expect(world.roundCalls).toBe(1);
+  });
+
+  it('treats a clock that stepped backwards as a cache miss, not as a longer wait', async () => {
+    const world = createFeedWorld();
+    await world.reader.read();
+    expect(world.roundCalls).toBe(1);
+
+    // The clock is stepped back past the first read (an NTP correction on a
+    // VM): the old deadline now lies in the future, which must not keep the
+    // cache alive for the size of the step on top of the TTL.
+    world.nowMs -= 5 * 60_000;
+    await world.reader.read();
+    expect(world.roundCalls).toBe(2);
+  });
+
+  it('reports how old the retained snapshot is', async () => {
+    const world = createFeedWorld();
+    expect(world.reader.ageSeconds()).toBeNull();
+
+    await world.reader.read();
+    expect(world.reader.ageSeconds()).toBe(0);
+
+    // A failed refresh keeps the previous snapshot, so its age keeps counting.
+    world.fail = true;
+    world.nowMs += USD_SNAPSHOT_TTL_MS;
+    await world.reader.read();
+    expect(world.reader.ageSeconds()).toBe(USD_SNAPSHOT_TTL_MS / 1_000);
+  });
+
   it('returns an unpriced snapshot (not a throw) when the first read fails', async () => {
     const world = createFeedWorld({ fail: true });
     const snapshot = await world.reader.read();
