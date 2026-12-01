@@ -2,9 +2,9 @@
 // statement timeout and a 1 s connection deadline, so a stuck scan cannot hold
 // a worker lane (or a health probe) open indefinitely. The known long scans —
 // reconcile's four (row count, supply page, omni-incomplete scan, landed-set
-// divergence probe) and treasury's three (row count, stats, revaluation
-// update) — opt into a higher timeout per query via queryLong; every other
-// query keeps the 5 s default.
+// divergence probe) and treasury's two (row count, revaluation pass) — opt into
+// a higher timeout per query via queryLong; every other query keeps the 5 s
+// default.
 import {
   DatabaseError,
   Pool,
@@ -73,9 +73,16 @@ export async function readDatabaseNow(pool: Pool): Promise<Date> {
 }
 
 /**
- * Run one known long scan under the elevated statement timeout. `SET LOCAL`
- * is transaction-scoped, so the connection returns to the pool with the
- * default timeout intact.
+ * Run one known long scan under the elevated statement timeout, with JIT off.
+ * `SET LOCAL` is transaction-scoped, so the connection returns to the pool with
+ * the defaults intact.
+ *
+ * JIT is off because these statements are wide (jsonb set-returning expansion,
+ * correlated subqueries, `LIMIT` on a parameter the planner cannot scale), so
+ * their estimate crosses the cost thresholds on every execution while the lanes
+ * cap the rows they touch — compilation then costs more than the execution it
+ * accelerates (measured on the treasury window: ~2.2 s of JIT over ~0.5 s of
+ * work). JIT only picks an execution strategy; it never changes a result.
  */
 export async function queryLong<Row extends QueryResultRow>(
   pool: Pool,
@@ -86,6 +93,7 @@ export async function queryLong<Row extends QueryResultRow>(
   try {
     await client.query('BEGIN');
     await client.query(`SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}`);
+    await client.query('SET LOCAL jit = off');
     const result = await client.query<Row>(sql, params as unknown[]);
     await client.query('COMMIT');
     return result;

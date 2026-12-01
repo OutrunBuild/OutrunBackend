@@ -84,9 +84,10 @@ const USDC_ENTRY: TreasuryAssetEntry = {
 
 const silentLogger = pino({ enabled: false });
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
-// The valuation SQL is wide enough that Postgres' cost-based JIT adds ~0.7 s
-// per statement on a tiny test table. Disable JIT for the test sessions only.
-const poolConfig = { connectionString: databaseUrl, options: '-c jit=off' };
+// JIT is left at the server default on purpose: the long statements turn it off
+// themselves inside queryLong, and the suite must exercise that path instead of
+// hiding it behind a pool-wide override.
+const poolConfig = { connectionString: databaseUrl };
 
 // ---------------------------------------------------------------------------
 // Fake ports: balances (the only RPC surface) + governor resolution (Graph)
@@ -382,8 +383,8 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
 
       const first = await world.lane.refreshValuation();
       // candidates counts distinct verses with a snapshot (6); written is the
-      // UPDATE's rowCount: 11/17 compute NULL and are already NULL, so they
-      // are not rewritten.
+      // pass statement's RETURNING count: 11/17 compute NULL and are already
+      // NULL, so they are not rewritten.
       expect(first).toMatchObject({
         candidates: 6,
         written: 4,
@@ -818,6 +819,8 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
           return { rows: [{ rows: '3' }], rowCount: 1 };
         }
         if (text.includes('AS window_rows')) {
+          // The stats and the write ride one statement, so `written` is that
+          // statement's own RETURNING count — a top-level SELECT is one row.
           return {
             rows: [
               {
@@ -826,12 +829,12 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
                 has_more: false,
                 candidates: '3',
                 unpriced: {},
+                written: '2',
               },
             ],
             rowCount: 1,
           };
         }
-        if (/UPDATE\s+verse_totals/i.test(text)) return { rows: [], rowCount: 2 };
         return { rows: [], rowCount: 0 };
       },
       async connect() {
@@ -864,16 +867,20 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
     const result = await lane.refreshValuation();
     expect(result).toMatchObject({ candidates: 3, written: 2, skippedStable: 1 });
 
-    const updates = recorded.filter((entry) => /UPDATE\s+verse_totals/i.test(entry.text));
-    expect(updates).toHaveLength(1);
-    expect(updates[0]!.text).toMatch(/RETURNING 1/i);
-    expect(updates[0]!.text).toMatch(
+    const passes = recorded.filter((entry) => /UPDATE\s+verse_totals/i.test(entry.text));
+    expect(passes).toHaveLength(1);
+    expect(passes[0]!.text).toMatch(/RETURNING 1/i);
+    // Stats and write are one statement: the window aggregates and the count of
+    // the write's RETURNING rows live in the same text.
+    expect(passes[0]!.text).toMatch(/AS window_rows/i);
+    expect(passes[0]!.text).toMatch(/count\(\*\)::text FROM upd/i);
+    expect(passes[0]!.text).toMatch(
       /abs\(v\.usd - t\.treasury_usd\) \* 10000 > t\.treasury_usd \* \$5::numeric/,
     );
-    // No per-verse SELECT: the pass is one count, one window aggregate, and one
-    // UPDATE (each windowed by LIMIT, never one query per verse).
+    // No per-verse SELECT: the pass is one count and one window statement
+    // (each windowed by LIMIT, never one query per verse).
     expect(recorded.some((entry) => /WHERE\s+verse_id\s*=\s*\$1/i.test(entry.text))).toBe(false);
-    expect(recorded.filter((entry) => /verse_totals/i.test(entry.text))).toHaveLength(3);
+    expect(recorded.filter((entry) => /verse_totals/i.test(entry.text))).toHaveLength(2);
   });
 
   it('does not rewrite an unchanged UUSD-only value when the feed moves', async () => {
@@ -972,7 +979,7 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
         skipped: true,
       });
       const updates = spy.mock.calls.filter((call) =>
-        /^\s*UPDATE\s+verse_totals/i.test(String(call[0])),
+        /UPDATE\s+verse_totals/i.test(String(call[0])),
       );
       expect(updates).toHaveLength(0);
       // The stored value survives untouched (the pass never read a row).

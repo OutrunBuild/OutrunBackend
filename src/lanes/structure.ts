@@ -117,7 +117,7 @@ export type StructureLanePorts = {
 };
 
 export type ViemStructurePortsOptions = {
-  chains: ReadonlyArray<{ chainId: number; rpcUrl: string }>;
+  chains: ReadonlyArray<{ chainId: number; rpcUrls: readonly string[] }>;
   /** MemeverseLauncher address per chain (verse -> memecoin, fund metadata). */
   launcher: Readonly<Record<number, Address>>;
   /** uAsset addresses to poll per chain — the 9 (chain, uAsset) combos. */
@@ -127,8 +127,8 @@ export type ViemStructurePortsOptions = {
 /** Build the lane's RPC ports from viem public clients over per-chain HTTP RPC. */
 export function createViemStructurePorts(options: ViemStructurePortsOptions): StructureLanePorts {
   const clients = new Map<number, PublicClient>();
-  for (const { chainId, rpcUrl } of options.chains) {
-    clients.set(chainId, createOutrunClient(chainId, rpcUrl));
+  for (const { chainId, rpcUrls } of options.chains) {
+    clients.set(chainId, createOutrunClient(chainId, rpcUrls));
   }
   const clientFor = (chainId: number): PublicClient => {
     const client = clients.get(chainId);
@@ -594,7 +594,10 @@ async function writeVerse(
   }
 
   const verseIdStr = verse.verseId.toString();
-  await query(ctx.deps.pool, UPSERT_VERSE_SQL, [
+  // Each payload statement bills the shared pacer its own affected-row count (spec §12
+  // counts row versions: one verse_metrics row plus two verse_totals upserts per verse).
+  // The dirty / watermark bookkeeping around them is not billed, as in the other lanes.
+  const verseWrite = await query(ctx.deps.pool, UPSERT_VERSE_SQL, [
     verseIdStr,
     chainId,
     verse.stage,
@@ -609,16 +612,18 @@ async function writeVerse(
     verse.unlockTime.toString(),
     verse.leveragedDebt.toString(),
   ]);
+  await ctx.pacer.pace(verseWrite.rowCount ?? 0);
   // Identity + verse-level size: one row per verse, independent of chain count.
-  await query(ctx.deps.pool, UPSERT_TOTALS_SQL, [
+  const totalsWrite = await query(ctx.deps.pool, UPSERT_TOTALS_SQL, [
     verseIdStr,
     raiseAsset,
     verse.flashGenesis,
     landedChains,
     verseSize.toString(),
   ]);
+  await ctx.pacer.pace(totalsWrite.rowCount ?? 0);
 
-  await query(ctx.deps.pool, OMNI_WRITE_SQL, [
+  const omniWrite = await query(ctx.deps.pool, OMNI_WRITE_SQL, [
     verseIdStr,
     verseSize.toString(),
     omniHolders,
@@ -626,6 +631,7 @@ async function writeVerse(
     supplySum === null ? null : supplySum.toString(),
     complete,
   ]);
+  await ctx.pacer.pace(omniWrite.rowCount ?? 0);
 
   await requeueDirty(ctx.deps.dirty, chainId, verse.verseId, 'price');
   // Treasury balances are event-driven (spec §8.1/§16): read them on first
@@ -904,7 +910,6 @@ async function drainDirtyBatch(
       continue;
     }
     const sorted = [...verses].sort(byVerseId);
-    await ctx.pacer.pace(sorted.length);
     const outcomes = new Map(
       (await processVerses(ctx, chainId, sorted)).map((outcome) => [
         outcome.verseId.toString(),
@@ -983,7 +988,6 @@ async function scanChain(
       // next round replays the page (writes are idempotent).
       ctx.deps.signal?.throwIfAborted();
       const outcomes = await processVerses(ctx, chainId, chunk);
-      await ctx.pacer.pace(chunk.length);
       for (const outcome of outcomes) {
         if (outcome.error === null) written += 1;
         else failures.push(outcome);

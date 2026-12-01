@@ -58,7 +58,8 @@ const WORKER_POOL_MAX = 4;
 /** The per-chain lane wiring derived from config/chains.json. */
 export type LaneChain = {
   chainId: number;
-  rpcUrl: string;
+  /** The chain's ordered `rpc.public` list: first entry preferred, the rest failover. */
+  rpcUrls: string[];
   launcher: Address;
   uAssets: Address[];
 };
@@ -99,17 +100,18 @@ export function readChainEntries(): ChainConfigEntry[] {
 }
 
 /**
- * The viem lane options for each chain: first public RPC, the MemeverseLauncher
- * (verse -> memecoin + fund metadata) and the uAsset addresses the threshold
- * poll reads. A configured chain missing either is a deployment error, not a
+ * The viem lane options for each chain: the ordered public RPC list (first
+ * entry preferred, the rest failover), the MemeverseLauncher (verse ->
+ * memecoin + fund metadata) and the uAsset addresses the threshold poll
+ * reads. A configured chain missing either is a deployment error, not a
  * run-time skip: the lane would silently stop maintaining that chain.
  */
 export function laneChainOptions(entries: readonly ChainConfigEntry[]): LaneChain[] {
   return [...entries]
     .sort((a, b) => a.chainId - b.chainId)
     .map((entry) => {
-      const rpcUrl = entry.rpc.public[0];
-      if (rpcUrl === undefined) {
+      const rpcUrls = entry.rpc.public;
+      if (rpcUrls.length === 0) {
         throw new Error(`chain ${entry.chainId} has no public RPC in config/chains.json`);
       }
       const launcher = entry.contracts.MemeverseLauncher;
@@ -130,7 +132,7 @@ export function laneChainOptions(entries: readonly ChainConfigEntry[]): LaneChai
       );
       return {
         chainId: entry.chainId,
-        rpcUrl,
+        rpcUrls,
         launcher: launcher.toLowerCase() as Address,
         uAssets,
       };
@@ -315,9 +317,9 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
 
   const launcher: Record<number, Address> = {};
   const uAssets: Record<number, readonly Address[]> = {};
-  const rpcChains: { chainId: number; rpcUrl: string }[] = [];
+  const rpcChains: { chainId: number; rpcUrls: string[] }[] = [];
   for (const chain of laneChains) {
-    rpcChains.push({ chainId: chain.chainId, rpcUrl: chain.rpcUrl });
+    rpcChains.push({ chainId: chain.chainId, rpcUrls: chain.rpcUrls });
     launcher[chain.chainId] = chain.launcher;
     uAssets[chain.chainId] = chain.uAssets;
   }
@@ -334,7 +336,7 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
       client:
         nativeChain === undefined || nativeUsdFeed === null
           ? null
-          : createOutrunClient(nativeChain.chainId, nativeChain.rpcUrl, {
+          : createOutrunClient(nativeChain.chainId, nativeChain.rpcUrls, {
               name: 'ethereum-sepolia',
               multicall3: false,
             }),

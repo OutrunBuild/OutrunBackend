@@ -472,8 +472,8 @@ async function setupWorld(rowsA: FakeVerse[] = [], rowsB: FakeVerse[] = []): Pro
     dirty: createDirtyStore(pool),
     ports: createViemStructurePorts({
       chains: [
-        { chainId: CHAIN_A, rpcUrl: rpc.url },
-        { chainId: CHAIN_B, rpcUrl: rpc.url },
+        { chainId: CHAIN_A, rpcUrls: [rpc.url] },
+        { chainId: CHAIN_B, rpcUrls: [rpc.url] },
       ],
       launcher: { [CHAIN_A]: LAUNCHER_A, [CHAIN_B]: LAUNCHER_B },
       uAssets: { [CHAIN_A]: [UUSD], [CHAIN_B]: [UUSD] },
@@ -892,6 +892,28 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         { chain_id: CHAIN_A, verse_id: '7', lane: 'treasury', attempts: 0, last_error: null },
         { chain_id: CHAIN_A, verse_id: '11', lane: 'treasury', attempts: 0, last_error: null },
       ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('bills the shared pacer per payload row version, not per verse (writeRate pacing)', async () => {
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 1n, ts: 1_700_000_100n }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 2n, ts: 1_700_000_150n }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 3n, ts: 1_700_000_200n }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 4n, ts: 1_700_000_250n }),
+    ]);
+    try {
+      // 4 verses × 3 payload statements (verse_metrics upsert + two verse_totals upserts)
+      // = 12 row versions at 12 rows/s: the pacer must hold the round open >= 1000ms.
+      // The old per-verse billing charged 4 rows and finished in ~330ms.
+      world.deps.writeRate = 12;
+      const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
+      const result = await world.run();
+      const elapsed = performance.now() - startedAt;
+      expect(result).toEqual({ scanned: 4, written: 4 });
+      expect(elapsed).toBeGreaterThanOrEqual(900); // 12 rows / 12 rows per second = 1000ms
     } finally {
       await world.pool.end();
     }

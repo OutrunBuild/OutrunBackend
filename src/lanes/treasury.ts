@@ -699,11 +699,51 @@ const VALUATION_WINDOW_CTES = `
   )`;
 
 /**
- * Window stats and the unpriced tally ride one cheap aggregate over the same
- * window: `candidates` counts verses with a stored snapshot in the window, and
- * `has_more` tells the caller whether the cursor advances or wraps.
+ * The whole pass over one window: value, threshold, write, and the stats the
+ * caller needs, from one CTE set in one statement. A separate stats statement
+ * would re-plan, re-execute the whole valuation prefix (page scan, candidate
+ * probing, price expansion, holdings unpacking) and pay its own JIT
+ * compilation just to read five aggregates back.
+ *
+ * A verse that already holds the exact value (including NULL) is not rewritten;
+ * a NULL transition (unpriced asset appeared/disappeared) always is.
+ * `candidates` counts verses with a stored snapshot in the window, and
+ * `has_more` tells the caller whether the cursor advances or wraps. `written`
+ * is the write's RETURNING count: the top level is a SELECT, so the driver's
+ * rowCount does not carry it.
  */
-const TREASURY_STATS_SQL = `${VALUATION_WINDOW_CTES}
+const TREASURY_PASS_SQL = `${VALUATION_WINDOW_CTES},
+  valuation AS (
+    SELECT c.verse_id,
+           CASE
+             WHEN corrupt_verses.verse_id IS NOT NULL THEN NULL
+             WHEN COALESCE(v.unpriced, 0) > 0 THEN NULL
+             ELSE COALESCE(v.usd_micros, 0) / 1000000
+           END AS usd,
+           (corrupt_verses.verse_id IS NOT NULL) AS corrupt
+    FROM candidate_verses c
+    LEFT JOIN valued v ON v.verse_id = c.verse_id
+    LEFT JOIN corrupt corrupt_verses ON corrupt_verses.verse_id = c.verse_id
+  ),
+  upd AS (
+    UPDATE verse_totals t
+    SET treasury_usd = v.usd,
+        updated_at = now()
+    FROM valuation v
+    WHERE t.verse_id = v.verse_id
+      AND NOT v.corrupt
+      AND (
+        (v.usd IS NULL AND t.treasury_usd IS NOT NULL)
+        OR (
+          v.usd IS NOT NULL
+          AND (
+            t.treasury_usd IS NULL
+            OR abs(v.usd - t.treasury_usd) * 10000 > t.treasury_usd * $5::numeric
+          )
+        )
+      )
+    RETURNING 1
+  )
   SELECT
     (SELECT count(*)::text FROM window_page) AS window_rows,
     (SELECT max(verse_id)::text FROM window_page) AS last_verse_id,
@@ -719,43 +759,8 @@ const TREASURY_STATS_SQL = `${VALUATION_WINDOW_CTES}
           AND (sp.price8 IS NULL OR sp.decimals IS NULL)
         GROUP BY h.symbol
       ) AS held
-    ), '{}'::jsonb) AS unpriced`;
-
-/**
- * The whole pass: value, threshold, and write in one UPDATE over the window.
- * A verse that already holds the exact value (including NULL) is not rewritten;
- * a NULL transition (unpriced asset appeared/disappeared) always is.
- */
-const TREASURY_UPDATE_SQL = `${VALUATION_WINDOW_CTES},
-  valuation AS (
-    SELECT c.verse_id,
-           CASE
-             WHEN corrupt_verses.verse_id IS NOT NULL THEN NULL
-             WHEN COALESCE(v.unpriced, 0) > 0 THEN NULL
-             ELSE COALESCE(v.usd_micros, 0) / 1000000
-           END AS usd,
-           (corrupt_verses.verse_id IS NOT NULL) AS corrupt
-    FROM candidate_verses c
-    LEFT JOIN valued v ON v.verse_id = c.verse_id
-    LEFT JOIN corrupt corrupt_verses ON corrupt_verses.verse_id = c.verse_id
-  )
-  UPDATE verse_totals t
-  SET treasury_usd = v.usd,
-      updated_at = now()
-  FROM valuation v
-  WHERE t.verse_id = v.verse_id
-    AND NOT v.corrupt
-    AND (
-      (v.usd IS NULL AND t.treasury_usd IS NOT NULL)
-      OR (
-        v.usd IS NOT NULL
-        AND (
-          t.treasury_usd IS NULL
-          OR abs(v.usd - t.treasury_usd) * 10000 > t.treasury_usd * $5::numeric
-        )
-      )
-    )
-  RETURNING 1`;
+    ), '{}'::jsonb) AS unpriced,
+    (SELECT count(*)::text FROM upd) AS written`;
 
 export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const log = deps.logger ?? defaultLogger;
@@ -1152,41 +1157,39 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       while (remaining > 0) {
         deps.signal?.throwIfAborted();
         const win = Math.min(windowSize, remaining);
-        // One window aggregate for the stats; the revaluation is one UPDATE.
-        // Neither statement transfers per-verse rows to Node.
-        const stats = await queryLongOnce<{
+        // One statement per window: value, threshold, write and stats together,
+        // so the valuation prefix is evaluated once and no per-verse row
+        // reaches Node.
+        const pass = await queryLongOnce<{
           window_rows: string;
           last_verse_id: string | null;
           has_more: boolean;
           candidates: string;
           unpriced: unknown;
-        }>(deps.pool, TREASURY_STATS_SQL, [
+          written: string;
+        }>(deps.pool, TREASURY_PASS_SQL, [
           pricesParam,
           whitelistParam,
           cursor.toString(),
           win.toString(),
+          thresholdBps,
         ]);
-        const statsRow = stats.rows[0];
-        candidates += Number(statsRow?.candidates ?? 0);
+        const passRow = pass.rows[0];
+        candidates += Number(passRow?.candidates ?? 0);
         for (const [symbol, count] of Object.entries(
-          parseUnpricedAssets(statsRow?.unpriced),
+          parseUnpricedAssets(passRow?.unpriced),
         )) {
           unpricedAssets[symbol as TreasurySymbol] =
             (unpricedAssets[symbol as TreasurySymbol] ?? 0) + count;
         }
+        // The top level is a SELECT, so the write count comes from the statement
+        // itself instead of the driver's rowCount.
+        written += Number(passRow?.written ?? 0);
 
-        // Value + threshold + write all happen in Postgres, one row per verse.
-        const update = await queryLongOnce(
-          deps.pool,
-          TREASURY_UPDATE_SQL,
-          [pricesParam, whitelistParam, cursor.toString(), win.toString(), thresholdBps],
-        );
-        written += update.rowCount ?? 0;
-
-        const windowRows = Number(statsRow?.window_rows ?? 0);
-        const lastVerseId = statsRow?.last_verse_id ?? null;
+        const windowRows = Number(passRow?.window_rows ?? 0);
+        const lastVerseId = passRow?.last_verse_id ?? null;
         cursor =
-          statsRow?.has_more === true && windowRows > 0 && lastVerseId !== null
+          passRow?.has_more === true && windowRows > 0 && lastVerseId !== null
             ? BigInt(lastVerseId) + 1n
             : 0n;
         remaining -= windowRows;
@@ -1212,7 +1215,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           candidates,
           written,
           // Same unit on both sides: candidates counts verses, written is the
-          // UPDATEs' rowCount sum, so the remainder is stable/corrupt/NULL-skip.
+          // pass statement's RETURNING count, so the remainder is
+          // stable/corrupt/NULL-skip.
           skippedStable: Math.max(0, candidates - written),
           skippedUnchangedPrices: false,
           durationMs: elapsedMs,
@@ -1380,7 +1384,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
 // ---------------------------------------------------------------------------
 
 export type ViemTreasuryBalanceOptions = {
-  chains: ReadonlyArray<{ chainId: number; rpcUrl: string }>;
+  chains: ReadonlyArray<{ chainId: number; rpcUrls: readonly string[] }>;
 };
 
 /** Build the lane's RPC port from viem public clients over per-chain HTTP RPC. */
@@ -1388,8 +1392,8 @@ export function createViemTreasuryBalanceReader(
   options: ViemTreasuryBalanceOptions,
 ): TreasuryBalanceReader {
   const clients = new Map<number, PublicClient>();
-  for (const { chainId, rpcUrl } of options.chains) {
-    clients.set(chainId, createOutrunClient(chainId, rpcUrl));
+  for (const { chainId, rpcUrls } of options.chains) {
+    clients.set(chainId, createOutrunClient(chainId, rpcUrls));
   }
   const clientFor = (chainId: number): PublicClient => {
     const client = clients.get(chainId);
