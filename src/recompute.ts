@@ -1,5 +1,5 @@
 // Local recompute endpoint: POST /recompute { chainId, verseId } with a shared
-// token header. It exists for write-after-write visibility (spec §7.4): a verse
+// token header. It exists for write-after-write visibility (spec §7): a verse
 // the site just registered must land a row — and a market cap — before the
 // 5-minute structure lane reaches it, so the endpoint first drains a forced
 // dirty(structure) entry through the REAL structure lane (its upsert arm is the
@@ -149,6 +149,10 @@ function singleVersePriceReader(reader: PriceGraphReader): PriceGraphReader {
  * Restrict a lane's queue view to one verse. The forced row is returned even
  * when it is inside a retry backoff (a user-triggered recompute is an explicit
  * retry), while every other due row is left in place for the timed lane.
+ *
+ * Contract the timed lanes lean on: `takeDirty` must never return an empty
+ * array for a positive limit — a lane ends its drain on a short take, so an
+ * empty view would silently turn the request's own batch into a no-op.
  */
 function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): DirtyStore {
   const forcedRow = (lane: DirtyLane): DirtyRow => ({
@@ -164,9 +168,12 @@ function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): D
     enqueueDirty(nextChainId, nextVerseId, lane) {
       return base.enqueueDirty(nextChainId, nextVerseId, lane);
     },
-    async takeDirty(lane, limit) {
+    invalidateDirty(rows) {
+      return base.invalidateDirty(rows);
+    },
+    async takeDirty(lane, limit, options) {
       if (limit <= 0) return [];
-      const due = await base.takeDirty(lane, limit);
+      const due = await base.takeDirty(lane, limit, options);
       const match = due.find(
         (row) => row.chainId === chainId && row.verseId === verseId && row.lane === lane,
       );
@@ -175,8 +182,8 @@ function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): D
     markDirtyFailed(rows, error) {
       return base.markDirtyFailed(rows, error);
     },
-    clearDirty(rows) {
-      return base.clearDirty(rows);
+    clearDirty(rows, settledAt) {
+      return base.clearDirty(rows, settledAt);
     },
   };
 }
@@ -191,7 +198,10 @@ async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: big
   const log = deps.logger ?? defaultLogger;
   const dirty = scopedDirtyStore(deps.structure.dirty, chainId, verseId);
   // Narrow the structure lane to the requested chain: readiness/threshold work
-  // for other chains would only add latency and failure modes.
+  // for other chains would only add latency and failure modes. Threshold sync is
+  // disabled entirely: the request recomputes the structural columns but must
+  // not publish threshold-derived progress, so no marker/batch snapshot can race
+  // the timed lane's batch. That lane is the sole progress publisher.
   const scopedConfig: Config = { ...deps.config, chains: [chainId] };
 
   await dirty.enqueueDirty(chainId, verseId, 'structure');
@@ -203,7 +213,17 @@ async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: big
     dirty,
     ports: deps.structure.ports,
     logger: log,
+    applyThresholdChanges: false,
   });
+  // The lane is scoped to the requested chain, so `notReady` names at most it.
+  const unready = structure.notReady?.[0];
+  if (unready !== undefined) {
+    // A dependency that is not ready yet answers "retry later", not "not found".
+    throw new RecomputeError(
+      `indexer not ready on chain ${unready.chainId}: ${unready.reason}`,
+      503,
+    );
+  }
   if (structure.written !== 1) {
     throw new RecomputeError(
       'structure recompute wrote no row (verse not found in the subgraph yet?)',
@@ -355,7 +375,7 @@ async function handle(
 }
 
 /**
- * Build the endpoint without binding it. Task 11's worker mounts it on
+ * Build the endpoint without binding it. The worker mounts it on
  * config.recomputePort; tests start it on an ephemeral port.
  */
 export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {

@@ -21,6 +21,13 @@ Responsibilities (growing task by task):
   `pnpm typecheck` (`tsc --noEmit`) is check-only.
 - **No framework**: Node built-ins + `pg`, `viem`, `zod`, `pino`, `node-pg-migrate`.
   No ORM, no Redis.
+- **One dependency patch** (`patches/`, wired through `pnpm-workspace.yaml`):
+  `node-pg-migrate` reads its ledger in insertion order instead of `run_on`
+  order. `run_on` is a wall-clock stamp, so a clock that steps backwards (an
+  NTP correction on a VM) makes a later migration look older than an earlier
+  one; every later `migrate` then fails its order check, and with
+  `--no-check-order` a `down` picks the wrong migration. Drop the patch once
+  upstream orders by id; `tests/migrations.test.ts` guards it.
 - TypeScript: ESM (`"type": "module"`), strict, `erasableSyntaxOnly`.
 
 ## Local startup
@@ -88,10 +95,15 @@ Copied once from OutrunDapp (testnet deployments of 2026-11):
   `priceFamily ∈ uusd | native | stable | bnb` (UUSD and stablecoins at par;
   `native` = ETH-family feed for UETH/WETH; `bnb` = BNB-family feed for
   UBNB/WBNB). A native/bnb asset is priced only on a chain that lists it and
-  has that family's feed; otherwise it stays in `treasury_assets` but is
-  excluded from `treasury_usd` and reported as unpriced — a missing feed is
-  never substituted with another asset's price. The current testnet set has no
-  BNB feed, so UBNB is intentionally unpriced (not valued at the ETH price).
+  has that family's feed; otherwise it stays in `treasury_assets` but makes the
+  verse's `treasury_usd` NULL — no partial sum is published — and is reported
+  as unpriced. A missing feed is never substituted with another asset's price.
+  The current testnet set has no BNB feed, so a verse holding UBNB has
+  `treasury_usd = NULL` (the card shows unavailable, not $0).
+  A stored symbol that is absent from every landed chain's whitelist is not
+  counted (spec §3.2 "白名单外不计入"); it stays in `treasury_assets` for audit
+  and does not make the value NULL — only a whitelisted asset without a price
+  does.
   An asset absent from a chain simply has
   no entry — it is never a zero-balance placeholder. The current testnet
   entries are the three uAssets only (addresses copied verbatim from
@@ -121,3 +133,43 @@ Local Postgres 16 via `docker-compose.yml` (host `5433:5432`, healthcheck on
 reads — onchain RPC/subgraph remains the single source of truth; `verse_metrics`
 holds one row per chain (sort keys and per-chain inputs), `verse_totals` holds one
 row per verse (aggregate card values); both are fully rebuildable (`pnpm backfill`).
+
+## Backfill & gate
+
+`pnpm backfill` also feeds the auto-mode gate the site reads:
+`sync_state.backfill_done` stays false until two persisted facts hold —
+
+1. the walk reached the end of its own cursor (`backfill_cursor.finished`), and
+2. no retryable `dirty(treasury)` row remains for the chain.
+
+The completion fact is stored in the cursor, so the flag is derived rather than
+owned by one process: the worker re-runs the same evaluation (`src/ingest/gate.ts`)
+on every treasury tick, and the gate opens without a second `pnpm backfill` once
+the facts hold. A `--limit` run or a crash leaves `finished` false, so a partial
+walk can never open the gate.
+
+Rows parked at the retry cap (`attempts >= 5`) are excluded from the gate on
+purpose: the lanes never take them again, so they must not pin the site to live
+forever. `pnpm health` reports each lane's depth split at that cap; the daily
+reconcile or manual cleanup is what clears them.
+
+**Upgrading an existing database**: `finished` is written only by a post-fix
+backfill run. After deploying this version, run `pnpm backfill` once — it resumes
+from the cursor, so an already-walked chain re-reads one timestamp group — to
+stamp the marker. A chain whose gate is still closed stays closed until that run;
+the gate only opens, never closes, so a chain that was already open is unaffected.
+The gate is per chain and the site requires **every** configured chain to finish
+before it reads the derived tables.
+
+**Rebuilding the derived tables**: truncating `verse_metrics`/`verse_totals` also
+requires clearing `sync_state.backfill_cursor` (or the whole `sync_state` row).
+Otherwise the walk resumes at the old position, finishes on one timestamp group,
+and reopens the gate over a partially reloaded table.
+
+`pnpm health` also reports `lanes[]`: each lane's heartbeat age, cadence,
+`stale` flag and last round error. The worker-level 30 s beat only proves the
+process is alive; a lane older than 2x its cadence or carrying a `lastError`
+flips `ok` to false (spec §8.1). A treasury event-feed failure (or a feed that
+stops polling for 2x its cadence) is folded into the treasury lane's
+`lastError`; a partial reconcile round is folded into the reconcile lane's
+`lastError`. Both clear on the next clean round.

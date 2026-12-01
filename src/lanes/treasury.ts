@@ -18,12 +18,19 @@
 // USD math is BigInt end to end; no value passes through Number.
 import { createHash } from 'node:crypto';
 
-import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
+import { type Pool } from 'pg';
 import type { Logger } from 'pino';
-import { createPublicClient, defineChain, erc20Abi, http, type Address, type PublicClient } from 'viem';
+import { erc20Abi, type Address, type PublicClient } from 'viem';
 
-import { TREASURY_LANE_ID } from '../health.ts';
-import { queryLong } from '../db.ts';
+import { TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID, recordTreasurySummary } from '../health.ts';
+import { queryLongWithRetry as queryLongOnce, queryWithRetry as query, readDatabaseNow } from '../db.ts';
+import { createOutrunClient } from '../rpc.ts';
+import type { DirtyRef, DirtyStore } from '../ingest/dirty.ts';
+import {
+  emptyTreasuryEventCursors,
+  type TreasuryEventCursors,
+  type TreasuryEventReader,
+} from '../ingest/graph.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
@@ -38,8 +45,6 @@ import {
   type TreasurySymbol,
 } from '../metrics/treasury-assets.ts';
 
-/** Spec §8.3: verse-level writes stay sorted; the page is gone (one statement). */
-const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 /** Spec §8.1: the treasury lane ticks every 20 minutes. */
 const DEFAULT_TREASURY_INTERVAL_MS = 20 * 60_000;
 /** 300 bps = 3%: smaller relative moves do not justify a new row version. */
@@ -57,6 +62,17 @@ const MIN_BUDGET_PER_SECOND = 10;
  * scale, a 50k-row window values + writes in ~20 s.
  */
 export const TREASURY_MAX_WINDOW_ROWS = 50_000;
+/**
+ * Cursor-schema epoch. Bump when a treasury feed handler is added or its
+ * semantics change: the stored cursor is then ignored and the feed restarts at
+ * the current head block instead of trusting a cursor that predates the
+ * handler. Historical snapshots belong to backfill; a newly added handler's
+ * older events need that one-off backfill, not a full event replay.
+ * Subgraph deploys must FULLY reindex (no graft): a graft does not replay the
+ * historical handler rows, so existing verses would keep a null `verseId` and
+ * their events could never be mapped back to a verse.
+ */
+export const TREASURY_EVENT_EPOCH = 1;
 
 // ---------------------------------------------------------------------------
 // Ports: the only RPC read (balances) + governor resolution (subgraph)
@@ -74,6 +90,16 @@ export type TreasuryBalanceReader = {
   ): Promise<Map<string, bigint | null>>;
 };
 
+/** One batch governor read: every requested id is present in `resolved`. */
+export type TreasuryGovernorResolution = {
+  /** null means no governor, a failed page, or a malformed row. */
+  resolved: Map<string, Address | null>;
+  /** Pages (or malformed rows) the subgraph failed to answer; non-zero makes the caller's round partial. */
+  failed: number;
+  /** First failure reason, for the caller's partial-round log. */
+  failure?: string;
+};
+
 /**
  * The verse's governor custody address on that chain (`Verse.governor` in the
  * subgraph), null while the verse has not settled / no governor is deployed.
@@ -82,6 +108,21 @@ export type TreasuryBalanceReader = {
  */
 export type TreasuryGovernorReader = {
   resolveGovernor(chainId: number, verseId: bigint): Promise<Address | null>;
+  /**
+   * Batch form of `resolveGovernor`: one subgraph request per page of verse ids
+   * (the implementation chunks at the Graph page cap). Every requested id is
+   * present in `resolved`; null means the verse has no governor (absent from
+   * the subgraph, the zero address, or a failed page/row). A failed page does
+   * not discard the pages that already resolved: `failed` counts the failures
+   * so the caller can report a partial round. `signal` is the caller's
+   * shutdown: it cancels the request in flight, and the read then rejects with
+   * the abort itself instead of counting a failed page.
+   */
+  resolveGovernors(
+    chainId: number,
+    verseIds: readonly bigint[],
+    signal?: AbortSignal,
+  ): Promise<TreasuryGovernorResolution>;
 };
 
 export type TreasuryLaneDeps = {
@@ -93,6 +134,8 @@ export type TreasuryLaneDeps = {
   governors: TreasuryGovernorReader;
   /** Current ETH/BNB feed snapshot per chain, from the service's price cache. */
   prices: () => TreasuryPriceSnapshot;
+  /** Age of that snapshot, seconds, for health; absent = not reported. */
+  priceSnapshotAgeSeconds?: () => number | null;
   /** Relative change inside which a revaluation keeps the stored row (default 300 bps). */
   thresholdBps?: number;
   /** Configured lane cadence; the reported effective interval is never below it. */
@@ -111,15 +154,70 @@ export type TreasuryLaneDeps = {
   maxWindowRows?: number;
   /** Clock seam for the pass-duration measurement (milliseconds). */
   now?: () => number;
+  /**
+   * The worker's shutdown signal. Once it aborts a pass leaves at its next
+   * loop boundary (never inside a committed sub-batch) instead of running on.
+   */
+  signal?: AbortSignal;
+  /**
+   * Governance-event feed (spec §8.1/§16): income / spend / sync / reward
+   * payout are the only changes that must re-read a snapshot already written.
+   * Optional so tests that exercise the rotation alone need no feed.
+   */
+  events?: {
+    reader: TreasuryEventReader;
+    chains: readonly number[];
+    /** Rows per chain per poll (default GRAPH_PAGE_MAX in the reader). */
+    pageSize?: number;
+  };
+  /**
+   * Required by `pollEvents`; omitted by tests that never poll. The batch
+   * upsert is preferred (one statement, no 9k round-trips); `enqueueDirty` is
+   * the fallback for test doubles and older stores.
+   */
+  dirty?: Pick<DirtyStore, 'enqueueDirty'> & {
+    enqueueOrReviveDirty?: DirtyStore['enqueueOrReviveDirty'];
+  };
   logger?: Logger;
+};
+
+export type TreasurySyncOptions = {
+  /**
+   * A sealed verse (locked/unlocked) with no resolver governor is normally a
+   * governor the subgraph has not indexed yet (deploy event in a later block,
+   * or a governance chain that lags). Return written:false so the dirty row
+   * retries instead of persisting the empty/NULL placeholder and clearing the
+   * only retry. Backfill leaves this off: its completion gate counts treasury
+   * failures, and a governance-chain verse can legitimately have no governor.
+   */
+  retrySealedWithoutGovernor?: boolean;
+};
+
+export type TreasuryEventPollResult = {
+  /** Verses enqueued for a balance re-read. */
+  queued: number;
+  /** Chains the feed was queried for. */
+  chains: number;
+  /** Chains whose feed read or enqueue failed (cursor kept for next tick). */
+  errors: number;
+  /** Those chains, for the worker's lane.lastError (health visibility). */
+  errorChains: number[];
 };
 
 export type TreasurySyncResult = {
   verseId: string;
   /** Chain whose governor custodies the treasury; null when none is deployed. */
   treasuryChainId: number | null;
-  /** False when the stored snapshot was preserved (row missing or partial read). */
+  /**
+   * True when the stored treasury state now reflects a read at least as fresh
+   * as this one: either this write landed, or a newer snapshot was already
+   * stored and this write was skipped as superseded. False only when there is
+   * nothing to settle against (row missing, partial read, preserved state) and
+   * the caller should retry.
+   */
   written: boolean;
+  /** This read was older than the stored snapshot; the write was skipped. */
+  superseded: boolean;
   /** Whitelisted tokens whose balance read failed (empty on a complete read). */
   failedTokens: TreasurySymbol[];
 };
@@ -135,8 +233,9 @@ export type TreasuryRefreshResult = {
   durationMs: number;
   /**
    * Held whitelisted assets that had no price this pass, counted by symbol
-   * (one per verse carrying it). Excluded from the sum; Task 11 health reads
-   * this to report unpriced treasury assets (spec §14).
+   * (one per verse carrying it). A non-empty tally means the verse's
+   * treasury_usd is NULL; health reads this to report unpriced assets
+   * (spec §14).
    */
   unpricedAssets: Partial<Record<TreasurySymbol, number>>;
   /** Hash of the price vector this pass used; the next pass compares it. */
@@ -151,69 +250,98 @@ export type TreasuryRefreshResult = {
   targetCycleSeconds: number;
   /** Verses refreshed per second (ceil(rows / targetCycleSeconds), min 10). */
   budgetPerSecond: number;
-  /** ceil(rows / budgetPerSecond): the measured full-cycle period, seconds. */
+  /** Full-cycle period: the measured spacing of the last two real passes times
+   *  the passes one rotation takes, seconds; null before two passes. */
   measuredCycleSeconds: number | null;
   /** Decimal string of the rotation cursor after this pass (0 = wrapped). */
   cursor: string;
 };
 
 export type TreasuryLane = {
-  /** Event / first-row path: read the whitelist balances once, then revalue. */
-  syncBalances(verseId: bigint): Promise<TreasurySyncResult>;
+  /**
+   * Balance reader for the spec's read triggers: first row, settlement, and a
+   * governance event (the worker's dirty drain). Revalue is always separate.
+   */
+  syncBalances(verseId: bigint, options?: TreasurySyncOptions): Promise<TreasurySyncResult>;
+  /**
+   * Batch form for the dirty drain: ONE governor query per whitelisted chain
+   * for the whole set (instead of one per verse), then one balance multicall
+   * per affected verse. Results are keyed by the decimal verse id.
+   */
+  syncBalancesBatch(
+    verseIds: readonly bigint[],
+    options?: TreasurySyncOptions,
+  ): Promise<Map<string, TreasurySyncResult>>;
+  /**
+   * Governance-event feed: map every income / spend / sync / reward payout
+   * since the persisted per-feed cursor to its verse and enqueue
+   * dirty(treasury). Revives only rows that exhausted their attempts; healthy
+   * rows keep their backoff (the plain enqueue is a no-op for them).
+   */
+  pollEvents(): Promise<TreasuryEventPollResult>;
   /** 20-minute pass: revalue a rolling window of stored balances only. Never calls RPC. */
   refreshValuation(): Promise<TreasuryRefreshResult>;
 };
 
 type BalanceRow = {
   chain_id: number;
+  stage: string;
   landed_chain_ids: number[] | null;
   treasury_assets: unknown;
 };
+
+type BatchBalanceRow = BalanceRow & { verse_id: string };
 
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);
 }
 
-/** Spec §8.3: retry a deadlock (40P01) exactly once. */
-async function query<Row extends QueryResultRow>(
-  pool: Pool,
-  sql: string,
-  params: readonly unknown[],
-): Promise<QueryResult<Row>> {
-  try {
-    return await pool.query<Row>(sql, params as unknown[]);
-  } catch (error) {
-    if (error instanceof DatabaseError && error.code === '40P01') {
-      return await pool.query<Row>(sql, params as unknown[]);
-    }
-    throw error;
-  }
-}
-
 /**
  * One statement, one row: the verse's treasury values are written to its single
  * verse_totals row. The row itself is created by the structure/backfill identity
- * upsert (raise_asset is NOT NULL and only they know it), so this inserts from
- * the existing row and degrades to a no-op if it does not exist yet.
+ * upsert (raise_asset is NOT NULL and only they know it), so a missing row
+ * degrades to a no-op and is reported as not-written for a retry.
+ *
+ * `readAt` is the DB clock captured before the balance read it produced. The
+ * stored `treasury_as_of` is the write-side version guard: a snapshot may only
+ * overwrite one whose read was older, so a slow backfill can never clobber a
+ * fresher live read (spec §8.3 "旧快照不覆盖新行"). A skipped write is reported
+ * as `superseded` — the stored state is at least as fresh as this read, so the
+ * caller's settle still counts as done. The guard and the existence probe share
+ * one statement snapshot, so `written`/`superseded`/`no-row` are attributed
+ * atomically even when the identity row lands mid-flight.
  */
 async function writeTreasury(
   pool: Pool,
   verseId: bigint,
   assets: Record<string, string>,
   usd: string | null,
-): Promise<boolean> {
-  const result = await query(
+  readAt: Date,
+): Promise<{ written: boolean; superseded: boolean }> {
+  const result = await query<{ present: boolean; written: boolean }>(
     pool,
-    `INSERT INTO verse_totals (verse_id, raise_asset, treasury_assets, treasury_usd, updated_at)
-     SELECT t.verse_id, t.raise_asset, $2::jsonb, $3::numeric, now()
-     FROM verse_totals t WHERE t.verse_id = $1::numeric
-     ON CONFLICT (verse_id) DO UPDATE
-     SET treasury_assets = EXCLUDED.treasury_assets,
-         treasury_usd = EXCLUDED.treasury_usd,
-         updated_at = now()`,
-    [verseId.toString(), JSON.stringify(assets), usd],
+    `WITH settle AS (
+       UPDATE verse_totals
+       SET treasury_assets = $2::jsonb,
+           treasury_usd = $3::numeric,
+           treasury_as_of = $4::timestamptz,
+           updated_at = now()
+       WHERE verse_id = $1::numeric
+         AND (treasury_as_of IS NULL OR treasury_as_of < $4::timestamptz)
+       RETURNING 1 AS settled
+     )
+     SELECT EXISTS (SELECT 1 FROM settle) AS written,
+            EXISTS (SELECT 1 FROM verse_totals WHERE verse_id = $1::numeric) AS present`,
+    [verseId.toString(), JSON.stringify(assets), usd, readAt],
   );
-  return (result.rowCount ?? 0) > 0;
+  const written = result.rows[0]?.written === true;
+  const present = result.rows[0]?.present === true;
+  if (written) return { written: true, superseded: false };
+  // Nothing settled: the identity row either does not exist yet (retry once the
+  // structure lane creates it) or holds a newer snapshot than this read. The
+  // probe reads the same statement snapshot, so the two outcomes are exact —
+  // no window for a concurrent identity insert to be misread as superseded.
+  return present ? { written: true, superseded: true } : { written: false, superseded: false };
 }
 
 /**
@@ -254,6 +382,8 @@ type TreasuryLaneNote = {
   targetCycleSeconds: number | null;
   budgetPerSecond: number | null;
   measuredCycleSeconds: number | null;
+  /** Start time (epoch ms) of the last real pass: what the measured cycle is computed from. */
+  previousRoundAt: number | null;
 };
 
 const EMPTY_NOTE: TreasuryLaneNote = {
@@ -265,6 +395,7 @@ const EMPTY_NOTE: TreasuryLaneNote = {
   targetCycleSeconds: null,
   budgetPerSecond: null,
   measuredCycleSeconds: null,
+  previousRoundAt: null,
 };
 
 function optionalCount(value: unknown): number | null {
@@ -302,6 +433,7 @@ function parseLaneNote(note: string | null): TreasuryLaneNote {
     targetCycleSeconds: optionalCount(record.targetCycleSeconds),
     budgetPerSecond: optionalCount(record.budgetPerSecond),
     measuredCycleSeconds: optionalCount(record.measuredCycleSeconds),
+    previousRoundAt: optionalCount(record.previousRoundAt),
   };
 }
 
@@ -312,6 +444,96 @@ async function readLaneNote(pool: Pool): Promise<TreasuryLaneNote> {
     [TREASURY_LANE_ID],
   );
   return parseLaneNote(rows[0]?.note ?? null);
+}
+
+type TreasuryEventEntry = {
+  /** Subgraph deployment id the cursors belong to. */
+  deployment: string;
+  cursors: TreasuryEventCursors;
+};
+type TreasuryEventCursor = Map<number, TreasuryEventEntry>;
+
+function parseEntry(value: unknown): TreasuryEventEntry | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const deployment = record.deployment;
+  const deployments = optionalCursor(record.deployments);
+  const activities = optionalCursor(record.activities);
+  const claims = optionalCursor(record.claims);
+  if (typeof deployment !== 'string' || deployment.length === 0) return null;
+  if (deployments === null || activities === null || claims === null) return null;
+  return { deployment, cursors: { deployments, activities, claims } };
+}
+
+/**
+ * Parse the feed cursor row. A malformed note, an unknown/missing epoch, or a
+ * shape mismatch resets the map, so the lane starts a fresh cursor at the
+ * current head (safe: enqueueing again is idempotent).
+ */
+function parseEventCursor(note: string | null): TreasuryEventCursor {
+  const out: TreasuryEventCursor = new Map();
+  if (note === null) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(note);
+  } catch {
+    return out;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return out;
+  const payload = parsed as Record<string, unknown>;
+  if (payload.epoch !== TREASURY_EVENT_EPOCH) return out;
+  const record = payload.cursor;
+  if (typeof record !== 'object' || record === null || Array.isArray(record)) return out;
+  for (const [key, value] of Object.entries(record)) {
+    const chainId = Number(key);
+    if (!Number.isSafeInteger(chainId) || chainId <= 0) continue;
+    const entry = parseEntry(value);
+    if (entry !== null) out.set(chainId, entry);
+  }
+  return out;
+}
+
+async function readEventCursor(pool: Pool): Promise<TreasuryEventCursor> {
+  const { rows } = await query<{ note: string | null }>(
+    pool,
+    'SELECT note FROM service_heartbeat WHERE id = $1',
+    [TREASURY_EVENTS_LANE_ID],
+  );
+  return parseEventCursor(rows[0]?.note ?? null);
+}
+
+function encodeEntry(entry: TreasuryEventEntry): {
+  deployment: string;
+  deployments: string;
+  activities: string;
+  claims: string;
+} {
+  return {
+    deployment: entry.deployment,
+    deployments: entry.cursors.deployments.toString(),
+    activities: entry.cursors.activities.toString(),
+    claims: entry.cursors.claims.toString(),
+  };
+}
+
+async function writeEventCursor(
+  pool: Pool,
+  cursor: TreasuryEventCursor,
+  errorChains: readonly number[],
+): Promise<void> {
+  const encoded: Record<string, unknown> = {};
+  for (const [chainId, entry] of [...cursor.entries()].sort((a, b) => a[0] - b[0])) {
+    encoded[String(chainId)] = encodeEntry(entry);
+  }
+  await beatHeartbeat(pool, {
+    id: TREASURY_EVENTS_LANE_ID,
+    note: JSON.stringify({
+      epoch: TREASURY_EVENT_EPOCH,
+      cursor: encoded,
+      errorChains: [...errorChains],
+      checkedAt: new Date().toISOString(),
+    }),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +667,10 @@ const VALUATION_WINDOW_CTES = `
            END AS price8
     FROM verse_assets va
   ),
+  -- A stored symbol absent from every landed chain's whitelist is not counted
+  -- (spec §3.2: only the whitelisted universe is valued); it remains in
+  -- treasury_assets for audit. Only a whitelisted asset without a positive
+  -- price makes the verse value NULL.
   holdings AS (
     SELECT c.verse_id, e.key AS symbol, (e.value #>> '{}') AS raw,
            (jsonb_typeof(e.value) = 'string' AND (e.value #>> '{}') ~ '^[0-9]+$') AS valid
@@ -531,22 +757,6 @@ const TREASURY_UPDATE_SQL = `${VALUATION_WINDOW_CTES},
     )
   RETURNING 1`;
 
-/** Spec §8.3: retry a deadlock (40P01) exactly once on the long statements. */
-async function queryLongOnce<Row extends QueryResultRow>(
-  pool: Pool,
-  sql: string,
-  params: readonly unknown[],
-): Promise<QueryResult<Row>> {
-  try {
-    return await queryLong<Row>(pool, sql, params);
-  } catch (error) {
-    if (error instanceof DatabaseError && error.code === '40P01') {
-      return await queryLong<Row>(pool, sql, params);
-    }
-    throw error;
-  }
-}
-
 export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const log = deps.logger ?? defaultLogger;
   const thresholdBps = deps.thresholdBps ?? DEFAULT_REVALUE_THRESHOLD_BPS;
@@ -566,35 +776,24 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
   const now = deps.now ?? (() => Date.now());
 
   // The note is this lane's own state: the price hash decides whether the next
-  // pass scans at all, the cursor is the rolling window position, and the
-  // duration drives the effective interval health reports. A read/write failure
+  // pass scans at all, the cursor is the rolling window position, the duration
+  // drives the effective interval health reports, and the last real pass's
+  // start time is what the measured cycle is computed from. A read/write failure
   // is logged and never blocks a pass.
   // Intermediate sub-batch notes persist progress with a null price hash (an
   // interrupted round must not arm the skip); the round-completing note and
   // every returned result carry the real hash.
   async function recordPass(
     result: Omit<TreasuryRefreshResult, 'priceHash'> & { priceHash: string | null },
+    previousRoundAt: number | null,
+    priceSnapshotAgeSeconds: number | null,
   ): Promise<void> {
     try {
-      await beatHeartbeat(deps.pool, {
-        id: TREASURY_LANE_ID,
-        note: JSON.stringify({
-          unpricedAssets: result.unpricedAssets,
-          priceHash: result.priceHash,
-          candidates: result.candidates,
-          written: result.written,
-          skippedStable: result.skippedStable,
-          skippedUnchangedPrices: result.skippedUnchangedPrices,
-          durationMs: result.durationMs,
-          intervalMs: result.intervalMs,
-          lastDurationMs: result.lastDurationMs,
-          skipped: result.skipped === true,
-          targetCycleSeconds: result.targetCycleSeconds,
-          budgetPerSecond: result.budgetPerSecond,
-          measuredCycleSeconds: result.measuredCycleSeconds,
-          cursor: result.cursor,
-          checkedAt: new Date().toISOString(),
-        }),
+      await recordTreasurySummary(deps.pool, {
+        ...result,
+        skipped: result.skipped === true,
+        previousRoundAt,
+        priceSnapshotAgeSeconds,
       });
     } catch (error) {
       log.warn({ error: errorMessage(error) }, 'could not record the treasury lane pass');
@@ -642,10 +841,249 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     }
   }
 
+  async function syncWithoutGovernor(
+    verseId: bigint,
+    rows: readonly BalanceRow[],
+    options?: TreasurySyncOptions,
+  ): Promise<TreasurySyncResult> {
+    // No governor yet is "treasury not verifiable", not a real zero: writing 0
+    // would remove the verse from reconcile's missing-treasury repair channel,
+    // which requires treasury_usd IS NULL. A stored non-empty snapshot may
+    // simply be a momentarily-null subgraph answer, so it is preserved.
+    const stored = parseTreasuryAssets(rows[0]!.treasury_assets);
+    const hasSnapshot = stored !== null && stored.size > 0;
+    if (hasSnapshot) {
+      log.warn(
+        { verseId: verseId.toString() },
+        'no governor resolved but a treasury snapshot exists; preserving it',
+      );
+      return {
+        verseId: verseId.toString(),
+        treasuryChainId: null,
+        written: false,
+        superseded: false,
+        failedTokens: [],
+      };
+    }
+    const sealed = rows.some((row) => row.stage === 'locked' || row.stage === 'unlocked');
+    // With no whitelisted chain among the landed set there is no governor to
+    // wait for; the empty placeholder is the correct answer, not a retry.
+    const hasWhitelistedChain = landedChains(rows).some(
+      (chainId) => (deps.whitelist[chainId]?.length ?? 0) > 0,
+    );
+    if (sealed && hasWhitelistedChain && options?.retrySealedWithoutGovernor === true) {
+      // The verse settled but the governor is not visible yet (a deploy event
+      // indexed a block later, or a lagging governance chain). Keep the dirty
+      // row retryable instead of writing the placeholder and clearing retry.
+      log.warn(
+        { verseId: verseId.toString() },
+        'sealed verse has no resolver governor yet; keeping the dirty retry',
+      );
+      return {
+        verseId: verseId.toString(),
+        treasuryChainId: null,
+        written: false,
+        superseded: false,
+        failedTokens: [],
+      };
+    }
+    const readAt = await readDatabaseNow(deps.pool);
+    const outcome = await writeTreasury(deps.pool, verseId, {}, null, readAt);
+    return {
+      verseId: verseId.toString(),
+      treasuryChainId: null,
+      written: outcome.written,
+      superseded: outcome.superseded,
+      failedTokens: [],
+    };
+  }
+
+  async function syncWithGovernor(
+    verseId: bigint,
+    treasuryChainId: number,
+    governor: Address,
+  ): Promise<TreasurySyncResult> {
+    const tokens = deps.whitelist[treasuryChainId] ?? [];
+    // Stamp the read before the RPC: everything this snapshot could have seen
+    // happened at or after this moment, so it is the write-side version.
+    const readAt = await readDatabaseNow(deps.pool);
+    // The lane's ONE RPC call: all whitelisted tokens for this verse at once.
+    const reads = await deps.balances.readBalances(treasuryChainId, governor, tokens);
+
+    const assets: Record<string, string> = {};
+    const balances = new Map<string, bigint>();
+    const failedTokens: TreasurySymbol[] = [];
+    for (const token of tokens) {
+      const amount = reads.get(token.address.toLowerCase());
+      if (amount === undefined || amount === null) {
+        failedTokens.push(token.symbol);
+        continue;
+      }
+      if (amount > 0n) {
+        assets[token.symbol] = amount.toString();
+        balances.set(token.symbol, amount);
+      }
+    }
+
+    if (failedTokens.length > 0) {
+      // A failed read is not zero: keep the last complete snapshot and let the
+      // caller's dirty retry try again.
+      log.warn(
+        { verseId: verseId.toString(), chainId: treasuryChainId, failedTokens },
+        'treasury balance read incomplete; stored snapshot preserved',
+      );
+      return {
+        verseId: verseId.toString(),
+        treasuryChainId,
+        written: false,
+        superseded: false,
+        failedTokens,
+      };
+    }
+
+    const priceOf = createTreasuryPriceResolver([treasuryChainId], deps.whitelist, deps.prices());
+    const valuation = treasuryUsdMicros(tokens, balances, priceOf);
+    // An unpriced held asset leaves the verse unvalued as a whole: publish
+    // NULL, never a partial sum — the SQL revaluation applies the same
+    // `unpriced > 0` rule. `treasury_assets` still carries every balance read.
+    const usd = valuation.unpriced.length > 0 ? null : formatUsdMicros(valuation.usdMicros);
+    const outcome = await writeTreasury(deps.pool, verseId, assets, usd, readAt);
+    return {
+      verseId: verseId.toString(),
+      treasuryChainId,
+      written: outcome.written,
+      superseded: outcome.superseded,
+      failedTokens: [],
+    };
+  }
+
   return {
+    async pollEvents() {
+      const feed = deps.events;
+      const dirty = deps.dirty;
+      if (feed === undefined || dirty === undefined) {
+        return { queued: 0, chains: 0, errors: 0, errorChains: [] };
+      }
+      deps.signal?.throwIfAborted();
+      let cursor: TreasuryEventCursor;
+      try {
+        cursor = await readEventCursor(deps.pool);
+      } catch (error) {
+        log.warn(
+          { error: errorMessage(error) },
+          'treasury event cursor read failed; poll skipped this tick',
+        );
+        return {
+          queued: 0,
+          chains: feed.chains.length,
+          errors: 1,
+          errorChains: [...feed.chains],
+        };
+      }
+
+      const refs: DirtyRef[] = [];
+      const errorChains: number[] = [];
+      for (const chainId of [...feed.chains].sort((a, b) => a - b)) {
+        deps.signal?.throwIfAborted();
+        try {
+          const head = await feed.reader.fetchTreasuryHead(chainId, deps.signal);
+          let entry = cursor.get(chainId);
+          if (entry === undefined || entry.deployment !== head.deployment) {
+            // A fresh cursor (first poll) or a new subgraph deployment id
+            // (full reindex/graft) starts at the current head block. Older
+            // snapshots belong to backfill; trusting a cursor from another
+            // deployment would skip the re-indexed rows' older events.
+            const start = head.block * 1_000_000n - 1n;
+            if (entry !== undefined) {
+              log.warn(
+                { chainId, from: entry.deployment, to: head.deployment },
+                'treasury event feed deployment changed; cursor reset to the head block',
+              );
+            }
+            entry = {
+              deployment: head.deployment,
+              cursors: emptyTreasuryEventCursors(start < 0n ? 0n : start),
+            };
+          }
+          const page = await feed.reader.fetchTreasuryEvents(
+            chainId,
+            entry.cursors,
+            feed.pageSize,
+            deps.signal,
+          );
+          for (const verseId of page.verseIds) {
+            refs.push({ chainId, verseId, lane: 'treasury' });
+          }
+          cursor.set(chainId, { deployment: head.deployment, cursors: page.cursors });
+        } catch (error) {
+          if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+          errorChains.push(chainId);
+          log.warn(
+            { chainId, error: errorMessage(error) },
+            'treasury event head/feed read failed; cursor kept for the next tick',
+          );
+        }
+      }
+
+      if (refs.length > 0) {
+        try {
+          // One atomic upsert (chunked inside the store): a new row starts at
+          // attempts 0, an exhausted row is revived, and a healthy row keeps
+          // its backoff. A per-row enqueue loop would be 9k round-trips at the
+          // page cap; a plain enqueue would leave exhausted rows dead.
+          if (dirty.enqueueOrReviveDirty !== undefined) {
+            await dirty.enqueueOrReviveDirty(refs);
+          } else {
+            for (const ref of refs) {
+              await dirty.enqueueDirty(ref.chainId, ref.verseId, 'treasury');
+            }
+          }
+        } catch (error) {
+          errorChains.push(...feed.chains);
+          log.warn(
+            { error: errorMessage(error), queued: refs.length },
+            'treasury event enqueue failed; cursor kept for the next tick',
+          );
+          return {
+            queued: 0,
+            chains: feed.chains.length,
+            errors: errorChains.length,
+            errorChains,
+          };
+        }
+      }
+
+      try {
+        await writeEventCursor(deps.pool, cursor, errorChains);
+      } catch (error) {
+        errorChains.push(...feed.chains);
+        log.warn(
+          { error: errorMessage(error) },
+          'treasury event cursor write failed; events re-read next tick',
+        );
+      }
+      if (refs.length > 0) {
+        log.info(
+          { queued: refs.length, chains: feed.chains.length, errors: errorChains.length },
+          'treasury event feed enqueued verse re-reads',
+        );
+      }
+      return {
+        queued: refs.length,
+        chains: feed.chains.length,
+        errors: errorChains.length,
+        errorChains: [...new Set(errorChains)],
+      };
+    },
+
     async refreshValuation() {
+      deps.signal?.throwIfAborted();
       const startedAt = now();
       const prices = deps.prices();
+      // Sampled where the valuation reads the snapshot, not when the note is
+      // written: the note must say how old the price was when it was used, and a
+      // long pass would otherwise under-report its age by the pass duration.
+      const priceSnapshotAgeSeconds = deps.priceSnapshotAgeSeconds?.() ?? null;
       const priceHash = treasuryPriceHash(prices);
       let previous = EMPTY_NOTE;
       try {
@@ -679,7 +1117,9 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           measuredCycleSeconds: previous.measuredCycleSeconds,
           cursor: (previous.cursor ?? 0n).toString(),
         };
-        await recordPass(skipped);
+        // The rotation did not advance: the last measurement and its reference
+        // point both stand.
+        await recordPass(skipped, previous.previousRoundAt, priceSnapshotAgeSeconds);
         return skipped;
       }
 
@@ -706,9 +1146,11 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       let candidates = 0;
       let written = 0;
       let elapsedMs = 0;
+      let measuredCycleSeconds = previous.measuredCycleSeconds;
       const unpricedAssets: Partial<Record<TreasurySymbol, number>> = {};
 
       while (remaining > 0) {
+        deps.signal?.throwIfAborted();
         const win = Math.min(windowSize, remaining);
         // One window aggregate for the stats; the revaluation is one UPDATE.
         // Neither statement transfers per-verse rows to Node.
@@ -753,6 +1195,19 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         // ahead of committed work, a mid-round crash resumes at the boundary,
         // and replaying a committed sub-batch is a threshold no-op.
         elapsedMs = Math.max(0, now() - startedAt);
+        const roundComplete = remaining <= 0 || cursor === 0n;
+        // Measured, not derived: the cycle is the spacing of the last two real
+        // pass starts times the passes one rotation takes, so a skipped tick
+        // shows up as a longer cycle. The pass count comes from the window
+        // size, never from what the wrapping pass happened to process: its tail
+        // can be a single row. Before two passes there is nothing to measure.
+        if (roundComplete && previous.previousRoundAt !== null && rows > 0) {
+          const passesPerCycle = Math.ceil(rows / Math.min(roundRows, rows));
+          measuredCycleSeconds = Math.max(
+            1,
+            Math.round(((startedAt - previous.previousRoundAt) / 1000) * passesPerCycle),
+          );
+        }
         await recordPass({
           candidates,
           written,
@@ -767,15 +1222,14 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           // price vector, so a mid-round crash — or a swallowed note write —
           // leaves a null hash and the next tick re-runs from the committed
           // boundary instead of freezing the unvalued tail at old prices.
-          priceHash: remaining <= 0 || cursor === 0n ? priceHash : null,
+          priceHash: roundComplete ? priceHash : null,
           intervalMs: Math.max(configuredIntervalMs, elapsedMs * 2),
           lastDurationMs: elapsedMs,
           targetCycleSeconds,
           budgetPerSecond,
-          measuredCycleSeconds:
-            rows > 0 && budgetPerSecond > 0 ? Math.ceil(rows / budgetPerSecond) : null,
+          measuredCycleSeconds,
           cursor: cursor.toString(),
-        });
+        }, startedAt, priceSnapshotAgeSeconds);
         if (cursor === 0n) break; // wrapped past the end of the table
       }
 
@@ -794,18 +1248,17 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         lastDurationMs: durationMs,
         targetCycleSeconds,
         budgetPerSecond,
-        measuredCycleSeconds:
-          rows > 0 && budgetPerSecond > 0 ? Math.ceil(rows / budgetPerSecond) : null,
+        measuredCycleSeconds,
         cursor: cursor.toString(),
       };
     },
 
-    async syncBalances(verseId) {
-      // Structural columns (landed chains) come from verse_metrics; the stored
-      // snapshot is verse-level and comes from verse_totals.
+    async syncBalances(verseId, options) {
+      // Structural columns (landed chains, stage) come from verse_metrics; the
+      // stored snapshot is verse-level and comes from verse_totals.
       const rows = await query<BalanceRow>(
         deps.pool,
-        `SELECT m.chain_id, t.landed_chain_ids, t.treasury_assets
+        `SELECT m.chain_id, m.stage, t.landed_chain_ids, t.treasury_assets
          FROM verse_metrics m
          LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
          WHERE m.verse_id = $1::numeric ORDER BY m.chain_id`,
@@ -816,6 +1269,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           verseId: verseId.toString(),
           treasuryChainId: null,
           written: false,
+          superseded: false,
           failedTokens: [],
         };
       }
@@ -835,89 +1289,90 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       }
 
       if (governor === null || treasuryChainId === null) {
-        // No governor yet is "treasury not verifiable", not a real zero:
-        // writing 0 would remove the verse from reconcile's missing-treasury
-        // repair channel, which requires treasury_usd IS NULL. A stored
-        // non-empty snapshot may simply be a momentarily-null subgraph answer,
-        // so it is preserved instead of overwritten.
-        const stored = parseTreasuryAssets(rows.rows[0]!.treasury_assets);
-        const hasSnapshot = stored !== null && stored.size > 0;
-        if (hasSnapshot) {
-          log.warn(
-            { verseId: verseId.toString() },
-            'no governor resolved but a treasury snapshot exists; preserving it',
+        return syncWithoutGovernor(verseId, rows.rows, options);
+      }
+      return syncWithGovernor(verseId, treasuryChainId, governor);
+    },
+
+    async syncBalancesBatch(verseIds, options) {
+      const unique = [...new Map(verseIds.map((id) => [id.toString(), id])).values()];
+      if (unique.length === 0) return new Map<string, TreasurySyncResult>();
+
+      const result = await query<BatchBalanceRow>(
+        deps.pool,
+        `SELECT m.verse_id::text AS verse_id, m.chain_id, m.stage,
+                t.landed_chain_ids, t.treasury_assets
+         FROM verse_metrics m
+         LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+         WHERE m.verse_id = ANY($1::numeric[])
+         ORDER BY m.verse_id::numeric, m.chain_id`,
+        [unique.map((id) => id.toString())],
+      );
+      const byVerse = new Map<string, BalanceRow[]>();
+      for (const row of result.rows) {
+        const list = byVerse.get(row.verse_id) ?? [];
+        list.push(row);
+        byVerse.set(row.verse_id, list);
+      }
+
+      // One governor query per chain that actually has a candidate verse in
+      // this batch (usually one or two), instead of one per verse: three HTTP
+      // requests for a 500-verse batch become ~1–3, not 500.
+      const neededChains = new Set<number>();
+      for (const rows of byVerse.values()) {
+        for (const chainId of landedChains(rows)) {
+          if ((deps.whitelist[chainId]?.length ?? 0) > 0) neededChains.add(chainId);
+        }
+      }
+      const governed = new Map<number, Map<string, Address | null>>();
+      for (const chainId of [...neededChains].sort((a, b) => a - b)) {
+        const batch = await deps.governors.resolveGovernors(chainId, unique);
+        if (batch.failed > 0) {
+          throw new Error(
+            `treasury governor batch on chain ${chainId} failed (${batch.failed} page/row failure(s))${
+              batch.failure === undefined ? '' : `: ${batch.failure}`
+            }`,
           );
-          return {
-            verseId: verseId.toString(),
+        }
+        governed.set(chainId, batch.resolved);
+      }
+
+      const out = new Map<string, TreasurySyncResult>();
+      for (const verseId of unique) {
+        const key = verseId.toString();
+        const rows = byVerse.get(key);
+        if (rows === undefined || rows.length === 0) {
+          out.set(key, {
+            verseId: key,
             treasuryChainId: null,
             written: false,
+            superseded: false,
             failedTokens: [],
-          };
-        }
-        const written = await writeTreasury(deps.pool, verseId, {}, null);
-        return {
-          verseId: verseId.toString(),
-          treasuryChainId: null,
-          written,
-          failedTokens: [],
-        };
-      }
-
-      const tokens = deps.whitelist[treasuryChainId] ?? [];
-      // The lane's ONE RPC call: all whitelisted tokens for this verse at once.
-      const reads = await deps.balances.readBalances(treasuryChainId, governor, tokens);
-
-      const assets: Record<string, string> = {};
-      const balances = new Map<string, bigint>();
-      const failedTokens: TreasurySymbol[] = [];
-      for (const token of tokens) {
-        const amount = reads.get(token.address.toLowerCase());
-        if (amount === undefined || amount === null) {
-          failedTokens.push(token.symbol);
+          });
           continue;
         }
-        if (amount > 0n) {
-          assets[token.symbol] = amount.toString();
-          balances.set(token.symbol, amount);
+        const candidates = landedChains(rows).filter(
+          (chainId) => (deps.whitelist[chainId]?.length ?? 0) > 0,
+        );
+        let treasuryChainId: number | null = null;
+        let governor: Address | null = null;
+        for (const chainId of candidates) {
+          const resolved = governed.get(chainId)?.get(key) ?? null;
+          if (resolved !== null) {
+            treasuryChainId = chainId;
+            governor = resolved;
+            break;
+          }
+        }
+        if (governor === null || treasuryChainId === null) {
+          out.set(key, await syncWithoutGovernor(verseId, rows, options));
+        } else {
+          out.set(key, await syncWithGovernor(verseId, treasuryChainId, governor));
         }
       }
-
-      if (failedTokens.length > 0) {
-        // A failed read is not zero: keep the last complete snapshot and let
-        // the caller's dirty retry try again.
-        log.warn(
-          { verseId: verseId.toString(), chainId: treasuryChainId, failedTokens },
-          'treasury balance read incomplete; stored snapshot preserved',
-        );
-        return {
-          verseId: verseId.toString(),
-          treasuryChainId,
-          written: false,
-          failedTokens,
-        };
-      }
-
-      const priceOf = createTreasuryPriceResolver([treasuryChainId], deps.whitelist, deps.prices());
-      const valuation = treasuryUsdMicros(tokens, balances, priceOf);
-      const written = await writeTreasury(
-        deps.pool,
-        verseId,
-        assets,
-        formatUsdMicros(valuation.usdMicros),
-      );
-      return {
-        verseId: verseId.toString(),
-        treasuryChainId,
-        written,
-        failedTokens: [],
-      };
+      return out;
     },
   };
-}
-
-/** Convenience entry point for the 20-minute worker timer (Task 11 wiring). */
-export function runTreasuryLane(deps: TreasuryLaneDeps): Promise<TreasuryRefreshResult> {
-  return createTreasuryLane(deps).refreshValuation();
 }
 
 // ---------------------------------------------------------------------------
@@ -934,19 +1389,7 @@ export function createViemTreasuryBalanceReader(
 ): TreasuryBalanceReader {
   const clients = new Map<number, PublicClient>();
   for (const { chainId, rpcUrl } of options.chains) {
-    clients.set(
-      chainId,
-      createPublicClient({
-        chain: defineChain({
-          id: chainId,
-          name: `outrun-${chainId}`,
-          nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-          rpcUrls: { default: { http: [rpcUrl] } },
-          contracts: { multicall3: { address: CANONICAL_MULTICALL3 } },
-        }),
-        transport: http(rpcUrl),
-      }),
-    );
+    clients.set(chainId, createOutrunClient(chainId, rpcUrl));
   }
   const clientFor = (chainId: number): PublicClient => {
     const client = clients.get(chainId);

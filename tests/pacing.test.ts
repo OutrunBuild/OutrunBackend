@@ -19,7 +19,13 @@ describe('shared write pacer', () => {
     const first = createSharedWritePacer(0);
     const second = createSharedWritePacer(0);
     expect(first).not.toBe(second);
+    // A disabled pacer arms no timer at all. Resolving is not proof on its own:
+    // Node truncates setTimeout(Infinity) to 1 ms, so an unguarded pacer also
+    // resolves — after a real (1 ms) wait.
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
     await expect(first.pace(1_000_000)).resolves.toBeUndefined();
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    setTimeoutSpy.mockRestore();
   });
 
   it('starts the clock at the first write, not at construction', async () => {

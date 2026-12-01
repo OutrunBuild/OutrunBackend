@@ -1,4 +1,5 @@
-// Metric derivation for verse_metrics: pure bigint functions, no I/O.
+// Metric derivation for verse_metrics (per-chain columns) and verse_totals
+// (verse aggregates): pure bigint functions, no I/O.
 // All fundraising legs are uAsset base-unit integers. Money-path math is BigInt
 // end to end — multiply first, one final integer division, never through Number
 // (sqrtPriceX96 carries ~160 bits; a double detour drops digits).
@@ -9,16 +10,23 @@ export type ChainStage = 'genesis' | 'locked' | 'unlocked' | 'refund';
  *  uAsset is the other side. */
 export type MemecoinTokenOrder = 'currency0' | 'currency1';
 
-/** The three fundraising legs, all uAsset base-unit integers (uAsset is assumed
+/** The fundraising legs, all uAsset base-unit integers (uAsset is assumed
  *  18 decimals across chains, so legs and market values add up directly). */
 export type FundraisingLegs = {
   /** Normal genesis leg (genesis_raised). */
   normal: bigint;
-  /** Leveraged interest leg (leverage_interest). */
+  /** Leveraged interest leg (leverage_interest): the interest the user paid. */
   leverage: bigint;
+  /** Leveraged principal (leverage_debt = POLend `getTotalLeveragedDebt`): what the
+   *  launcher actually borrows into genesis. Only the genesis market cap reads it — raised
+   *  size and progress stay on the interest the user committed. null = unknown (a row
+   *  written before the column existed; migration 009 queued it for a re-read): a genesis
+   *  chain then has no computable contribution, never an interest-based stand-in. */
+  leverageDebt: bigint | null;
   /** Preorder leg (preorder_raised) — its own display slot, never in size/progress;
-   *  the genesis market cap adds it unscaled because preorder settles into the same
-   *  pool at the same price. */
+   *  the genesis market cap adds it once, unscaled: the linear `U + R` form of the
+   *  post-settlement FDV (preorder is swapped into the main pool with k unchanged, so
+   *  the exact form is `(U + R)² / U`). */
   preorder: bigint;
 };
 
@@ -58,6 +66,16 @@ export function progressOf(legs: FundraisingLegs, threshold: bigint | null): num
   return Number(scaled) / 1_000_000;
 }
 
+/** The leverageDebt leg of a stored verse_metrics row. `leverage_debt` is NULL only on a
+ *  row written before the column existed (migration 009 queued every leveraged row for a
+ *  re-read): a row without leveraged interest borrowed nothing, so its debt is exactly 0;
+ *  a row with interest is unknown until the re-read lands and yields null — the genesis
+ *  chain then has no computable contribution, never an interest-based stand-in. */
+export function storedLeverageDebt(stored: bigint | null, leverageInterest: bigint): bigint | null {
+  if (stored !== null) return stored;
+  return leverageInterest === 0n ? 0n : null;
+}
+
 /** Value in uAsset base units of `supplyBase` memecoin base units at a v4 pool price.
  *  Raw price (token1 per token0) = (sqrtPriceX96 / 2^96)², so with the memecoin on
  *  currency0: supply × sqrtPrice² × 10^decU ÷ (2^192 × 10^decM). With the memecoin on
@@ -78,9 +96,9 @@ export function marketValueUasset(
 }
 
 /** One chain's contribution to the verse-wide market cap, by that chain's own stage:
- *  genesis = 0.7 × (normal + leverage) + preorder; locked/unlocked = its
- *  marketValueUasset (null when the price/supply read is missing — the whole-verse
- *  sum must then be null); refund = 0.
+ *  genesis = 0.7 × (normal + leveraged principal) + preorder; locked/unlocked = its
+ *  marketValueUasset (null when the price/supply read is missing — the chain then
+ *  contributes nothing); refund = 0.
  *
  *  Genesis FDV comes from the pool bootstrap, not an estimate. At lock the main pool
  *  is funded with `mainPoolUAssetBudget = totalGenesisFunds × 7 / 10` uAsset and
@@ -89,8 +107,14 @@ export function marketValueUasset(
  *  `fundBasedAmount` memecoin per uAsset (InitialPriceCalculator). The memecoin
  *  supply behind that pool is `mainPoolMemecoinBudget / fundBasedAmount =
  *  mainPoolUAssetBudget`, hence FDV = supply / fundBasedAmount = 0.7 ×
- *  totalGenesisFunds when preorder is zero. Preorder settles into the same pool at
- *  that same price (k unchanged), so it is added once, unscaled. */
+ *  totalGenesisFunds when preorder is zero. `totalGenesisFunds` is the genesis
+ *  participation capital = normal funds + leveraged DEBT
+ *  (`MemeverseLauncherLib.checkedTotalGenesisFunds`, fed from
+ *  `IPOLend.getTotalLeveragedDebt` = interest × 1e18 ÷ rate) — not the interest,
+ *  which is only the slice the user paid for borrowing that principal. Preorder is
+ *  swapped into this same pool at settlement (k unchanged) and is added once,
+ *  unscaled — the linear `U + R` approximation of the exact post-swap FDV
+ *  `(U + R)² / U`. An unknown debt (null) makes the genesis contribution null. */
 export function chainMarketCap(
   chainStage: ChainStage,
   legs: FundraisingLegs,
@@ -98,7 +122,8 @@ export function chainMarketCap(
 ): bigint | null {
   switch (chainStage) {
     case 'genesis':
-      return ((legs.normal + legs.leverage) * 7n) / 10n + legs.preorder;
+      if (legs.leverageDebt === null) return null;
+      return ((legs.normal + legs.leverageDebt) * 7n) / 10n + legs.preorder;
     case 'locked':
     case 'unlocked':
       return valueOrNull;

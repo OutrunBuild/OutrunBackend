@@ -18,7 +18,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { Address } from 'viem';
 
 import { ConfigError, parseChainsConfig } from '../src/config.ts';
-import { health, TREASURY_LANE_ID } from '../src/health.ts';
+import { health, TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID } from '../src/health.ts';
+import type { DirtyRef } from '../src/ingest/dirty.ts';
+import type { TreasuryEventCursors } from '../src/ingest/graph.ts';
 import {
   buildWhitelist,
   createTreasuryPriceResolver,
@@ -33,6 +35,7 @@ import {
 import {
   createTreasuryLane,
   treasuryBudgetPerSecond,
+  TREASURY_EVENT_EPOCH,
   TREASURY_MAX_WINDOW_ROWS,
   type TreasuryBalanceReader,
   type TreasuryGovernorReader,
@@ -92,6 +95,8 @@ const poolConfig = { connectionString: databaseUrl, options: '-c jit=off' };
 type FakePorts = {
   multicalls: number;
   governorLookups: number;
+  /** resolveGovernors calls (one per chain per batch, not per verse). */
+  governorBatchCalls: number;
   requested: string[][];
   balances: Map<string, bigint | null>;
   failures: Set<string>;
@@ -104,6 +109,7 @@ function createFakePorts(): FakePorts {
   const ports: FakePorts = {
     multicalls: 0,
     governorLookups: 0,
+    governorBatchCalls: 0,
     requested: [],
     balances: new Map(),
     failures: new Set(),
@@ -126,6 +132,20 @@ function createFakePorts(): FakePorts {
         return ports.governor !== null && ports.governor.chainId === chainId
           ? ports.governor.address
           : null;
+      },
+      async resolveGovernors(chainId, verseIds) {
+        ports.governorBatchCalls += 1;
+        const out = new Map<string, Address | null>();
+        for (const verseId of verseIds) {
+          ports.governorLookups += 1;
+          out.set(
+            verseId.toString(),
+            ports.governor !== null && ports.governor.chainId === chainId
+              ? ports.governor.address
+              : null,
+          );
+        }
+        return { resolved: out, failed: 0 };
       },
     },
   };
@@ -272,11 +292,10 @@ async function seedUniformRows(db: Pool, rows: number): Promise<void> {
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('treasury lane', () => {
+describe.skipIf(!databaseUrl)('treasury lane', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool(poolConfig);
     await runner({
       databaseUrl,
@@ -288,7 +307,6 @@ describe('treasury lane', () => {
   });
 
   beforeEach(async () => {
-    if (!databaseUrl) return;
     await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
@@ -297,7 +315,6 @@ describe('treasury lane', () => {
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await pool.end();
   });
 
@@ -445,6 +462,7 @@ describe('treasury lane', () => {
         verseId: '7',
         treasuryChainId: CHAIN_B,
         written: true,
+        superseded: false,
         failedTokens: [],
       });
       expect(world.ports.multicalls).toBe(1);
@@ -470,6 +488,76 @@ describe('treasury lane', () => {
     }
   });
 
+  it('skips a stale balance write when a newer snapshot is already stored', async () => {
+    const priceTable: TreasuryPriceSnapshot = {
+      [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },
+      [CHAIN_B]: { ETH: 2000n * USD_SCALE, BNB: null },
+      [CHAIN_C]: { ETH: null, BNB: null },
+    };
+    const world = setupWorld(priceTable);
+    try {
+      world.ports.governor = { chainId: CHAIN_B, address: GOVERNOR };
+      world.ports.balances.set(UUSD.toLowerCase(), 100n * 10n ** 18n);
+      await seedRow(pool, { verseId: 41n, chainId: CHAIN_B, landed: [CHAIN_B] });
+      // A live read newer than anything this read could see: the balance moved
+      // to 7 UUSD after the stored snapshot was taken.
+      await pool.query(
+        `UPDATE verse_totals
+         SET treasury_assets = '{"UUSD":"7000000000000000000"}'::jsonb,
+             treasury_usd = 7,
+             treasury_as_of = now() + interval '1 hour'
+         WHERE verse_id = '41'::numeric`,
+      );
+
+      const result = await world.lane.syncBalances(41n);
+
+      // The settle counts as done (the stored state is fresher than this read),
+      // but the stale 100 must not land over the 7.
+      expect(result).toEqual({
+        verseId: '41',
+        treasuryChainId: CHAIN_B,
+        written: true,
+        superseded: true,
+        failedTokens: [],
+      });
+      const row = await treasuryRow(pool, 41n);
+      expect(row?.treasury_assets).toEqual({ UUSD: (7n * 10n ** 18n).toString() });
+      expect(row?.treasury_usd).toBe('7.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('lets a fresher balance read overwrite an older stored snapshot', async () => {
+    const priceTable: TreasuryPriceSnapshot = {
+      [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },
+      [CHAIN_B]: { ETH: 2000n * USD_SCALE, BNB: null },
+      [CHAIN_C]: { ETH: null, BNB: null },
+    };
+    const world = setupWorld(priceTable);
+    try {
+      world.ports.governor = { chainId: CHAIN_B, address: GOVERNOR };
+      world.ports.balances.set(UUSD.toLowerCase(), 7n * 10n ** 18n);
+      await seedRow(pool, { verseId: 42n, chainId: CHAIN_B, landed: [CHAIN_B] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET treasury_assets = '{"UUSD":"1000000000000000000"}'::jsonb,
+             treasury_usd = 100,
+             treasury_as_of = now() - interval '1 hour'
+         WHERE verse_id = '42'::numeric`,
+      );
+
+      const result = await world.lane.syncBalances(42n);
+
+      expect(result).toMatchObject({ written: true, superseded: false });
+      const row = await treasuryRow(pool, 42n);
+      expect(row?.treasury_assets).toEqual({ UUSD: (7n * 10n ** 18n).toString() });
+      expect(row?.treasury_usd).toBe('7.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('leaves treasury_usd null for a verse without a governor and never reads balances', async () => {
     const world = setupWorld({});
     try {
@@ -481,6 +569,7 @@ describe('treasury lane', () => {
         verseId: '21',
         treasuryChainId: null,
         written: true,
+        superseded: false,
         failedTokens: [],
       });
       expect(world.ports.multicalls).toBe(0);
@@ -488,6 +577,37 @@ describe('treasury lane', () => {
       // zero here would look like a verified empty treasury forever.
       expect((await treasuryRow(pool, 21n))?.treasury_usd).toBeNull();
       expect((await treasuryRow(pool, 21n))?.treasury_assets).toEqual({});
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('batch-syncs with one governor query per chain and one multicall per verse', async () => {
+    const world = setupWorld({});
+    try {
+      world.ports.governor = { chainId: CHAIN_B, address: GOVERNOR };
+      world.ports.balances.set(UUSD.toLowerCase(), 100n * 10n ** 18n);
+      await seedRow(pool, { verseId: 7n, chainId: CHAIN_B, landed: [CHAIN_B] });
+      await seedRow(pool, { verseId: 8n, chainId: CHAIN_B, landed: [CHAIN_B] });
+
+      const results = await world.lane.syncBalancesBatch([7n, 8n], {
+        retrySealedWithoutGovernor: true,
+      });
+
+      const expected = {
+        treasuryChainId: CHAIN_B,
+        written: true,
+        superseded: false,
+        failedTokens: [],
+      };
+      expect(results.get('7')).toEqual({ verseId: '7', ...expected });
+      expect(results.get('8')).toEqual({ verseId: '8', ...expected });
+      // One resolveGovernors call for the batch (only chain B has candidates),
+      // not one per verse; balances are still one multicall each (the RPC floor).
+      expect(world.ports.governorBatchCalls).toBe(1);
+      expect(world.ports.multicalls).toBe(2);
+      expect((await treasuryRow(pool, 7n))?.treasury_usd).toBe('100.000000');
+      expect((await treasuryRow(pool, 8n))?.treasury_usd).toBe('100.000000');
     } finally {
       await world.pool.end();
     }
@@ -512,6 +632,7 @@ describe('treasury lane', () => {
         verseId: '23',
         treasuryChainId: null,
         written: false,
+        superseded: false,
         failedTokens: [],
       });
       expect((await treasuryRow(pool, 23n))?.treasury_assets).toEqual({
@@ -541,6 +662,7 @@ describe('treasury lane', () => {
         verseId: '31',
         treasuryChainId: CHAIN_A,
         written: false,
+        superseded: false,
         failedTokens: ['USDC'],
       });
       expect(world.ports.multicalls).toBe(1);
@@ -552,7 +674,7 @@ describe('treasury lane', () => {
     }
   });
 
-  it('keeps a bnb-family balance while leaving it out of treasury_usd without a BNB feed', async () => {
+  it('keeps a bnb-family balance while writing a NULL verse value without a BNB feed', async () => {
     const world = setupWorld({ [CHAIN_C]: { ETH: null, BNB: null } });
     try {
       world.ports.governor = { chainId: CHAIN_C, address: GOVERNOR };
@@ -564,13 +686,13 @@ describe('treasury lane', () => {
       expect(world.ports.multicalls).toBe(1);
       const afterSync = await treasuryRow(pool, 51n);
       expect(afterSync?.treasury_assets).toEqual({ UBNB: (10n ** 18n).toString() });
-      expect(afterSync?.treasury_usd).toBe('0.000000');
+      expect(afterSync?.treasury_usd).toBeNull();
 
       const refresh = await world.lane.refreshValuation();
       expect(refresh).toMatchObject({
         candidates: 1,
-        written: 1,
-        skippedStable: 0,
+        written: 0,
+        skippedStable: 1,
         unpricedAssets: { UBNB: 1 },
       });
       const afterRefresh = await treasuryRow(pool, 51n);
@@ -579,6 +701,57 @@ describe('treasury lane', () => {
       expect(afterRefresh?.treasury_assets).toEqual({ UBNB: (10n ** 18n).toString() });
       expect(afterRefresh?.treasury_usd).toBeNull();
       expect(world.ports.multicalls).toBe(1); // the refresh pass added no RPC
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('writes NULL for a mixed priced/unpriced snapshot instead of a partial sum', async () => {
+    const world = setupWorld({ [CHAIN_C]: { ETH: null, BNB: null } });
+    try {
+      world.ports.governor = { chainId: CHAIN_C, address: GOVERNOR };
+      world.ports.balances.set(UUSD.toLowerCase(), 100n * 10n ** 18n);
+      world.ports.balances.set(UBNB.toLowerCase(), 10n ** 18n);
+      await seedRow(pool, { verseId: 52n, chainId: CHAIN_C, landed: [CHAIN_C] });
+
+      const assets = {
+        UUSD: (100n * 10n ** 18n).toString(),
+        UBNB: (10n ** 18n).toString(),
+      };
+
+      const sync = await world.lane.syncBalances(52n);
+      expect(sync.written).toBe(true);
+      const afterSync = await treasuryRow(pool, 52n);
+      expect(afterSync?.treasury_assets).toEqual(assets);
+      expect(afterSync?.treasury_usd).toBeNull();
+
+      const refresh = await world.lane.refreshValuation();
+      expect(refresh).toMatchObject({
+        candidates: 1,
+        written: 0,
+        skippedStable: 1,
+        unpricedAssets: { UBNB: 1 },
+      });
+      const afterRefresh = await treasuryRow(pool, 52n);
+      expect(afterRefresh?.treasury_assets).toEqual(assets);
+      expect(afterRefresh?.treasury_usd).toBeNull();
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('writes the priced sum when an unpriced asset has a zero balance', async () => {
+    const world = setupWorld({ [CHAIN_C]: { ETH: null, BNB: null } });
+    try {
+      world.ports.governor = { chainId: CHAIN_C, address: GOVERNOR };
+      world.ports.balances.set(UUSD.toLowerCase(), 100n * 10n ** 18n);
+      await seedRow(pool, { verseId: 53n, chainId: CHAIN_C, landed: [CHAIN_C] });
+
+      const sync = await world.lane.syncBalances(53n);
+      expect(sync.written).toBe(true);
+      const row = await treasuryRow(pool, 53n);
+      expect(row?.treasury_assets).toEqual({ UUSD: (100n * 10n ** 18n).toString() });
+      expect(row?.treasury_usd).toBe('100.000000');
     } finally {
       await world.pool.end();
     }
@@ -601,6 +774,35 @@ describe('treasury lane', () => {
       });
       expect((await treasuryRow(pool, 41n))?.treasury_usd).toBe('0.000000');
       expect(world.ports.multicalls).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('counts the whitelisted part and ignores a stored symbol outside the whitelist', async () => {
+    const world = setupWorld({ [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null } });
+    try {
+      await seedRow(pool, {
+        verseId: 42n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: {
+          DOGE: (1_000_000n * 10n ** 18n).toString(),
+          UUSD: (100n * 10n ** 18n).toString(),
+        },
+      });
+      const result = await world.lane.refreshValuation();
+      expect(result).toMatchObject({
+        candidates: 1,
+        written: 1,
+        unpricedAssets: {},
+      });
+      const row = await treasuryRow(pool, 42n);
+      expect(row?.treasury_assets).toEqual({
+        DOGE: (1_000_000n * 10n ** 18n).toString(),
+        UUSD: (100n * 10n ** 18n).toString(),
+      });
+      expect(row?.treasury_usd).toBe('100.000000');
     } finally {
       await world.pool.end();
     }
@@ -650,6 +852,9 @@ describe('treasury lane', () => {
       governors: {
         async resolveGovernor() {
           return null;
+        },
+        async resolveGovernors() {
+          return { resolved: new Map<string, Address | null>(), failed: 0 };
         },
       },
       prices: () => ({ [CHAIN_A]: { ETH: 2_500n * USD_SCALE, BNB: null } }),
@@ -862,17 +1067,6 @@ describe('treasury lane', () => {
     }
   });
 
-  it('derives the refresh budget from the row count and target cycle', () => {
-    // ceil(rows / targetSeconds), with a floor of 10 for small tables.
-    expect(treasuryBudgetPerSecond(10_000, 100)).toBe(100);
-    expect(treasuryBudgetPerSecond(1_000_000, 3600)).toBe(278);
-    expect(treasuryBudgetPerSecond(5, 3600)).toBe(10);
-    expect(treasuryBudgetPerSecond(0, 3600)).toBe(10);
-    // The statement ceiling is what keeps the round's statements inside the
-    // fixed 120 s budget at the million-verse design scale; ~20 s measured.
-    expect(TREASURY_MAX_WINDOW_ROWS).toBe(50_000);
-  });
-
   it('rolls a 10k-row table exactly once per cycle at a constant rate', async () => {
     const rows = 10_000;
     const targetCycleSeconds = 100;
@@ -892,6 +1086,9 @@ describe('treasury lane', () => {
     // A fresh price vector every round defeats the unchanged-price skip; the
     // stored usd is NULL, so every processed verse is written exactly once.
     let round = 0;
+    // The cycle is measured from the spacing of real passes, so the clock is
+    // ours: one tick interval between pass starts.
+    let clockMs = 1_700_000_000_000;
     const ports = createFakePorts();
     const lane = createTreasuryLane({
       pool,
@@ -901,6 +1098,7 @@ describe('treasury lane', () => {
       prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
       intervalMs: 1000,
       targetCycleSeconds,
+      now: () => clockMs,
       logger: silentLogger,
     });
     let writtenTotal = 0;
@@ -908,12 +1106,15 @@ describe('treasury lane', () => {
         round += 1;
         const result = await lane.refreshValuation();
         expect(result.budgetPerSecond).toBe(budget);
-        expect(result.measuredCycleSeconds).toBe(rows / budget);
+        // Nothing to measure before the second pass; at nominal cadence the
+        // measured cycle lands on the target.
+        expect(result.measuredCycleSeconds).toBe(index === 0 ? null : rows / budget);
         expect(result.targetCycleSeconds).toBe(targetCycleSeconds);
         expect(result.written).toBe(budget);
         writtenTotal += result.written;
         const expectedCursor = index === rows / budget - 1 ? '0' : String((index + 1) * budget + 1);
         expect(result.cursor).toBe(expectedCursor);
+        clockMs += 1_000;
       }
       expect(writtenTotal).toBe(rows);
       const { rows: nullRows } = await pool.query<{ count: string }>(
@@ -931,6 +1132,126 @@ describe('treasury lane', () => {
         measuredCycleSeconds: rows / budget,
         cursor: '0',
       });
+    // Ten 100-row passes over a 10k-row table: ~3 s on an idle database and well
+    // past the 5 s default once the rest of the suite runs beside it.
+  }, 30_000);
+
+  it('measures the cycle from real pass spacing, so a skipped tick doubles it', async () => {
+    const rows = 1_000;
+    const targetCycleSeconds = 100;
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       SELECT g, $1, 'locked' FROM generate_series(1, $2::int) AS g`,
+      [CHAIN_A, rows],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, treasury_assets)
+       SELECT g, 'UUSD', ARRAY[$1::int], '{"UETH":"1000000000000000000"}'::jsonb
+       FROM generate_series(1, $2::int) AS g`,
+      [CHAIN_A, rows],
+    );
+
+    // budget = ceil(1000 / 100) = 10 rows per pass at a 1 s tick.
+    let round = 0;
+    let clockMs = 1_700_000_000_000;
+    const ports = createFakePorts();
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      targetCycleSeconds,
+      now: () => clockMs,
+      logger: silentLogger,
+    });
+
+    round += 1;
+    await lane.refreshValuation();
+    clockMs += 1_000;
+    round += 1;
+    // One tick between pass starts: the measured cycle equals the target.
+    expect((await lane.refreshValuation()).measuredCycleSeconds).toBe(100);
+
+    // The next tick found the previous pass still running and was skipped, so
+    // the passes are two ticks apart: the derived value would still say 100.
+    clockMs += 2_000;
+    round += 1;
+    expect((await lane.refreshValuation()).measuredCycleSeconds).toBe(200);
+
+    // An unchanged price vector skips the pass; the rotation did not advance,
+    // so the last measurement stands.
+    clockMs += 1_000;
+    expect(await lane.refreshValuation()).toMatchObject({
+      skipped: true,
+      measuredCycleSeconds: 200,
+    });
+  });
+
+  it('does not inflate the cycle on the pass that wraps past a short table tail', async () => {
+    // 31 rows at 10 rows per pass: the fourth pass covers the one-row tail and
+    // wraps. A rotation is four passes however short its last pass is.
+    await seedUniformRows(pool, 31);
+    let round = 0;
+    let clockMs = 1_700_000_000_000;
+    const ports = createFakePorts();
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      // ceil(31 / 4) = 8 rows/s, floored to the 10 rows/s minimum: 10 per pass.
+      targetCycleSeconds: 4,
+      now: () => clockMs,
+      logger: silentLogger,
+    });
+    const cycleOfNextPass = async (): Promise<number | null> => {
+      round += 1;
+      const result = await lane.refreshValuation();
+      clockMs += 1_000;
+      return result.measuredCycleSeconds;
+    };
+
+    expect(await cycleOfNextPass()).toBeNull();
+    expect(await cycleOfNextPass()).toBe(4);
+    expect(await cycleOfNextPass()).toBe(4);
+    // The wrapping pass processes one row; the cycle is still four ticks.
+    expect(await cycleOfNextPass()).toBe(4);
+  });
+
+  it('records the age of the price snapshot each pass valued with, for health', async () => {
+    await seedUniformRows(pool, 3);
+    let round = 0;
+    let ageSeconds: number | null = null;
+    const ports = createFakePorts();
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: ports.reader,
+      governors: ports.governors,
+      prices: () => ({ [CHAIN_A]: { ETH: (2_500n + BigInt(round)) * USD_SCALE, BNB: null } }),
+      intervalMs: 1000,
+      targetCycleSeconds: 60,
+      priceSnapshotAgeSeconds: () => ageSeconds,
+      logger: silentLogger,
+    });
+    const snapshotAge = async (): Promise<number | null> =>
+      (await health({ pool, config: { chains: [CHAIN_A, CHAIN_B, CHAIN_C] } })).treasury
+        .priceSnapshotAgeSeconds;
+
+    round += 1;
+    await lane.refreshValuation();
+    expect(await snapshotAge()).toBeNull();
+
+    // The feed has been unreachable for ten minutes: the pass still valued with
+    // the retained snapshot, and the note says how old that price is.
+    ageSeconds = 600;
+    round += 1;
+    await lane.refreshValuation();
+    expect(await snapshotAge()).toBe(600);
   });
 
   it("caps one statement's window and rotates in committed sub-batches", async () => {
@@ -962,7 +1283,8 @@ describe('treasury lane', () => {
       written: 10,
       cursor: '11',
       budgetPerSecond: 10,
-      measuredCycleSeconds: 3,
+      // The cycle is measured between real passes: nothing to report on the first.
+      measuredCycleSeconds: null,
     });
     expect(updates).toEqual([
       { cursor: '0', win: '4' },
@@ -1082,6 +1404,275 @@ describe('treasury lane', () => {
       'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
     );
     expect(nullRows[0]?.count).toBe('0');
+  });
+
+  it('polls the governance feed from the head, upserts dirty rows and persists per-feed seq cursors', async () => {
+    const head = { block: 1_000n, deployment: 'QmTestDeployment' };
+    const calls: Array<{ chainId: number; cursors: TreasuryEventCursors }> = [];
+    const enqueued: DirtyRef[] = [];
+    const next: TreasuryEventCursors = {
+      deployments: 1_000_000_000n,
+      activities: 1_000_000_001n,
+      claims: 1_000_000_002n,
+    };
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: createFakePorts().reader,
+      governors: createFakePorts().governors,
+      prices: () => ({}),
+      events: {
+        reader: {
+          async fetchTreasuryHead() {
+            return head;
+          },
+          async fetchTreasuryEvents(chainId, cursors) {
+            calls.push({ chainId, cursors });
+            return { verseIds: [7n, 8n], cursors: next, events: 3 };
+          },
+        },
+        chains: [CHAIN_B],
+      },
+      dirty: {
+        async enqueueOrReviveDirty(refs) {
+          enqueued.push(...refs);
+        },
+        async enqueueDirty(chainId, verseId, laneName) {
+          enqueued.push({ chainId, verseId, lane: laneName });
+        },
+      },
+      logger: silentLogger,
+    });
+
+    expect(await lane.pollEvents()).toEqual({
+      queued: 2,
+      chains: 1,
+      errors: 0,
+      errorChains: [],
+    });
+    const expected: DirtyRef[] = [
+      { chainId: CHAIN_B, verseId: 7n, lane: 'treasury' },
+      { chainId: CHAIN_B, verseId: 8n, lane: 'treasury' },
+    ];
+    expect(enqueued).toEqual(expected);
+
+    const { rows } = await pool.query<{ note: string | null }>(
+      'SELECT note FROM service_heartbeat WHERE id = $1',
+      [TREASURY_EVENTS_LANE_ID],
+    );
+    expect(JSON.parse(rows[0]?.note ?? '{}')).toMatchObject({
+      epoch: TREASURY_EVENT_EPOCH,
+      errorChains: [],
+      cursor: {
+        [CHAIN_B]: {
+          deployment: 'QmTestDeployment',
+          deployments: '1000000000',
+          activities: '1000000001',
+          claims: '1000000002',
+        },
+      },
+    });
+
+    // First tick starts at the head block (seq = block × 1e6 - 1); the next
+    // tick resumes from the per-feed cursors just persisted.
+    await lane.pollEvents();
+    expect(calls[0]?.cursors).toEqual({
+      deployments: 999_999_999n,
+      activities: 999_999_999n,
+      claims: 999_999_999n,
+    });
+    expect(calls[1]?.cursors).toEqual(next);
+  });
+
+  it('ignores a cursor row from an older feed epoch or another deployment', async () => {
+    await pool.query(
+      `INSERT INTO service_heartbeat (id, beat_at, note)
+       VALUES ($1, now(), $2)
+       ON CONFLICT (id) DO UPDATE SET note = EXCLUDED.note`,
+      [
+        TREASURY_EVENTS_LANE_ID,
+        JSON.stringify({
+          epoch: TREASURY_EVENT_EPOCH - 1,
+          cursor: {
+            [CHAIN_B]: {
+              deployment: 'QmOld',
+              deployments: '5',
+              activities: '5',
+              claims: '5',
+            },
+          },
+        }),
+      ],
+    );
+    const calls: TreasuryEventCursors[] = [];
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: createFakePorts().reader,
+      governors: createFakePorts().governors,
+      prices: () => ({}),
+      events: {
+        reader: {
+          async fetchTreasuryHead() {
+            return { block: 1_000n, deployment: 'QmTestDeployment' };
+          },
+          async fetchTreasuryEvents(_chainId, prior) {
+            calls.push(prior);
+            return { verseIds: [], cursors: prior, events: 0 };
+          },
+        },
+        chains: [CHAIN_B],
+      },
+      dirty: {
+        async enqueueOrReviveDirty() {},
+        async enqueueDirty() {},
+      },
+      logger: silentLogger,
+    });
+
+    await lane.pollEvents();
+    // A newer epoch means a new/changed feed handler: its older events need a
+    // backfill, and the stale cursor must not be trusted; start at the head.
+    expect(calls[0]).toEqual({
+      deployments: 999_999_999n,
+      activities: 999_999_999n,
+      claims: 999_999_999n,
+    });
+  });
+
+  it('resets the cursor when the subgraph deployment id changes', async () => {
+    await pool.query(
+      `INSERT INTO service_heartbeat (id, beat_at, note)
+       VALUES ($1, now(), $2)
+       ON CONFLICT (id) DO UPDATE SET note = EXCLUDED.note`,
+      [
+        TREASURY_EVENTS_LANE_ID,
+        JSON.stringify({
+          epoch: TREASURY_EVENT_EPOCH,
+          cursor: {
+            [CHAIN_B]: {
+              deployment: 'QmOldDeployment',
+              deployments: '7000',
+              activities: '7000',
+              claims: '7000',
+            },
+          },
+        }),
+      ],
+    );
+    const calls: TreasuryEventCursors[] = [];
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: createFakePorts().reader,
+      governors: createFakePorts().governors,
+      prices: () => ({}),
+      events: {
+        reader: {
+          async fetchTreasuryHead() {
+            return { block: 2_000n, deployment: 'QmNewDeployment' };
+          },
+          async fetchTreasuryEvents(_chainId, prior) {
+            calls.push(prior);
+            return { verseIds: [], cursors: prior, events: 0 };
+          },
+        },
+        chains: [CHAIN_B],
+      },
+      dirty: {
+        async enqueueOrReviveDirty() {},
+        async enqueueDirty() {},
+      },
+      logger: silentLogger,
+    });
+
+    await lane.pollEvents();
+    // A reindex/graft changes the deployment id; the old seq belongs to rows
+    // that may have a different ordering, so start from the new head.
+    expect(calls[0]).toEqual({
+      deployments: 1_999_999_999n,
+      activities: 1_999_999_999n,
+      claims: 1_999_999_999n,
+    });
+  });
+
+  it('keeps the cursor when the feed read fails and never enqueues', async () => {
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: createFakePorts().reader,
+      governors: createFakePorts().governors,
+      prices: () => ({}),
+      events: {
+        reader: {
+          async fetchTreasuryHead() {
+            throw new Error('subgraph down');
+          },
+          async fetchTreasuryEvents() {
+            throw new Error('must not read');
+          },
+        },
+        chains: [CHAIN_B],
+      },
+      dirty: {
+        async enqueueOrReviveDirty() {
+          throw new Error('must not upsert');
+        },
+        async enqueueDirty() {
+          throw new Error('must not enqueue');
+        },
+      },
+      logger: silentLogger,
+    });
+
+    expect(await lane.pollEvents()).toEqual({
+      queued: 0,
+      chains: 1,
+      errors: 1,
+      errorChains: [CHAIN_B],
+    });
+    const { rows } = await pool.query<{ note: string | null }>(
+      'SELECT note FROM service_heartbeat WHERE id = $1',
+      [TREASURY_EVENTS_LANE_ID],
+    );
+    // A failed chain's cursor stays absent: the next poll re-fetches from head.
+    expect(JSON.parse(rows[0]?.note ?? '{}')).toMatchObject({
+      cursor: {},
+      errorChains: [CHAIN_B],
+    });
+  });
+
+  it('keeps a sealed verse retryable while the governor is not indexed yet', async () => {
+    await seedRow(pool, { verseId: 31n, chainId: CHAIN_A, landed: [CHAIN_A], stage: 'locked' });
+    const world = setupWorld({});
+    try {
+      // Dirty-drain path: no governor yet on a sealed verse -> retry, no write.
+      expect(
+        (await world.lane.syncBalances(31n, { retrySealedWithoutGovernor: true })).written,
+      ).toBe(false);
+      expect(world.ports.multicalls).toBe(0);
+      expect(await treasuryRow(pool, 31n)).toEqual({ treasury_assets: {}, treasury_usd: null });
+
+      // Backfill path (option off) keeps its terminal empty/NULL placeholder.
+      expect((await world.lane.syncBalances(31n)).written).toBe(true);
+      expect(await treasuryRow(pool, 31n)).toEqual({ treasury_assets: {}, treasury_usd: null });
+    } finally {
+      await world.pool.end();
+    }
+  });
+});
+
+// Budget arithmetic needs no database, so it stays outside the database-gated suite.
+describe('treasury refresh budget', () => {
+  it('derives the refresh budget from the row count and target cycle', () => {
+    // ceil(rows / targetSeconds), with a floor of 10 for small tables.
+    expect(treasuryBudgetPerSecond(10_000, 100)).toBe(100);
+    expect(treasuryBudgetPerSecond(1_000_000, 3600)).toBe(278);
+    expect(treasuryBudgetPerSecond(5, 3600)).toBe(10);
+    expect(treasuryBudgetPerSecond(0, 3600)).toBe(10);
+    // The statement ceiling is what keeps the round's statements inside the
+    // fixed 120 s budget at the million-verse design scale; ~20 s measured.
+    expect(TREASURY_MAX_WINDOW_ROWS).toBe(50_000);
   });
 });
 

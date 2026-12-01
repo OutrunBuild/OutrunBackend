@@ -40,6 +40,8 @@ const ADVANCE_WATERMARK_SQL = `
          AND (sync_state.last_activity_verse IS NULL
               OR sync_state.last_activity_verse < EXCLUDED.last_activity_verse))`;
 
+// `scanned_through_block` is the same-ts tie-break in the WHERE below, not a
+// display-only column: a stale page must not move the cursor backwards.
 const ADVANCE_SCANNED_SQL = `
   INSERT INTO sync_state
     (chain_id, last_activity_ts, last_activity_verse, scanned_through_ts, scanned_through_block, updated_at)

@@ -1,35 +1,36 @@
-// Price lane: the 10-minute writer of the three market-value columns
-// (local_market_value_uasset, chain_market_cap_uasset, market_cap_uasset).
+// Price lane: the 10-minute writer of the two per-chain market columns
+// (local_market_value_uasset, chain_market_cap_uasset on verse_metrics) and the
+// verse total (market_cap_uasset, one row in verse_totals).
 // Candidate set per round (spec §8.2): verses with a VerseHourData bucket in
 // the rolling 1-hour window ∪ dirty(price) — swaps never trigger per-event.
-// The write unit is the verse: ONE statement updates every landed-chain row
-// (the verse-level market_cap_uasset is identical on each; the 2–3× row write
-// amplification is accepted design), and single-writer discipline (spec §8.3)
-// keeps this lane off every column it does not own. Null propagation follows
-// spec §3.3: any landed chain whose price/supply/stage cannot be resolved, or
-// that has no verse_metrics row yet, nulls the verse sum — never a partial
-// sum. One owner rule sits on top: every read failure here is transient
-// (subgraph indexing lag, one chain's Graph outage, a worker restart, a pool
-// not yet initialized), so a verse that already holds a complete stored sum
-// keeps it untouched for the round instead of dropping out of the ranking.
-// The stored value is a complete sum from an earlier round; keeping it is
-// strictly better than replacing it with null, and never writing a partial
-// sum (or refreshing some chains while keeping others) keeps the row internally
-// consistent — the per-chain contributions still add up to the verse total.
-// Only a verse that has never been computed writes null.
+// The write unit is the verse: one UPDATE writes every landed chain's two
+// verse_metrics columns (a chain whose read failed gets NULL), then one INSERT
+// writes the single verse_totals row. Single-writer discipline (spec §8.3)
+// keeps this lane off every column it does not own.
+// Null propagation (口径裁定 F-007): a chain whose price/supply/stage cannot be
+// resolved contributes nothing; the published total is the readable chains'
+// sum — a partial sum, not a whole-verse null. Every read failure here is
+// treated as transient (subgraph indexing lag, one chain's Graph outage, a
+// worker restart, a pool not yet initialized), so a verse with NO readable
+// chain this round skips both writes and keeps every stored column (and
+// updated_at): a stored sum survives the outage, and only a verse that has
+// never been computed stays NULL.
 // Money-path numerics are bigint in memory and strings across SQL.
-import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
+import { type Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
-import { createSharedWritePacer } from '../pacing.ts';
-import type { DirtyStore } from '../ingest/dirty.ts';
-import { GraphError } from '../ingest/graph.ts';
+import { chunked as chunkedBy } from '../chunk.ts';
+import { queryWithRetry as query, readDatabaseNow } from '../db.ts';
+import { createSharedWritePacer, type Pacer } from '../pacing.ts';
+import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
+import { GRAPH_PAGE_MAX, GraphError, executeRaw } from '../ingest/graph.ts';
 import { logger as defaultLogger } from '../logger.ts';
-import { errorMessageOf, isAbortError } from '../redact.ts';
+import { errorMessageOf } from '../redact.ts';
 import {
   chainMarketCap,
   marketValueUasset,
+  storedLeverageDebt,
   sumMarketCap,
   type ChainContributionRow,
   type ChainStage,
@@ -41,10 +42,13 @@ import { raiseAssetAddress } from '../metrics/treasury-assets.ts';
 /** Spec §8.2: rolling activity window that defines the candidate set. */
 export const PRICE_WINDOW_SECONDS = 3600n;
 
-/** Spec §8.2/§8.3: paged Graph reads and batched writes stay under these sizes. */
-export const PRICE_GRAPH_PAGE_MAX = 1000;
 const PRICE_BATCH_ROWS = 500;
-const DIRTY_TAKE_LIMIT = 500;
+/**
+ * Rows per dirty take. A batch size, not the round's work cap: spec §8.2
+ * bounds a round by the write rate, so the lane keeps taking batches until
+ * the queue drains or its drain budget is spent.
+ */
+const DIRTY_BATCH_ROWS = 500;
 
 // The memecoin is an OutrunERC20Init token whose decimals() is fixed at 18
 // (Memeverse src/common/token/OutrunERC20Init.sol, not overridden by Memecoin).
@@ -69,11 +73,21 @@ export type PricePool = {
 export type PriceGraphReader = {
   /**
    * Distinct verse ids with a VerseHourData bucket at/after `since` on the
-   * chain (keyset-paged on id, The Graph row cap respected).
+   * chain (keyset-paged on id, The Graph row cap respected). `signal` on
+   * either read is the caller's shutdown: the request in flight is cancelled
+   * at once and the read rejects with the abort itself.
    */
-  fetchActiveVerseIds(chainId: number, since: bigint): Promise<bigint[]>;
+  fetchActiveVerseIds(
+    chainId: number,
+    since: bigint,
+    signal?: AbortSignal,
+  ): Promise<bigint[]>;
   /** Main pools by verse id on the chain (`Pool.verseId` is main-pool-only). */
-  fetchMainPools(chainId: number, verseIds: readonly bigint[]): Promise<Map<string, PricePool>>;
+  fetchMainPools(
+    chainId: number,
+    verseIds: readonly bigint[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, PricePool>>;
 };
 
 const ACTIVE_HOURS_QUERY = `query ActiveHours($since: BigInt!, $afterId: ID!, $first: Int!) {
@@ -113,73 +127,33 @@ async function execute(
   chainId: number,
   query: string,
   variables: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<PriceGraphBody['data']> {
-  const endpoint = config.subgraphUrls[chainId];
-  if (endpoint === undefined) {
-    throw new GraphError(`no subgraph endpoint configured for chain ${chainId}`, chainId);
-  }
-  let response: Response;
-  try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(config.graphRequestTimeoutMs),
-    });
-  } catch (cause) {
-    throw new GraphError(
-      `subgraph request to chain ${chainId} failed: ${errorMessageOf(cause)}`,
-      chainId,
-    );
-  }
-  let body: PriceGraphBody;
-  try {
-    body = (await response.json()) as PriceGraphBody;
-  } catch (cause) {
-    if (isAbortError(cause)) {
-      throw new GraphError(
-        `subgraph for chain ${chainId} timed out after ${config.graphRequestTimeoutMs}ms (HTTP ${response.status})`,
-        chainId,
-      );
-    }
-    throw new GraphError(
-      `subgraph for chain ${chainId} returned non-JSON (HTTP ${response.status})`,
-      chainId,
-    );
-  }
-  if (!response.ok) {
-    throw new GraphError(`subgraph for chain ${chainId} answered HTTP ${response.status}`, chainId);
-  }
-  if (body.errors !== undefined && body.errors.length > 0) {
-    throw new GraphError(
-      `subgraph query errors on chain ${chainId}: ${body.errors.map((e) => e.message).join('; ')}`,
-      chainId,
-    );
-  }
-  return body.data;
-}
-
-function* chunkedBy<T>(items: readonly T[], size: number): Generator<T[]> {
-  for (let offset = 0; offset < items.length; offset += size) {
-    yield items.slice(offset, offset + size);
-  }
+  const data = await executeRaw(config, chainId, query, variables, undefined, signal);
+  return data as PriceGraphBody['data'];
 }
 
 export function createPriceGraphReader(config: Config): PriceGraphReader {
   return {
-    async fetchActiveVerseIds(chainId, since) {
+    async fetchActiveVerseIds(chainId, since, signal) {
       const seen = new Set<string>();
       let afterId = '';
       while (true) {
-        const data = await execute(config, chainId, ACTIVE_HOURS_QUERY, {
-          since: since.toString(),
-          afterId,
-          first: PRICE_GRAPH_PAGE_MAX,
-        });
+        const data = await execute(
+          config,
+          chainId,
+          ACTIVE_HOURS_QUERY,
+          {
+            since: since.toString(),
+            afterId,
+            first: GRAPH_PAGE_MAX,
+          },
+          signal,
+        );
         const page = data?.verseHourDatas ?? [];
         if (page.length === 0) return [...seen].map((id) => BigInt(id));
         for (const row of page) seen.add(row.verseId);
-        if (page.length < PRICE_GRAPH_PAGE_MAX) return [...seen].map((id) => BigInt(id));
+        if (page.length < GRAPH_PAGE_MAX) return [...seen].map((id) => BigInt(id));
         // Ids are unique and ordered asc, so a full page's last row must move
         // the cursor strictly forward — a port that repeats a page would loop.
         const cursor = page[page.length - 1]!.id;
@@ -193,13 +167,19 @@ export function createPriceGraphReader(config: Config): PriceGraphReader {
       }
     },
 
-    async fetchMainPools(chainId, verseIds) {
+    async fetchMainPools(chainId, verseIds, signal) {
       const out = new Map<string, PricePool>();
-      for (const chunk of chunkedBy(verseIds, PRICE_GRAPH_PAGE_MAX)) {
-        const data = await execute(config, chainId, MAIN_POOLS_QUERY, {
-          ids: chunk.map((id) => id.toString()),
-          first: chunk.length,
-        });
+      for (const chunk of chunkedBy(verseIds, GRAPH_PAGE_MAX)) {
+        const data = await execute(
+          config,
+          chainId,
+          MAIN_POOLS_QUERY,
+          {
+            ids: chunk.map((id) => id.toString()),
+            first: chunk.length,
+          },
+          signal,
+        );
         for (const pool of data?.pools ?? []) {
           out.set(pool.verseId, {
             verseId: BigInt(pool.verseId),
@@ -228,12 +208,26 @@ export type PriceLaneDeps = {
   writeRate?: number;
   /** Override the 500-verse DB read batch (tests). */
   batchSize?: number;
+  /**
+   * Wall-clock budget for draining dirty(price) this round (the worker passes
+   * half the lane period). Absent or 0 keeps the single-batch behaviour for
+   * callers that are not the timed lane (the /recompute request path).
+   */
+  drainBudgetMs?: number;
+  /**
+   * The worker's shutdown signal. Once it aborts the round leaves at its next
+   * loop boundary, before writing anything more; absent for callers that are
+   * not the timed lane (the /recompute request path).
+   */
+  signal?: AbortSignal;
 };
 
 /**
- * Verses examined / written, plus the rounds skipped because no chain was
- * readable at all (`staleKept` — the stored columns are kept untouched; see
- * the write site for the 口径 note).
+ * Candidate verses processed and written across this round's batches, plus the
+ * verses kept at their stored value because no chain was readable at all
+ * (`staleKept` — the stored columns are kept untouched; see the write site for
+ * the 口径 note). A verse can be counted once per batch it appears in; the
+ * worker only logs these counters.
  */
 export type PriceLaneResult = { scanned: number; written: number; staleKept: number };
 
@@ -245,6 +239,9 @@ type VerseChainRow = {
   raise_asset: string | null;
   genesis_raised: string;
   leverage_interest: string;
+  /** Borrowed principal behind the leveraged leg; NULL only on a row that predates
+   *  migration 009 and has not been re-read yet (resolved by storedLeverageDebt). */
+  leverage_debt: string | null;
   preorder_raised: string;
   local_supply: string | null;
   landed_chain_ids: number[];
@@ -252,22 +249,6 @@ type VerseChainRow = {
 
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);
-}
-
-/** Spec §8.3: retry a deadlock (40P01) exactly once. */
-async function query<Row extends QueryResultRow>(
-  pool: Pool,
-  sql: string,
-  params: readonly unknown[],
-): Promise<QueryResult<Row>> {
-  try {
-    return await pool.query<Row>(sql, params as unknown[]);
-  } catch (error) {
-    if (error instanceof DatabaseError && error.code === '40P01') {
-      return await pool.query<Row>(sql, params as unknown[]);
-    }
-    throw error;
-  }
 }
 
 function byBigint(a: bigint, b: bigint): number {
@@ -320,6 +301,14 @@ type VerseWrite = {
   unreadableChains: number[];
   /** Chains whose contribution was computable; 0 = nothing to publish. */
   readableChains: number;
+  /**
+   * True when at least one unreadable chain failed for a reason that can heal:
+   * an indexer lag, a failed pool read, or a supply read that has not landed.
+   * A one-shot dirty row is settled by an actual write, or by a deterministic
+   * conclusion (poison price, whitelist gap); a transient failure must keep it
+   * for a retry.
+   */
+  transient: boolean;
 };
 
 /**
@@ -392,22 +381,29 @@ function computeVerse(
   const writeRows: VerseWriteRow[] = [];
   const unreadableChains: number[] = [];
   let readableChains = 0;
+  let transient = false;
   for (const chainId of [...landed].sort((a, b) => a - b)) {
     const row = byChain.get(chainId);
     if (row === undefined) {
-      // landed chain without a row: it contributes nothing this round
+      // Landed chain without a row: indexer lag or a repair in flight.
       unreadableChains.push(chainId);
+      transient = true;
       continue;
     }
     const legs: FundraisingLegs = {
       normal: BigInt(row.genesis_raised),
       leverage: BigInt(row.leverage_interest),
+      leverageDebt: storedLeverageDebt(
+        row.leverage_debt === null ? null : BigInt(row.leverage_debt),
+        BigInt(row.leverage_interest),
+      ),
       preorder: BigInt(row.preorder_raised),
     };
     const stage = parseStage(row.stage);
     let localValue: bigint | null = null;
     if (stage === 'locked' || stage === 'unlocked') {
-      const pool = configuredChains.includes(chainId)
+      const configured = configuredChains.includes(chainId);
+      const pool = configured
         ? poolsByChain.get(chainId)?.get(verseId.toString())
         : undefined;
       const assetAddress =
@@ -417,6 +413,26 @@ function computeVerse(
       const order = pool === undefined || assetAddress === null
         ? null
         : memecoinOrderOf(pool, assetAddress);
+      // Classify the missing value: only a deterministic conclusion may settle
+      // a one-shot dirty nudge; a read that can heal must keep it for a retry.
+      let chainTransient = false;
+      if (!configured) {
+        // A chain this worker is not configured for can never be priced: a
+        // deployment conclusion, not a transient read.
+      } else if (pool === undefined) {
+        // A failed pool read and a pool the indexer has not published yet are
+        // indistinguishable here; both can heal on a later round.
+        chainTransient = true;
+      } else if (pool.sqrtPriceX96 === null) {
+        chainTransient = true; // no swap yet
+      } else if (pool.sqrtPriceX96 === 0n) {
+        chainTransient = false; // poison price, a conclusion
+      } else if (assetAddress === null || uAssetDecimals === null || order === null) {
+        chainTransient = false; // whitelist / pool-side config, a conclusion
+      } else if (row.local_supply === null) {
+        chainTransient = true; // the supply read has not landed yet
+      }
+      transient = transient || chainTransient;
       if (
         pool !== undefined &&
         order !== null &&
@@ -438,12 +454,18 @@ function computeVerse(
     if (stage === null) {
       // unknown stage: no contribution conclusion may be drawn
       unreadableChains.push(chainId);
+      transient = true;
       writeRows.push({ chainId, localValue: null, chainCap: null });
       continue;
     }
     const chainCap = chainMarketCap(stage, legs, localValue);
-    if (chainCap === null) unreadableChains.push(chainId); // locked/unlocked: price or supply missing
-    else readableChains += 1;
+    // locked/unlocked: price or supply missing; genesis: leveraged principal still unknown
+    if (chainCap === null) {
+      unreadableChains.push(chainId);
+      // An unknown genesis/refund principal is re-read by the structure lane;
+      // a deterministic locked-chain gap already left `transient` untouched.
+      if (stage === 'genesis' || stage === 'refund') transient = true;
+    } else readableChains += 1;
     contributions.push({ stage, legs, valueOrNull: localValue });
     writeRows.push({
       chainId,
@@ -459,39 +481,22 @@ function computeVerse(
     rows: writeRows,
     unreadableChains,
     readableChains,
+    transient,
   };
 }
 
 /**
- * One price-lane round: take dirty(price) first, then the rolling 1-hour
- * activity buckets per chain (union of verse ids), batch-load the verse rows
- * and the main pools the candidates need, then write verse by verse in
- * verse_id order (consistent lock order). Per-verse failures are isolated;
- * scanned dirty rows clear on success and report failure otherwise.
+ * One candidate batch: batch-load the verse rows and the main pools the
+ * candidates need, then write verse by verse in verse_id order (consistent
+ * lock order). Per-verse failures are isolated; the caller settles the
+ * batch's dirty rows from the returned outcomes.
  */
-export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult> {
-  const log = deps.logger ?? defaultLogger;
-  const pacer = createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
-
-  const dirtyRows = await deps.dirty.takeDirty('price', DIRTY_TAKE_LIMIT);
-  const since = BigInt(Math.floor(Date.now() / 1000)) - PRICE_WINDOW_SECONDS;
-
-  const candidates = new Map<string, bigint>();
-  for (const row of dirtyRows) candidates.set(row.verseId.toString(), row.verseId);
-  for (const chainId of deps.config.chains) {
-    try {
-      const active = await deps.reader.fetchActiveVerseIds(chainId, since);
-      for (const verseId of active) candidates.set(verseId.toString(), verseId);
-    } catch (error) {
-      log.error(
-        { chainId, error: errorMessage(error) },
-        'price lane rolling-window query failed; chain contributes no candidates this round',
-      );
-    }
-  }
-  const verseIds = [...candidates.values()].sort(byBigint);
-  if (verseIds.length === 0) return { scanned: 0, written: 0, staleKept: 0 };
-
+async function runPriceBatch(
+  deps: PriceLaneDeps,
+  pacer: Pacer,
+  log: Logger,
+  verseIds: readonly bigint[],
+): Promise<{ written: number; staleKept: number; outcomes: Map<string, string | null> }> {
   // Batch-load every candidate verse's rows (all landed chains at once).
   const rowsByVerse = new Map<string, VerseChainRow[]>();
   for (const chunk of chunkedBy(verseIds, deps.batchSize ?? PRICE_BATCH_ROWS)) {
@@ -500,6 +505,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       `SELECT m.verse_id::text AS verse_id, m.chain_id, m.stage,
               t.raise_asset AS raise_asset,
               m.genesis_raised::text AS genesis_raised, m.leverage_interest::text AS leverage_interest,
+              m.leverage_debt::text AS leverage_debt,
               m.preorder_raised::text AS preorder_raised, m.local_supply::text AS local_supply,
               COALESCE(t.landed_chain_ids, '{}'::int[]) AS landed_chain_ids
        FROM verse_metrics m
@@ -532,8 +538,9 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       // Sorted ids keep the batched document deterministic regardless of the
       // database's row order.
       const sorted = [...verseIdsNeedingPools].sort(byBigint);
-      poolsByChain.set(chainId, await deps.reader.fetchMainPools(chainId, sorted));
+      poolsByChain.set(chainId, await deps.reader.fetchMainPools(chainId, sorted, deps.signal));
     } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       // A failed pool read prices those chains as missing this round — a
       // legitimate null (spec §3.3: 主池价读不到), not a lane failure.
       log.warn(
@@ -558,6 +565,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       continue;
     }
     try {
+      deps.signal?.throwIfAborted();
       const write = computeVerse(
         verseId,
         rows,
@@ -580,7 +588,13 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
           'price lane found no readable chain; keeping the stored market cap',
         );
         staleKept += 1;
-        outcomes.set(verseIdStr, null);
+        // A dirty row is a one-shot recompute request: a deterministic
+        // unpriced conclusion may settle it, but a transient failure must keep
+        // it for the next tick (the attempt cap bounds a genuinely poison row).
+        outcomes.set(
+          verseIdStr,
+          write.transient ? 'no readable chain this round (transient)' : null,
+        );
         continue;
       }
       if (write.rows.length > 0) {
@@ -592,19 +606,106 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
       }
       outcomes.set(verseIdStr, null);
     } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       const message = errorMessage(error);
       outcomes.set(verseIdStr, message);
       log.error({ verseId: verseIdStr, error: message }, 'price lane verse write failed');
     }
   }
 
-  for (const row of dirtyRows) {
-    const outcome = outcomes.get(row.verseId.toString());
-    if (outcome !== undefined && outcome !== null) {
-      await deps.dirty.markDirtyFailed([row], outcome);
-    } else {
-      await deps.dirty.clearDirty([row]);
+  return { written, staleKept, outcomes };
+}
+
+/**
+ * One price-lane round: the rolling 1-hour activity buckets per chain plus
+ * dirty(price), processed in batches. Spec §8.2 bounds a round by the write
+ * rate, not by a fixed row count: with a drain budget the lane keeps taking
+ * dirty batches until the queue drains (a short batch) or the budget is spent.
+ * Without one (the /recompute request path) it takes exactly one batch.
+ *
+ * Each batch settles its dirty rows from that batch's outcomes before the next
+ * take: takeDirty is a plain SELECT (it does not claim rows), so an unsettled
+ * row would be handed out again.
+ */
+export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult> {
+  const log = deps.logger ?? defaultLogger;
+  deps.signal?.throwIfAborted();
+  const pacer = createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
+
+  // The rolling window is a per-round candidate source, not a per-batch one:
+  // fetching it once keeps a multi-batch drain off the same Graph pages.
+  const since = BigInt(Math.floor(Date.now() / 1000)) - PRICE_WINDOW_SECONDS;
+  const windowCandidates = new Map<string, bigint>();
+  for (const chainId of deps.config.chains) {
+    deps.signal?.throwIfAborted();
+    try {
+      const active = await deps.reader.fetchActiveVerseIds(chainId, since, deps.signal);
+      for (const verseId of active) windowCandidates.set(verseId.toString(), verseId);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      log.error(
+        { chainId, error: errorMessage(error) },
+        'price lane rolling-window query failed; chain contributes no candidates this round',
+      );
     }
   }
-  return { scanned: verseIds.length, written, staleKept };
+
+  const budgetMs = deps.drainBudgetMs ?? 0;
+  const startedAt = Date.now();
+  // Rows this round already attempted. A failed row's backoff can elapse
+  // before the drain ends, and re-taking it would spend a second attempt on
+  // the same evidence, so the filter leaves such rows for the next round.
+  // Fresh mid-round enqueues are never delayed — they were never attempted.
+  const attempted = new Set<string>();
+  let scanned = 0;
+  let written = 0;
+  let staleKept = 0;
+  let firstBatch = true;
+  for (;;) {
+    deps.signal?.throwIfAborted();
+    const taken = await deps.dirty.takeDirty('price', DIRTY_BATCH_ROWS);
+    const dirtyRows = taken.filter((row) => !attempted.has(dirtyRefKey(row)));
+    // The batch's reads start after this DB-clock stamp; a row invalidated
+    // while they are in flight gets a newer stamp and survives the clear.
+    const settledAt = dirtyRows.length > 0 ? await readDatabaseNow(deps.pool) : null;
+    const candidates = new Map<string, bigint>();
+    if (firstBatch) {
+      for (const [key, verseId] of windowCandidates) candidates.set(key, verseId);
+      firstBatch = false;
+    }
+    for (const row of dirtyRows) candidates.set(row.verseId.toString(), row.verseId);
+
+    const verseIds = [...candidates.values()].sort(byBigint);
+    if (verseIds.length > 0) {
+      const batch = await runPriceBatch(deps, pacer, log, verseIds);
+      scanned += verseIds.length;
+      written += batch.written;
+      staleKept += batch.staleKept;
+      // One statement per settlement class instead of one per row: the store
+      // batches the VALUES list, and the drain budget pays for every trip.
+      const settled: DirtyRow[] = [];
+      const failed = new Map<string, DirtyRow[]>();
+      for (const row of dirtyRows) {
+        const outcome = batch.outcomes.get(row.verseId.toString());
+        if (outcome !== undefined && outcome !== null) {
+          const group = failed.get(outcome);
+          if (group === undefined) failed.set(outcome, [row]);
+          else group.push(row);
+        } else {
+          settled.push(row);
+        }
+      }
+      if (settled.length > 0) await deps.dirty.clearDirty(settled, settledAt ?? undefined);
+      for (const [message, group] of failed) {
+        for (const row of group) attempted.add(dirtyRefKey(row));
+        await deps.dirty.markDirtyFailed(group, message);
+      }
+    }
+
+    // A short batch means the queue is drained; the budget keeps one round
+    // from running into the next tick.
+    if (dirtyRows.length < DIRTY_BATCH_ROWS) break;
+    if (Date.now() - startedAt >= budgetMs) break;
+  }
+  return { scanned, written, staleKept };
 }

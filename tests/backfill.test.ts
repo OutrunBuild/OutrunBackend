@@ -35,14 +35,6 @@ const E18 = 10n ** 18n;
 const silentLogger = pino({ enabled: false });
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
-const config = loadConfig({
-  DATABASE_URL: databaseUrl,
-  RECOMPUTE_TOKEN: 'backfill-test-token',
-  SUBGRAPH_URL_421614: 'http://127.0.0.1:1/graphql',
-  SUBGRAPH_URL_84532: 'http://127.0.0.1:1/graphql',
-  SUBGRAPH_URL_11155111: 'http://127.0.0.1:1/graphql',
-});
-
 function verseRow(
   chainId: number,
   verseId: bigint,
@@ -58,6 +50,7 @@ function verseRow(
     flashGenesis: false,
     genesisRaised: E18,
     leverageInterest: 0n,
+    leveragedDebt: 0n,
     preorderRaised: 0n,
     participantCount: 3,
     endTime: ts + 1_000n,
@@ -130,6 +123,8 @@ type FakeTreasury = {
   multicalls: number;
   governorLookups: number;
   fail: boolean;
+  /** Fires during the balance read: the window an event can invalidate. */
+  onRead?: () => Promise<void>;
   balances: TreasuryBalanceReader;
   governors: TreasuryGovernorReader;
   prices: () => TreasuryPriceSnapshot;
@@ -143,6 +138,7 @@ function createFakeTreasury(governed: ReadonlySet<string>): FakeTreasury {
     balances: {
       async readBalances(_chainId, _holder, tokens) {
         treasury.multicalls += 1;
+        if (treasury.onRead !== undefined) await treasury.onRead();
         const out = new Map<string, bigint | null>();
         for (const token of tokens) {
           out.set(
@@ -157,6 +153,14 @@ function createFakeTreasury(governed: ReadonlySet<string>): FakeTreasury {
       async resolveGovernor(_chainId, verseId) {
         treasury.governorLookups += 1;
         return governed.has(verseId.toString()) ? GOVERNOR : null;
+      },
+      async resolveGovernors(_chainId, verseIds) {
+        const out = new Map<string, Address | null>();
+        for (const verseId of verseIds) {
+          treasury.governorLookups += 1;
+          out.set(verseId.toString(), governed.has(verseId.toString()) ? GOVERNOR : null);
+        }
+        return { resolved: out, failed: 0 };
       },
     },
     prices: () => ({}),
@@ -184,12 +188,21 @@ const ports: StructureLanePorts = {
   },
 };
 
-describe('backfill', () => {
+describe.skipIf(!databaseUrl)('backfill', () => {
   let pool: Pool;
+  let config: ReturnType<typeof loadConfig>;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
+    // Built here, not at module load: loadConfig rejects an empty URL, which would
+    // fail the whole file before the suite's skip could take effect.
+    config = loadConfig({
+      DATABASE_URL: databaseUrl,
+      RECOMPUTE_TOKEN: 'backfill-test-token',
+      SUBGRAPH_URL_421614: 'http://127.0.0.1:1/graphql',
+      SUBGRAPH_URL_84532: 'http://127.0.0.1:1/graphql',
+      SUBGRAPH_URL_11155111: 'http://127.0.0.1:1/graphql',
+    });
     await runner({
       databaseUrl,
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
@@ -201,12 +214,10 @@ describe('backfill', () => {
 
   beforeEach(async () => {
     decimalsByAddress.clear();
-    if (!databaseUrl) return;
     await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await pool.end();
   });
 
@@ -258,17 +269,24 @@ describe('backfill', () => {
       `SELECT count(*)::text AS rows, count(DISTINCT chain_id)::text AS chain FROM verse_metrics`,
     );
     expect(partial.rows[0]).toEqual({ rows: '4', chain: '1' });
-    const state = await pool.query<{ backfill_done: boolean; cursor_ts: string | null }>(
+    const state = await pool.query<{
+      backfill_done: boolean;
+      cursor_ts: string | null;
+      walk_finished: boolean | null;
+    }>(
       `SELECT backfill_done,
-              backfill_cursor->>'lastActivityTs' AS cursor_ts
+              backfill_cursor->>'lastActivityTs' AS cursor_ts,
+              backfill_cursor->'finished' = 'true'::jsonb AS walk_finished
        FROM sync_state WHERE chain_id = $1`,
       [CHAIN_A],
     );
     // Page 1 was fully consumed (cursor at verse 3); page 2 was cut by --limit
-    // so it did not advance past verse 4's smaller-activity siblings.
+    // so it did not advance past verse 4's smaller-activity siblings. A cut walk
+    // must never record completion: the gate is keyed off that marker.
     expect(state.rows[0]).toEqual({
       backfill_done: false,
       cursor_ts: (1_000_000n + 3_000n).toString(),
+      walk_finished: false,
     });
 
     // Structural columns and the treasury snapshot both landed.
@@ -384,11 +402,16 @@ describe('backfill', () => {
 
     const first = await backfill({ ...baseDeps(reader, treasury), limit: 1 });
     expect(first.chains[0]).toMatchObject({ scanned: 1, written: 1, done: false });
-    const cursor = await pool.query<{ rows: string }>(
-      'SELECT count(*)::text AS rows FROM sync_state WHERE chain_id = $1',
+    const cursor = await pool.query<{ cursor_ts: string | null; finished: boolean | null }>(
+      `SELECT backfill_cursor->>'lastActivityTs' AS cursor_ts,
+              backfill_cursor->'finished' = 'true'::jsonb AS finished
+       FROM sync_state WHERE chain_id = $1`,
       [CHAIN_A],
     );
-    expect(cursor.rows[0]?.rows).toBe('0'); // no cursor was persisted
+    // The run records `finished: false` (the gate's marker), but must not
+    // advance the resumable position past a partially consumed page.
+    expect(cursor.rows[0]?.cursor_ts ?? null).toBeNull();
+    expect(cursor.rows[0]?.finished ?? false).toBe(false);
 
     const second = await backfill(baseDeps(reader, treasury));
     expect(second.chains[0]).toMatchObject({ scanned: 3, done: true });
@@ -398,6 +421,29 @@ describe('backfill', () => {
       [CHAIN_A],
     );
     expect(ids.rows.map((row) => row.verse_id)).toEqual(['3', '5', '9']);
+  });
+
+  it('stores the leveraged principal the indexer reports next to the interest', async () => {
+    const rows = [
+      verseRow(CHAIN_A, 12n, 1_000n, { leverageInterest: 4n * E18, leveragedDebt: 40n * E18 }),
+    ];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['12']));
+
+    const result = await backfill(baseDeps(reader, treasury));
+    expect(result.chains[0]).toMatchObject({ written: 1, done: true });
+    const { rows: stored } = await pool.query<{
+      leverage_interest: string;
+      leverage_debt: string;
+    }>(
+      `SELECT leverage_interest::text AS leverage_interest, leverage_debt::text AS leverage_debt
+       FROM verse_metrics WHERE chain_id = $1 AND verse_id = '12'`,
+      [CHAIN_A],
+    );
+    expect(stored[0]).toEqual({
+      leverage_interest: (4n * E18).toString(),
+      leverage_debt: (40n * E18).toString(),
+    });
   });
 
   it('never overwrites a row that a live lane wrote after the backfill snapshot', async () => {
@@ -518,6 +564,14 @@ describe('backfill', () => {
       [CHAIN_A],
     );
     expect(before.rows[0]?.backfill_done).toBe(false);
+    const walk = await pool.query<{ finished: boolean }>(
+      `SELECT backfill_cursor->'finished' = 'true'::jsonb AS finished
+       FROM sync_state WHERE chain_id = $1`,
+      [CHAIN_A],
+    );
+    // The walk itself finished; only the retry keeps the gate closed, which is
+    // what lets the worker's drain open it without a second CLI run.
+    expect(walk.rows[0]?.finished).toBe(true);
 
     // The retry succeeds: the row is replayed from the cursor, the dirty entry
     // is cleared, and only then does the gate open.
@@ -536,6 +590,108 @@ describe('backfill', () => {
     expect(remaining.rows[0]?.rows).toBe('0');
   });
 
+  it('does not let an exhausted treasury row pin the backfill gate', async () => {
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       VALUES ($1, 999, 'treasury', 5, now())`,
+      [CHAIN_A],
+    );
+    const rows = [verseRow(CHAIN_A, 1n, 1_000_000n)];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['1']));
+
+    const result = await backfill(baseDeps(reader, treasury));
+
+    expect(result.chains[0]).toMatchObject({ treasuryFailed: 0, done: true });
+    const stored = await pool.query<{ backfill_done: boolean }>(
+      'SELECT backfill_done FROM sync_state WHERE chain_id = $1',
+      [CHAIN_A],
+    );
+    expect(stored.rows[0]?.backfill_done).toBe(true);
+    // The parked row stays for health/reconcile; it just no longer blocks.
+    const parked = await pool.query<{ attempts: number }>(
+      `SELECT attempts FROM dirty WHERE chain_id = $1 AND verse_id = '999' AND lane = 'treasury'`,
+      [CHAIN_A],
+    );
+    expect(parked.rows[0]?.attempts).toBe(5);
+  });
+
+  it('does not revive a parked retry row when the backfill treasury read fails again', async () => {
+    // A failing re-read is not new evidence: the row keeps its place at the cap,
+    // so the gate is not re-pinned for another five worker rounds.
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       VALUES ($1, '1', 'treasury', 5, now())`,
+      [CHAIN_A],
+    );
+    const rows = [verseRow(CHAIN_A, 1n, 1_000_000n)];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['1']));
+    treasury.fail = true;
+
+    const result = await backfill(baseDeps(reader, treasury));
+
+    expect(result.chains[0]).toMatchObject({ treasuryFailed: 1, done: true });
+    const parked = await pool.query<{ attempts: number }>(
+      `SELECT attempts FROM dirty WHERE chain_id = $1 AND verse_id = '1' AND lane = 'treasury'`,
+      [CHAIN_A],
+    );
+    expect(parked.rows[0]?.attempts).toBe(5);
+  });
+
+  it('keeps a treasury retry invalidated while the balance read is in flight', async () => {
+    const rows = [verseRow(CHAIN_A, 1n, 1_000_000n)];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['1']));
+    const store = createDirtyStore(pool);
+    // The governance feed enqueues this verse mid-read: the page snapshot
+    // predates it, so the settle must leave the row for the worker.
+    treasury.onRead = async () => {
+      await store.enqueueOrReviveDirty?.([{ chainId: CHAIN_A, verseId: 1n, lane: 'treasury' }]);
+    };
+
+    const result = await backfill(baseDeps(reader, treasury));
+
+    expect(result.chains[0]).toMatchObject({ treasurySynced: 1, done: false });
+    const remaining = await pool.query<{ rows: string }>(
+      `SELECT count(*)::text AS rows FROM dirty WHERE chain_id = $1 AND lane = 'treasury'`,
+      [CHAIN_A],
+    );
+    expect(remaining.rows[0]?.rows).toBe('1');
+  });
+
+  it('clears a stale completion marker before a resumed walk', async () => {
+    // The marker describes the CURRENT walk. A run that dies before writing any
+    // page must not leave a previous run's `finished: true` behind.
+    await pool.query(
+      `INSERT INTO sync_state
+         (chain_id, backfill_done, last_activity_ts, last_activity_verse,
+          scanned_through_ts, scanned_through_block, updated_at, backfill_cursor)
+       VALUES ($1, false, 1000000, '1', 1000000, 900, now(),
+               '{"lastActivityTs":"1000000","verseId":"1","finished":true}'::jsonb)`,
+      [CHAIN_A],
+    );
+    const failing: GraphReader = {
+      async *fetchChangedVerses() {
+        throw new Error('synthetic graph failure');
+      },
+      async fetchVersesByIds() {
+        return { verses: [], headBlock: 0n };
+      },
+    };
+
+    await expect(backfill(baseDeps(failing, createFakeTreasury(new Set())))).rejects.toThrow(
+      'synthetic graph failure',
+    );
+
+    const cursor = await pool.query<{ cleared: boolean | null }>(
+      `SELECT backfill_cursor->'finished' = 'false'::jsonb AS cleared
+       FROM sync_state WHERE chain_id = $1`,
+      [CHAIN_A],
+    );
+    expect(cursor.rows[0]?.cleared).toBe(true);
+  });
+
   it('reads totalSupply for a historical row first seen at unlocked', async () => {
     const rows = [verseRow(CHAIN_A, 6n, 1_000_000n, { stage: 'unlocked' })];
     const reader = new FakeReader(rows, 10);
@@ -547,6 +703,22 @@ describe('backfill', () => {
     const stored = await pool.query<{ local_supply: string | null }>(
       `SELECT local_supply::text AS local_supply FROM verse_metrics
        WHERE verse_id = '6' AND chain_id = $1`,
+      [CHAIN_A],
+    );
+    expect(stored.rows[0]?.local_supply).toBe((10n * E18).toString());
+  });
+
+  it('reads totalSupply for a genesis row too: the supply is not a post-lock-only input', async () => {
+    // stage defaults to genesis: the memecoin exists from registration, so the row
+    // carries its (possibly 0) supply from the start and feeds the verse-level sum.
+    const rows = [verseRow(CHAIN_A, 13n, 1_000_000n)];
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(['13']));
+
+    await backfill(baseDeps(reader, treasury));
+    const stored = await pool.query<{ local_supply: string | null }>(
+      `SELECT local_supply::text AS local_supply FROM verse_metrics
+       WHERE verse_id = '13' AND chain_id = $1`,
       [CHAIN_A],
     );
     expect(stored.rows[0]?.local_supply).toBe((10n * E18).toString());
@@ -603,7 +775,10 @@ describe('backfill', () => {
     );
     expect(stored.rows[0]?.omni_complete).toBe(true);
   });
+});
 
+// Argument parsing needs no database, so it stays outside the database-gated suite.
+describe('backfill CLI arguments', () => {
   it('parses the CLI flags', () => {
     expect(parseBackfillArgs(['--chain=84532', '--limit=5000', '--rate=250'])).toEqual({
       chain: 84532,

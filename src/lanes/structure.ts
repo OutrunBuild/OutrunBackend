@@ -7,21 +7,17 @@
 // verse's stored sibling-chain rows, never Graph sibling-chain queries.
 // Money-path numerics are bigint in memory and strings across SQL; only
 // progress_sort (numeric(18,6)) and integer counters pass through Number.
-import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
+import { type Pool } from 'pg';
 import type { Logger } from 'pino';
-import {
-  createPublicClient,
-  defineChain,
-  erc20Abi,
-  http,
-  type Address,
-  type PublicClient,
-} from 'viem';
+import { erc20Abi, type Address, type PublicClient } from 'viem';
 
 import type { Config } from '../config.ts';
+import { chunked } from '../chunk.ts';
+import { queryWithRetry as query } from '../db.ts';
 import { createSharedWritePacer } from '../pacing.ts';
-import type { DirtyStore, DirtyRow } from '../ingest/dirty.ts';
-import type { GraphReader, VerseRow } from '../ingest/graph.ts';
+import { createOutrunClient } from '../rpc.ts';
+import { dirtyRefKey, requeueDirty, type DirtyStore, type DirtyRow } from '../ingest/dirty.ts';
+import { requestSignal, type GraphReader, type VerseRow } from '../ingest/graph.ts';
 import type { WatermarkStore } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf, isAbortError } from '../redact.ts';
@@ -37,8 +33,12 @@ export const STRUCTURE_LOOKBACK_SECONDS = 600n;
 /** Spec §8.3: batches of 200–1000 rows, sorted by verse_id for lock order. */
 export const STRUCTURE_BATCH_ROWS = 500;
 
-const DIRTY_TAKE_LIMIT = 500;
-const CANONICAL_MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+/**
+ * Rows per dirty take. A batch size, not the round's work cap: spec §8.2
+ * bounds a round by the write rate, so `drainDirty` keeps taking batches
+ * until the queue drains or its drain budget is spent.
+ */
+const DIRTY_BATCH_ROWS = 500;
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 // ---------------------------------------------------------------------------
@@ -128,19 +128,7 @@ export type ViemStructurePortsOptions = {
 export function createViemStructurePorts(options: ViemStructurePortsOptions): StructureLanePorts {
   const clients = new Map<number, PublicClient>();
   for (const { chainId, rpcUrl } of options.chains) {
-    clients.set(
-      chainId,
-      createPublicClient({
-        chain: defineChain({
-          id: chainId,
-          name: `outrun-${chainId}`,
-          nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
-          rpcUrls: { default: { http: [rpcUrl] } },
-          contracts: { multicall3: { address: CANONICAL_MULTICALL3 } },
-        }),
-        transport: http(rpcUrl),
-      }),
-    );
+    clients.set(chainId, createOutrunClient(chainId, rpcUrl));
   }
   const clientFor = (chainId: number): PublicClient => {
     const client = clients.get(chainId);
@@ -258,23 +246,59 @@ export type StructureLaneDeps = {
   writeRate?: number;
   /** Override the 500-row processing batch (tests). */
   batchSize?: number;
+  /**
+   * Wall-clock budget for draining dirty(structure) this round (the worker
+   * passes half the lane period). Absent or 0 keeps the single-batch
+   * behaviour for callers that are not the timed lane (the /recompute path).
+   */
+  drainBudgetMs?: number;
+  /**
+   * Run the threshold sync (read the live thresholds and apply any change).
+   * The /recompute request path sets false: it recomputes one verse's
+   * structural columns but does not publish threshold-derived progress, so no
+   * marker/batch snapshot can race the timed lane's batch. The timed lane is
+   * the sole progress publisher.
+   */
+  applyThresholdChanges?: boolean;
+  /**
+   * The worker's shutdown signal. Once it aborts the round leaves at its next
+   * loop boundary, before writing anything more; absent for callers that are
+   * not the timed lane (the /recompute request path).
+   */
+  signal?: AbortSignal;
 };
 
-export type StructureLaneResult = { scanned: number; written: number };
+/** A chain whose indexer failed the round-start readiness probe. */
+export type NotReadyChain = { chainId: number; reason: string };
 
-/** Minimal readiness probe: fails when the deployed indexer lacks the field. */
+export type StructureLaneResult = {
+  scanned: number;
+  written: number;
+  /** Present only when a chain is not ready: that chain was skipped this round
+   *  (no threshold sync, no dirty re-read, no scan); the others still ran, so
+   *  `scanned`/`written` may be non-zero. */
+  notReady?: NotReadyChain[];
+};
+
+/** Minimal readiness probe: fails when the deployed indexer lacks either field it
+ *  reads (lastActivityAt is the walk cursor; totalLeveragedDebt feeds the genesis
+ *  market cap, so an older indexer must stop the lanes, not be queried without it). */
 const READINESS_QUERY = `query IndexerReadiness {
-  verses(first: 1, orderBy: lastActivityAt, orderDirection: desc) { lastActivityAt }
+  verses(first: 1, orderBy: lastActivityAt, orderDirection: desc) { lastActivityAt totalLeveragedDebt }
 }`;
 
 /**
  * The indexer readiness probe, exported so the worker's startup self-check
  * applies exactly the same rule as the lane (the lane re-checks at round start;
  * the worker uses this to refuse to write at all until the indexer is ready).
+ * `signal` is the caller's shutdown: it cuts a probe in flight short, and the
+ * probe then rejects with the abort itself — never an "unready" verdict about
+ * the indexer, which the lane would otherwise carry through a shutdown.
  */
 export async function probeIndexerReadiness(
   endpoint: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   let response: Response;
   try {
@@ -282,15 +306,17 @@ export async function probeIndexerReadiness(
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ query: READINESS_QUERY }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: requestSignal(timeoutMs, signal),
     });
   } catch (cause) {
+    if (signal?.aborted) throw cause;
     return `probe request failed: ${errorMessage(cause)}`;
   }
   let body: { data?: { verses?: { lastActivityAt?: string }[] }; errors?: { message: string }[] };
   try {
     body = (await response.json()) as typeof body;
   } catch (cause) {
+    if (signal?.aborted) throw cause;
     if (isAbortError(cause)) {
       return `probe timed out after ${timeoutMs}ms (HTTP ${response.status})`;
     }
@@ -298,7 +324,7 @@ export async function probeIndexerReadiness(
   }
   if (!response.ok) return `probe answered HTTP ${response.status}`;
   if (body.errors !== undefined && body.errors.length > 0) {
-    return `indexer lacks lastActivityAt: ${body.errors.map((e) => e.message).join('; ')}`;
+    return `indexer lacks lastActivityAt/totalLeveragedDebt: ${body.errors.map((e) => e.message).join('; ')}`;
   }
   const top = body.data?.verses?.[0];
   if (top !== undefined) {
@@ -315,27 +341,6 @@ function errorMessage(error: unknown): string {
   return errorMessageOf(error);
 }
 
-/** Spec §8.3: retry a deadlock (40P01) exactly once. */
-async function query<Row extends QueryResultRow>(
-  pool: Pool,
-  sql: string,
-  params: readonly unknown[],
-): Promise<QueryResult<Row>> {
-  try {
-    return await pool.query<Row>(sql, params as unknown[]);
-  } catch (error) {
-    if (error instanceof DatabaseError && error.code === '40P01') {
-      return await pool.query<Row>(sql, params as unknown[]);
-    }
-    throw error;
-  }
-}
-
-function* chunked<T>(items: readonly T[], size: number): Generator<T[]> {
-  for (let offset = 0; offset < items.length; offset += size) {
-    yield items.slice(offset, offset + size);
-  }
-}
 
 function byVerseId(a: VerseRow, b: VerseRow): number {
   return a.verseId < b.verseId ? -1 : a.verseId > b.verseId ? 1 : 0;
@@ -364,6 +369,9 @@ type RoundContext = {
   thresholds: Map<number, Map<string, bigint | null>>;
   /** chainId -> last_activity_ts at round start (omni_as_of source). */
   syncTs: Map<number, bigint>;
+  /** Chains whose indexer failed the round-start probe: every per-chain step
+   *  (threshold sync, dirty re-read, change scan) skips them this round. */
+  notReady: ReadonlySet<number>;
   /** uAsset address -> `raise_asset` symbol (the stored column's domain). */
   raiseAssetOf: RaiseAssetResolver;
   pacer: { pace(rows: number): Promise<void> };
@@ -378,19 +386,23 @@ type VerseOutcome = { verseId: bigint; error: string | null };
 // which also makes replaying a row a no-op (idempotent restart mid tie group).
 // Verse-level identity (raise_asset/flash_genesis/landed_chain_ids) and the
 // verse-level size live in verse_totals and are written by UPSERT_TOTALS_SQL.
+// leverage_debt is the borrowed principal behind the leveraged leg (only the genesis
+// market cap reads it); every write carries it, so the column is NULL only on rows
+// that predate migration 009 until their queued re-read lands.
 const UPSERT_VERSE_SQL = `
   INSERT INTO verse_metrics (
     verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
+    genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
     progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
     $1::numeric, $2, $3, to_timestamp($4::double precision),
-    $5::numeric, $6::numeric, $7::numeric, $8, $9::numeric,
+    $5::numeric, $6::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
     $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO UPDATE SET
     stage = EXCLUDED.stage,
     genesis_raised = EXCLUDED.genesis_raised,
     leverage_interest = EXCLUDED.leverage_interest,
+    leverage_debt = EXCLUDED.leverage_debt,
     preorder_raised = EXCLUDED.preorder_raised,
     local_holders = EXCLUDED.local_holders,
     local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
@@ -418,10 +430,11 @@ const UPSERT_TOTALS_SQL = `
 // Verse-level omni write: the readable-chain aggregates, always published
 // (口径裁定 F-007 — never null, never a kept stale value). `complete` is the
 // informational "every landed chain was readable" bit that drives the
-// reconcile omni queue. omni_supply keeps its own independent completeness
-// rule (see writeVerse): the COALESCE holds the last complete sum while any
-// supply input is missing. Inserts from the existing totals row (created by
-// UPSERT_TOTALS_SQL above), so it never fabricates identity values.
+// reconcile omni queue. omni_supply follows the same readable-chain rule; the
+// COALESCE only matters when no landed chain's supply is readable at all —
+// then there is no sum to publish and the stored one survives. Inserts from
+// the existing totals row (created by UPSERT_TOTALS_SQL above), so it never
+// fabricates identity values.
 const OMNI_WRITE_SQL = `
   INSERT INTO verse_totals (
     verse_id, raise_asset, omni_raised, omni_holders, omni_supply, omni_complete, omni_as_of, updated_at)
@@ -436,25 +449,34 @@ const OMNI_WRITE_SQL = `
     omni_as_of = EXCLUDED.omni_as_of,
     updated_at = now()`;
 
-// Threshold-change batch path (spec §8.1: one of the 9 combos changed ->
-// refresh progress for all rows of that (chain, asset)). The modulo form keeps
-// the integer division exact in Postgres numeric and matches derive's
-// truncation at 6 decimals: floor(g * 100 * 10^6 / t) / 10^6.
-const PROGRESS_BATCH_SQL = `
+// Threshold-change refresh (spec §8.1: one of the 9 combos changed -> refresh
+// progress for all rows of that (chain, asset)). Spec §8.3 bounds each write
+// batch at 200–1000 rows, so the combo is paged by verse_id and each page is
+// one short statement instead of one unbounded UPDATE that cannot fit the 5 s
+// pool statement_timeout. The modulo form keeps the integer division exact in
+// Postgres numeric and matches derive's truncation at 6 decimals:
+// floor(g * 100 * 10^6 / t) / 10^6.
+const THRESHOLD_BATCH_ROWS = 1_000;
+
+const PROGRESS_BATCH_IDS_SQL = `
+  SELECT m.verse_id
+  FROM verse_metrics m
+  JOIN verse_totals t ON t.verse_id = m.verse_id
+  WHERE m.chain_id = $1 AND t.raise_asset = $2 AND m.verse_id > $3::numeric
+  ORDER BY m.verse_id
+  LIMIT $4`;
+
+const PROGRESS_BATCH_WRITE_SQL = `
   UPDATE verse_metrics m
-  SET progress_sort = q.progress, updated_at = now()
-  FROM (
-    SELECT verse_id,
-           CASE WHEN $3::numeric <= 0 THEN NULL
-                ELSE trunc(
-                  ((g * 100000000 - (g * 100000000) % $3::numeric) / $3::numeric) / 1000000, 6)
-           END AS progress
-    FROM (SELECT m.verse_id, GREATEST(m.genesis_raised, m.leverage_interest) AS g
-          FROM verse_metrics m
-          JOIN verse_totals t ON t.verse_id = m.verse_id
-          WHERE m.chain_id = $1 AND t.raise_asset = $2) legs
-  ) q
-  WHERE m.verse_id = q.verse_id AND m.chain_id = $1`;
+  SET progress_sort = CASE
+        WHEN $3::numeric <= 0 THEN NULL
+        ELSE trunc(
+          ((GREATEST(m.genesis_raised, m.leverage_interest) * 100000000
+            - (GREATEST(m.genesis_raised, m.leverage_interest) * 100000000) % $3::numeric)
+           / $3::numeric) / 1000000, 6)
+      END,
+      updated_at = now()
+  WHERE m.chain_id = $1 AND m.verse_id = ANY($2::numeric[])`;
 
 async function writeVerse(
   ctx: RoundContext,
@@ -467,6 +489,7 @@ async function writeVerse(
   const legs: FundraisingLegs = {
     normal: verse.genesisRaised,
     leverage: verse.leverageInterest,
+    leverageDebt: verse.leveragedDebt,
     preorder: verse.preorderRaised,
   };
   const size = sizeOf(legs);
@@ -528,25 +551,20 @@ async function writeVerse(
     }
   }
 
-  // omni_supply runs on its own completeness rule, independent of the holder
-  // read below: supply is a post-lock quantity (the read happens at the locked
-  // transition), so a genesis-stage verse has none by design and a missing
-  // supply must not withhold omni_raised/omni_holders. The sum publishes only
-  // when every landed chain's stored supply is known; a missing input keeps
-  // the last complete sum (OMNI_WRITE_SQL's COALESCE), never a partial one.
+  // omni_supply is the same readable-chain sum as omni_raised/omni_holders
+  // below: every landed chain with a stored supply contributes it (0 on a
+  // chain that has not locked yet — the memecoin exists from registration,
+  // so the read is not stage-bound), a chain without one contributes nothing.
+  // With no readable supply at all there is nothing to publish and
+  // OMNI_WRITE_SQL's COALESCE keeps the stored sum.
   const supply = supplies.get(verse.verseId.toString());
   const ownSupply = supply ?? (prior?.local_supply != null ? BigInt(prior.local_supply) : null);
   let supplySum: bigint | null = ownSupply;
-  if (supplySum !== null) {
-    for (const chain of landedChains) {
-      if (chain === chainId) continue;
-      const sibling = siblingByChain.get(chain);
-      if (sibling === undefined || sibling.local_supply === null) {
-        supplySum = null;
-        break;
-      }
-      supplySum += BigInt(sibling.local_supply);
-    }
+  for (const chain of landedChains) {
+    if (chain === chainId) continue;
+    const sibling = siblingByChain.get(chain);
+    if (sibling === undefined || sibling.local_supply === null) continue;
+    supplySum = (supplySum ?? 0n) + BigInt(sibling.local_supply);
   }
 
   // 口径裁定 (F-007): the omni aggregates are always the sum over the
@@ -589,6 +607,7 @@ async function writeVerse(
     progress === null ? null : progress.toFixed(6),
     verse.endTime.toString(),
     verse.unlockTime.toString(),
+    verse.leveragedDebt.toString(),
   ]);
   // Identity + verse-level size: one row per verse, independent of chain count.
   await query(ctx.deps.pool, UPSERT_TOTALS_SQL, [
@@ -608,14 +627,20 @@ async function writeVerse(
     complete,
   ]);
 
-  await ctx.deps.dirty.enqueueDirty(chainId, verse.verseId, 'price');
-  // First sight also requests the treasury snapshot: treasury balances are
-  // event-driven and otherwise only backfill/reconcile would ever read them,
-  // so a verse registered after launch would keep an empty snapshot forever.
-  // The treasury lane resolves the governor first, so an unsettled verse costs
-  // one Graph lookup, not seven balance calls (spec §16).
-  if (prior === undefined) {
-    await ctx.deps.dirty.enqueueDirty(chainId, verse.verseId, 'treasury');
+  await requeueDirty(ctx.deps.dirty, chainId, verse.verseId, 'price');
+  // Treasury balances are event-driven (spec §8.1/§16): read them on first
+  // sight AND when the verse enters its settled stages, because a verse is
+  // first inserted while still in genesis (no governor exists yet, so that read
+  // writes the empty/NULL placeholder) and the governor only appears at
+  // settlement. ChangeStage updates lastActivityAt, so this row is rescanned
+  // exactly when the transition is indexed. Waiting for reconcile would leave
+  // a settled verse out of the treasury sort for up to a full coverage cycle.
+  const justSealed =
+    prior !== undefined &&
+    prior.stage !== verse.stage &&
+    (verse.stage === 'locked' || verse.stage === 'unlocked');
+  if (prior === undefined || justSealed) {
+    await requeueDirty(ctx.deps.dirty, chainId, verse.verseId, 'treasury');
   }
 }
 
@@ -654,12 +679,15 @@ async function processVerses(
     }
   }
 
-  // One supply multicall per chain per call: locked/unlocked rows plus retries
-  // of rows whose supply never landed. A row first seen at `unlocked` (rebuild
-  // or a worker outage spanning the lock transition) needs the read too, or it
-  // stays null and drops out of the market-cap ranking.
+  // One supply multicall per chain per call, for every row that has no stored
+  // supply yet or just changed stage. The read is not stage-bound: the memecoin
+  // exists from registration (totalSupply is 0 until the chain locks, plus
+  // whatever OFT moved in), so a first-sight genesis row reads it like a
+  // locked one, and a failed read leaves the row without a supply for the next
+  // reprocess to retry. A row first seen at `unlocked` (rebuild or a worker
+  // outage spanning the lock transition) gets the read too, or it stays null
+  // and drops out of the market-cap ranking.
   const needSupply = verses.filter((verse) => {
-    if (verse.stage !== 'locked' && verse.stage !== 'unlocked') return false;
     const prior = existing.get(verse.verseId.toString());
     return prior === undefined || prior.stage !== verse.stage || prior.local_supply === null;
   });
@@ -674,6 +702,7 @@ async function processVerses(
         if (supply !== null) supplies.set(id, supply);
       }
     } catch (error) {
+      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       ctx.log.warn(
         { chainId, error: errorMessage(error) },
         'totalSupply multicall failed; local_supply stays null this round',
@@ -695,6 +724,7 @@ async function processVerses(
       );
       outcomes.push({ verseId: verse.verseId, error: null });
     } catch (error) {
+      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       outcomes.push({ verseId: verse.verseId, error: errorMessage(error) });
     }
   }
@@ -714,15 +744,30 @@ async function syncThresholds(ctx: RoundContext): Promise<void> {
   );
 
   for (const chainId of ctx.deps.config.chains) {
+    // Thresholds come from the launcher over RPC, but the batch update they
+    // drive writes this chain's rows: leave the chain alone while its indexer
+    // is unready, like every other per-chain step.
+    if (ctx.notReady.has(chainId)) continue;
+    ctx.deps.signal?.throwIfAborted();
     let observedByAddress: Map<string, bigint | null>;
     try {
       observedByAddress = await ctx.deps.ports.readThresholds(chainId);
     } catch (error) {
+      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       ctx.log.warn(
         { chainId, error: errorMessage(error) },
         'threshold multicall failed; threshold_state untouched, verse progress keeps old values',
       );
-      ctx.thresholds.set(chainId, new Map());
+      // The marker is the last applied value for this chain. Reusing it keeps
+      // this round's scan/drain consistent with the rows already on disk; the
+      // next successful read applies any real change.
+      const applied = new Map<string, bigint>();
+      const prefix = `${chainId}:`;
+      for (const [key, storedValue] of stored) {
+        if (!key.startsWith(prefix) || storedValue === null) continue;
+        applied.set(key.slice(prefix.length), BigInt(storedValue));
+      }
+      ctx.thresholds.set(chainId, applied);
       continue;
     }
     // The RPC port keys by uAsset address (what the contract call takes); the
@@ -737,24 +782,94 @@ async function syncThresholds(ctx: RoundContext): Promise<void> {
     for (const [asset, value] of observed) {
       if (value === null) continue; // combo read failed — no change conclusion
       if (stored.get(`${chainId}:${asset}`) === value.toString()) continue;
-      await query(
-        pool,
-        `INSERT INTO threshold_state (chain_id, u_asset, min_total_fund, observed_at)
-         VALUES ($1, $2, $3::numeric, now())
-         ON CONFLICT (chain_id, u_asset)
-         DO UPDATE SET min_total_fund = EXCLUDED.min_total_fund, observed_at = now()`,
-        [chainId, asset, value.toString()],
-      );
-      const batch = await query(pool, PROGRESS_BATCH_SQL, [chainId, asset, value.toString()]);
-      if (batch.rowCount !== null && batch.rowCount > 0) await ctx.pacer.pace(batch.rowCount);
+      try {
+        // Pending: the marker is absent while the rows are rewritten, so a
+        // failure or crash — or an owner reverting the threshold — always makes
+        // the next round retry instead of trusting a stale "synced" value.
+        await query(
+          pool,
+          'DELETE FROM threshold_state WHERE chain_id = $1 AND u_asset = $2',
+          [chainId, asset],
+        );
+        let cursor = '-1';
+        for (;;) {
+          ctx.deps.signal?.throwIfAborted();
+          const page = await query<{ verse_id: string }>(pool, PROGRESS_BATCH_IDS_SQL, [
+            chainId,
+            asset,
+            cursor,
+            THRESHOLD_BATCH_ROWS,
+          ]);
+          if (page.rows.length === 0) break;
+          const ids = page.rows.map((row) => row.verse_id);
+          // Pace before the write: charging a whole page after it would let the
+          // statement burst past spec §12's shared write budget.
+          await ctx.pacer.pace(ids.length);
+          await query(pool, PROGRESS_BATCH_WRITE_SQL, [chainId, ids, value.toString()]);
+          cursor = ids[ids.length - 1]!;
+        }
+        await query(
+          pool,
+          `INSERT INTO threshold_state (chain_id, u_asset, min_total_fund, observed_at)
+           VALUES ($1, $2, $3::numeric, now())
+           ON CONFLICT (chain_id, u_asset)
+           DO UPDATE SET min_total_fund = EXCLUDED.min_total_fund, observed_at = now()`,
+          [chainId, asset, value.toString()],
+        );
+      } catch (error) {
+        if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+        // Leave this combo unsynced for the next round. One combo's DB failure
+        // must not skip the other combos, the dirty drain, or the scan.
+        ctx.log.error(
+          { chainId, asset, error: errorMessage(error) },
+          'threshold change batch failed; threshold_state left unsynced for retry',
+        );
+      }
     }
   }
 }
 
-/** dirty(structure) drain: reprocess by id, clear on success, report failure. */
+/**
+ * dirty(structure) drain: take batches until the queue drains or the round's
+ * drain budget is spent, settling each batch before the next take (takeDirty
+ * does not claim rows, so an unsettled row would come back in the next batch).
+ * Rows this round already attempted are filtered out: their backoff can elapse
+ * mid-drain and re-taking them would spend a second attempt on the same
+ * evidence — they stay queued for the next round instead.
+ */
 async function drainDirty(ctx: RoundContext): Promise<number> {
-  const rows = await ctx.deps.dirty.takeDirty('structure', DIRTY_TAKE_LIMIT);
-  if (rows.length === 0) return 0;
+  const budgetMs = ctx.deps.drainBudgetMs ?? 0;
+  const startedAt = Date.now();
+  const attempted = new Set<string>();
+  let written = 0;
+  for (;;) {
+    ctx.deps.signal?.throwIfAborted();
+    // Ask for the rows this round can serve: an unready chain's backlog must
+    // not fill the take window and starve the ready chains behind it.
+    const taken = await ctx.deps.dirty.takeDirty(
+      'structure',
+      DIRTY_BATCH_ROWS,
+      ctx.notReady.size > 0 ? { excludeChainIds: [...ctx.notReady] } : undefined,
+    );
+    const rows = taken.filter((row) => !attempted.has(dirtyRefKey(row)));
+    if (rows.length === 0) break;
+    const batch = await drainDirtyBatch(ctx, rows);
+    written += batch.written;
+    for (const row of batch.failed) attempted.add(dirtyRefKey(row));
+    // Taken but not attempted (unready chain): re-reading a take that skips the
+    // round must not spin on the same rows until the drain budget runs out.
+    for (const row of batch.skipped) attempted.add(dirtyRefKey(row));
+    if (rows.length < DIRTY_BATCH_ROWS) break;
+    if (Date.now() - startedAt >= budgetMs) break;
+  }
+  return written;
+}
+
+/** One dirty(structure) batch: reprocess by id, clear on success, report failure. */
+async function drainDirtyBatch(
+  ctx: RoundContext,
+  rows: readonly DirtyRow[],
+): Promise<{ written: number; failed: DirtyRow[]; skipped: DirtyRow[] }> {
   const byChain = new Map<number, DirtyRow[]>();
   for (const row of rows) {
     const list = byChain.get(row.chainId) ?? [];
@@ -762,19 +877,30 @@ async function drainDirty(ctx: RoundContext): Promise<number> {
     byChain.set(row.chainId, list);
   }
   let written = 0;
+  const failed: DirtyRow[] = [];
+  const skipped: DirtyRow[] = [];
   for (const [chainId, group] of byChain) {
+    // An unready chain cannot answer the by-id read: leave its rows due for the
+    // next round instead of failing them toward the retry cap.
+    if (ctx.notReady.has(chainId)) {
+      skipped.push(...group);
+      continue;
+    }
     let verses: VerseRow[];
     try {
       verses = (
         await ctx.deps.reader.fetchVersesByIds(
           chainId,
           group.map((row) => row.verseId),
+          ctx.deps.signal,
         )
       ).verses;
     } catch (error) {
+      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       const message = errorMessage(error);
       ctx.log.error({ chainId, error: message }, 'dirty(structure) re-read failed');
       await ctx.deps.dirty.markDirtyFailed(group, message);
+      failed.push(...group);
       continue;
     }
     const sorted = [...verses].sort(byVerseId);
@@ -785,25 +911,39 @@ async function drainDirty(ctx: RoundContext): Promise<number> {
         outcome,
       ]),
     );
+    // One statement per settlement class instead of one per row: the store
+    // batches the VALUES list, and the drain budget pays for every trip.
+    const settled: DirtyRow[] = [];
+    const failedByMessage = new Map<string, DirtyRow[]>();
+    const pushFailed = (message: string, row: DirtyRow): void => {
+      const existing = failedByMessage.get(message);
+      if (existing === undefined) failedByMessage.set(message, [row]);
+      else existing.push(row);
+    };
     for (const row of group) {
       const outcome = outcomes.get(row.verseId.toString());
       if (outcome === undefined) {
-        await ctx.deps.dirty.markDirtyFailed([row], 'verse missing from subgraph');
+        pushFailed('verse missing from subgraph', row);
         continue;
       }
       if (outcome.error === null) {
-        await ctx.deps.dirty.clearDirty([row]);
+        settled.push(row);
         written += 1;
       } else {
         ctx.log.error(
           { chainId, verseId: row.verseId.toString(), error: outcome.error },
           'dirty(structure) reprocess failed',
         );
-        await ctx.deps.dirty.markDirtyFailed([row], outcome.error);
+        pushFailed(outcome.error, row);
       }
     }
+    if (settled.length > 0) await ctx.deps.dirty.clearDirty(settled);
+    for (const [message, rows] of failedByMessage) {
+      await ctx.deps.dirty.markDirtyFailed(rows, message);
+      failed.push(...rows);
+    }
   }
-  return written;
+  return { written, failed, skipped };
 }
 
 async function scanChain(
@@ -829,7 +969,9 @@ async function scanChain(
   const batchSize = ctx.deps.batchSize ?? STRUCTURE_BATCH_ROWS;
   let scanned = 0;
   let written = 0;
-  for await (const page of ctx.deps.reader.fetchChangedVerses(chainId, since, '')) {
+  const walk = ctx.deps.reader.fetchChangedVerses(chainId, since, '', undefined, ctx.deps.signal);
+  for await (const page of walk) {
+    ctx.deps.signal?.throwIfAborted();
     if (page.verses.length === 0) continue;
     // Verse-id order inside the page keeps the lock order consistent; the
     // page itself is already in (lastActivityAt, id) order, so its last row is
@@ -837,6 +979,9 @@ async function scanChain(
     const sorted = [...page.verses].sort(byVerseId);
     const failures: VerseOutcome[] = [];
     for (const chunk of chunked(sorted, batchSize)) {
+      // A page must be whole before its watermark moves: cut short here, the
+      // next round replays the page (writes are idempotent).
+      ctx.deps.signal?.throwIfAborted();
       const outcomes = await processVerses(ctx, chainId, chunk);
       await ctx.pacer.pace(chunk.length);
       for (const outcome of outcomes) {
@@ -861,32 +1006,46 @@ async function scanChain(
 
 /**
  * One structure-lane round: readiness self-check, threshold sync,
- * dirty(structure) drain, then the per-chain change scan. When any chain's
- * indexer is not ready the round writes nothing at all — no rows, no
- * watermark, no threshold_state — and logs the reason for the health task.
+ * dirty(structure) drain, then the per-chain change scan. A chain whose indexer
+ * is not ready is skipped for the whole round — no threshold sync, no
+ * dirty(structure) re-read, no scan — while the other chains proceed, and the
+ * skipped chains come back in `notReady` so the worker keeps them on the lane
+ * as its last error until a ready round. A chain with no data this round is
+ * indistinguishable from one with no changes, which is the lane's normal state;
+ * `omni_as_of` keeps the skipped chain's stored watermark, so the staleness is
+ * published rather than hidden.
  */
 export async function runStructureLane(deps: StructureLaneDeps): Promise<StructureLaneResult> {
   const log = deps.logger ?? defaultLogger;
+  deps.signal?.throwIfAborted();
+  const notReady: NotReadyChain[] = [];
   for (const chainId of deps.config.chains) {
+    deps.signal?.throwIfAborted();
     const endpoint = deps.config.subgraphUrls[chainId];
     const reason =
       endpoint === undefined
         ? 'no subgraph endpoint configured'
-        : await probeIndexerReadiness(endpoint, deps.config.graphRequestTimeoutMs);
+        : await probeIndexerReadiness(
+            endpoint,
+            deps.config.graphRequestTimeoutMs,
+            deps.signal,
+          );
     if (reason !== null) {
       log.error(
         { chainId, indexerNotReady: true, reason },
-        'indexer not ready: structure lane wrote nothing this round',
+        'indexer not ready: structure lane skips this chain this round',
       );
-      return { scanned: 0, written: 0 };
+      notReady.push({ chainId, reason });
     }
   }
+  deps.signal?.throwIfAborted();
 
   const ctx: RoundContext = {
     deps,
     log,
     thresholds: new Map(),
     syncTs: new Map(),
+    notReady: new Set(notReady.map((chain) => chain.chainId)),
     raiseAssetOf: createRaiseAssetResolver(deps.config.treasuryWhitelist),
     pacer: createSharedWritePacer(deps.writeRate ?? deps.config.writeRate),
   };
@@ -897,22 +1056,29 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
   );
   for (const row of syncRows.rows) ctx.syncTs.set(row.chain_id, BigInt(row.last_activity_ts));
 
-  await syncThresholds(ctx);
+  if (deps.applyThresholdChanges !== false) {
+    // A failed threshold read aborts the round before any write: the worker
+    // records the lane error and the next round retries. Per-combo batch
+    // failures are handled inside syncThresholds and do not block drain/scan.
+    await syncThresholds(ctx);
+  }
   let written = await drainDirty(ctx);
   let scanned = 0;
   for (const chainId of deps.config.chains) {
+    if (ctx.notReady.has(chainId)) continue;
     try {
       const result = await scanChain(ctx, chainId);
       scanned += result.scanned;
       written += result.written;
     } catch (error) {
-      // The watermark only advances after a fully processed walk, so the next
-      // round replays this chain from the same bookmark.
+      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      // Each fully written page advances the watermark; a failed page leaves
+      // the bookmark there, so the next round resumes from that page.
       log.error(
         { chainId, error: errorMessage(error) },
-        'structure scan failed for chain; watermark not advanced',
+        'structure scan failed for chain; watermark kept at the last written page',
       );
     }
   }
-  return { scanned, written };
+  return notReady.length > 0 ? { scanned, written, notReady } : { scanned, written };
 }

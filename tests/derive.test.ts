@@ -5,6 +5,7 @@ import {
   marketValueUasset,
   progressOf,
   sizeOf,
+  storedLeverageDebt,
   sumMarketCap,
   type ChainContributionRow,
   type FundraisingLegs,
@@ -15,9 +16,12 @@ const E18 = 10n ** 18n;
 // A realistic 18-decimal leg set: preorder is deliberately the largest leg so any
 // leakage into size / progress fails the assertion loudly; the genesis market cap
 // adds it unscaled, so its expectations below spell out the split explicitly.
+// leverageDebt is the principal borrowed behind the 40 of interest (a 10% rate), a
+// third distinct number so a formula that reads either other leg fails too.
 const legs: FundraisingLegs = {
   normal: 100n * E18,
   leverage: 40n * E18,
+  leverageDebt: 400n * E18,
   preorder: 999n * E18,
 };
 
@@ -29,19 +33,19 @@ describe('sizeOf', () => {
   });
 
   it('returns 0n for all-zero legs', () => {
-    expect(sizeOf({ normal: 0n, leverage: 0n, preorder: 0n })).toBe(0n);
+    expect(sizeOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n })).toBe(0n);
   });
 });
 
 describe('progressOf', () => {
   it('divides max(normal, leverage) — not the sum — by threshold × 100', () => {
     // max(30, 10) / 20 × 100 = 150 (a sum would give 200)
-    const mix: FundraisingLegs = { normal: 30n * E18, leverage: 10n * E18, preorder: 0n };
+    const mix: FundraisingLegs = { normal: 30n * E18, leverage: 10n * E18, leverageDebt: 0n, preorder: 0n };
     expect(progressOf(mix, 20n * E18)).toBe(150);
   });
 
   it('takes the leverage leg when it is the larger one', () => {
-    const mix: FundraisingLegs = { normal: 10n * E18, leverage: 30n * E18, preorder: 0n };
+    const mix: FundraisingLegs = { normal: 10n * E18, leverage: 30n * E18, leverageDebt: 0n, preorder: 0n };
     expect(progressOf(mix, 20n * E18)).toBe(150);
   });
 
@@ -50,7 +54,7 @@ describe('progressOf', () => {
   });
 
   it('returns 0 for zero legs over a positive threshold (real zero, not null)', () => {
-    expect(progressOf({ normal: 0n, leverage: 0n, preorder: 0n }, E18)).toBe(0);
+    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18)).toBe(0);
   });
 
   it('returns null when threshold is 0, negative, or missing', () => {
@@ -61,7 +65,7 @@ describe('progressOf', () => {
 
   it('truncates to the numeric(18,6) persisted precision, integer math first', () => {
     // 1 / 3 × 100 = 33.333333… → truncates at 6 decimals, never through a float sum
-    const one: FundraisingLegs = { normal: 1n, leverage: 0n, preorder: 0n };
+    const one: FundraisingLegs = { normal: 1n, leverage: 0n, leverageDebt: 0n, preorder: 0n };
     expect(progressOf(one, 3n)).toBe(33.333333);
   });
 });
@@ -119,25 +123,65 @@ describe('marketValueUasset', () => {
 });
 
 describe('chainMarketCap', () => {
-  const noPreorder: FundraisingLegs = { normal: 20_000n * E18, leverage: 1_000n * E18, preorder: 0n };
+  // 1,000 of interest borrows 10,000 of principal (a 10% rate).
+  const noPreorder: FundraisingLegs = {
+    normal: 20_000n * E18,
+    leverage: 1_000n * E18,
+    leverageDebt: 10_000n * E18,
+    preorder: 0n,
+  };
 
-  it('genesis chain contributes 0.7 × (normal + leverage) — the pool bootstrap ratio', () => {
-    expect(chainMarketCap('genesis', noPreorder, null)).toBe(14_700n * E18); // 0.7 × 21,000
+  it('genesis chain contributes 0.7 × (normal + leveraged principal) — the pool bootstrap ratio', () => {
+    expect(chainMarketCap('genesis', noPreorder, null)).toBe(21_000n * E18); // 0.7 × 30,000
   });
 
-  it('adds preorder unscaled on top of 0.7 × (normal + leverage)', () => {
+  it('never funds the genesis market cap from the interest the user paid', () => {
+    // The old interest-based formula would have published 0.7 × 21,000 = 14,700.
+    expect(chainMarketCap('genesis', noPreorder, null)).not.toBe(14_700n * E18);
+    // Same debt, ten times the interest: the borrowed principal is what the pool gets.
+    const pricier: FundraisingLegs = { ...noPreorder, leverage: 10_000n * E18 };
+    expect(chainMarketCap('genesis', pricier, null)).toBe(21_000n * E18);
+  });
+
+  it('reproduces the on-chain FDV of a deployed verse (base-sepolia read, 2026-11-29)', () => {
+    // getLeveragedDebtInfo: interest 2e21, debt 2e22 (rate 1e17); normal funds 2e22;
+    // fundBasedAmount 1e5 and a post-lock supply of 2.799e27 → traded FDV 27,990 uAsset.
+    // The pool budget 0.7 × (2e22 + 2e22) = 28,000 uAsset matches it within 0.04%;
+    // funding it from the interest instead gives 0.7 × (2e22 + 2e21) = 15,400.
+    const U = 10n ** 18n;
+    const deployed: FundraisingLegs = {
+      normal: 2n * 10n ** 22n,
+      leverage: 2n * 10n ** 21n,
+      leverageDebt: 2n * 10n ** 22n,
+      preorder: 0n,
+    };
+    const cap = chainMarketCap('genesis', deployed, null);
+    expect(cap).toBe(28_000n * U);
+    expect(Math.abs(Number(cap) / Number(U) - 27_990)).toBeLessThan(12);
+    const interestBased = chainMarketCap('genesis', { ...deployed, leverageDebt: 2n * 10n ** 21n }, null);
+    expect(interestBased).toBe(15_400n * U);
+  });
+
+  it('adds preorder unscaled on top of 0.7 × (normal + leveraged principal)', () => {
     const withPreorder: FundraisingLegs = { ...noPreorder, preorder: 5_000n * E18 };
-    expect(chainMarketCap('genesis', withPreorder, null)).toBe(19_700n * E18); // 14,700 + 5,000
+    expect(chainMarketCap('genesis', withPreorder, null)).toBe(26_000n * E18); // 21,000 + 5,000
   });
 
   it('floors after multiplying by 7, never rounds the ratio first', () => {
-    const tiny: FundraisingLegs = { normal: 3n, leverage: 0n, preorder: 0n };
+    const tiny: FundraisingLegs = { normal: 3n, leverage: 0n, leverageDebt: 0n, preorder: 0n };
     expect(chainMarketCap('genesis', tiny, null)).toBe(2n); // 3 × 7 / 10 = 2.1 → 2
   });
 
   it('adds a preorder-only genesis chain as-is', () => {
-    const preorderOnly: FundraisingLegs = { normal: 0n, leverage: 0n, preorder: 123n };
+    const preorderOnly: FundraisingLegs = { normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 123n };
     expect(chainMarketCap('genesis', preorderOnly, null)).toBe(123n);
+  });
+
+  it('a genesis chain whose leveraged principal is unknown yields null, not an interest stand-in', () => {
+    expect(chainMarketCap('genesis', { ...noPreorder, leverageDebt: null }, null)).toBeNull();
+    // Only genesis reads the debt: the other stages never look at the legs.
+    expect(chainMarketCap('locked', { ...noPreorder, leverageDebt: null }, 7n)).toBe(7n);
+    expect(chainMarketCap('refund', { ...noPreorder, leverageDebt: null }, null)).toBe(0n);
   });
 
   it('locked and unlocked chains contribute their marketValueUasset as-is', () => {
@@ -156,26 +200,49 @@ describe('chainMarketCap', () => {
   });
 });
 
+describe('storedLeverageDebt', () => {
+  it('returns the stored value whenever the row carries one', () => {
+    expect(storedLeverageDebt(400n * E18, 40n * E18)).toBe(400n * E18);
+    expect(storedLeverageDebt(0n, 40n * E18)).toBe(0n);
+  });
+
+  it('resolves an unwritten debt to 0 when nothing was leveraged', () => {
+    expect(storedLeverageDebt(null, 0n)).toBe(0n);
+  });
+
+  it('keeps an unwritten debt unknown when there is leveraged interest', () => {
+    expect(storedLeverageDebt(null, 40n * E18)).toBeNull();
+  });
+});
+
 describe('sumMarketCap', () => {
   const genesisRow: ChainContributionRow = { stage: 'genesis', legs, valueOrNull: null };
   const lockedRow: ChainContributionRow = { stage: 'locked', legs, valueOrNull: 1_234_567_890n };
 
   it('sums a genesis chain and a locked chain correctly', () => {
-    // genesis (140 × 7/10 = 98, plus 999 preorder = 1097 E18) + locked 1234567890
-    expect(sumMarketCap([genesisRow, lockedRow])).toBe(1_097n * E18 + 1_234_567_890n);
+    // genesis ((100 + 400) × 7/10 = 350, plus 999 preorder = 1349 E18) + locked 1234567890
+    expect(sumMarketCap([genesisRow, lockedRow])).toBe(1_349n * E18 + 1_234_567_890n);
   });
 
   it('counts a mixed genesis + locked + refund verse with the refund chain at 0', () => {
     const refundRow: ChainContributionRow = { stage: 'refund', legs, valueOrNull: null };
-    expect(sumMarketCap([genesisRow, lockedRow, refundRow])).toBe(1_097n * E18 + 1_234_567_890n);
+    expect(sumMarketCap([genesisRow, lockedRow, refundRow])).toBe(1_349n * E18 + 1_234_567_890n);
   });
 
   it('skips a chain whose value is missing — the sum stays partial', () => {
     const missing: ChainContributionRow = { stage: 'locked', legs, valueOrNull: null };
-    expect(sumMarketCap([genesisRow, missing])).toBe(1_097n * E18);
+    expect(sumMarketCap([genesisRow, missing])).toBe(1_349n * E18);
     // No readable contribution at all: the empty sum is 0n and the caller skips
     // the write (a locked verse must not publish a fabricated 0).
     expect(sumMarketCap([missing])).toBe(0n);
+    // A genesis chain with an unknown principal is one more unreadable chain.
+    const unknownDebt: ChainContributionRow = {
+      stage: 'genesis',
+      legs: { ...legs, leverageDebt: null },
+      valueOrNull: null,
+    };
+    expect(sumMarketCap([unknownDebt, missing])).toBe(0n);
+    expect(sumMarketCap([unknownDebt, lockedRow])).toBe(1_234_567_890n);
   });
 
   it('returns 0n for an empty row set', () => {

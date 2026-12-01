@@ -11,11 +11,18 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   INDEXER_READINESS_ID,
+  LANE_HEARTBEATS,
+  PRICE_LANE_ID,
+  RECONCILE_LANE_ID,
+  STRUCTURE_LANE_ID,
+  TREASURY_EVENTS_LANE_ID,
+  TREASURY_LANE_ID,
   WORKER_HEARTBEAT_ID,
   health,
   recordIndexerReadiness,
   recordTreasurySummary,
 } from '../src/health.ts';
+import { RECONCILE_LANE_MS } from '../src/lanes/reconcile.ts';
 import { beatHeartbeat } from '../src/ingest/watermark.ts';
 
 const CHAIN_A = 421614;
@@ -55,11 +62,10 @@ async function insertWatermark(pool: Pool, chainId: number, lastActivityTs: bigi
   );
 }
 
-describe('health report', () => {
+describe.skipIf(!databaseUrl)('health report', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
     await runner({
       databaseUrl,
@@ -71,12 +77,10 @@ describe('health report', () => {
   });
 
   beforeEach(async () => {
-    if (!databaseUrl) return;
     await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await pool.end();
   });
 
@@ -149,6 +153,34 @@ describe('health report', () => {
     expect(size?.nullRatio).toBeCloseTo(1, 10);
   });
 
+  it('reports per-chain sort keys whose null ratio exceeds 5%, chain by chain', async () => {
+    // A: 2/20 = 10% null progress_sort, above the threshold. B: 1/20 = exactly 5%, not above.
+    // Every other per-chain key is set on every row, so progress_sort is the only candidate.
+    await insertMarketRows(pool, CHAIN_A, 20, 0);
+    await insertMarketRows(pool, CHAIN_B, 20, 0);
+    await pool.query(
+      `UPDATE verse_metrics
+       SET created_at = now(), ends_at = now() + interval '1 day',
+           unlocks_at = now() + interval '2 days', progress_sort = 0.5`,
+    );
+    await pool.query(
+      `UPDATE verse_metrics SET progress_sort = NULL
+       WHERE chain_id = $1 AND verse_id % 20 IN (1, 2)`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `UPDATE verse_metrics SET progress_sort = NULL
+       WHERE chain_id = $1 AND verse_id % 20 = 1`,
+      [CHAIN_B],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.sortKeyNullRatios).toEqual([
+      { chainId: CHAIN_A, column: 'progress_sort', rows: 20, nulls: 2, nullRatio: 0.1 },
+    ]);
+  });
+
   it('reports heartbeat age and staleness', async () => {
     await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
     await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
@@ -214,6 +246,25 @@ describe('health report', () => {
     expect(report.ok).toBe(true);
   });
 
+  it('counts dirty rows per lane, split at the retry cap', async () => {
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       VALUES ($1, 1, 'price', 0, now()),
+              ($1, 2, 'price', 5, now()),
+              ($1, 3, 'structure', 2, now()),
+              ($1, 4, 'treasury', 5, now())`,
+      [CHAIN_A],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.dirty).toEqual([
+      { lane: 'price', pending: 1, exhausted: 1 },
+      { lane: 'structure', pending: 1, exhausted: 0 },
+      { lane: 'treasury', pending: 0, exhausted: 1 },
+    ]);
+  });
+
   it('reports the treasury lane effective interval, duration, and freshness', async () => {
     await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
     await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
@@ -235,8 +286,22 @@ describe('health report', () => {
       measuredCycleSeconds: null,
       budgetPerSecond: null,
       cursor: null,
+      priceSnapshotAgeSeconds: null,
     });
     expect(report.treasury.freshnessSeconds).toBeLessThan(60);
+  });
+
+  it('reports the age of the price snapshot the treasury pass valued with', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    await recordTreasurySummary(pool, { unpricedAssets: {}, priceSnapshotAgeSeconds: 600 });
+
+    const report = await health({ pool, config });
+
+    expect(report.treasury.priceSnapshotAgeSeconds).toBe(600);
   });
 
   it('reports the treasury rolling cycle, budget, and cursor', async () => {
@@ -262,6 +327,27 @@ describe('health report', () => {
     });
   });
 
+  it('reports the treasury event feed error chains from its note', async () => {
+    await beatHeartbeat(pool, {
+      id: TREASURY_EVENTS_LANE_ID,
+      note: JSON.stringify({
+        epoch: 1,
+        cursor: {},
+        errorChains: [CHAIN_B, CHAIN_B, CHAIN_C],
+        checkedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    });
+
+    const report = await health({ pool, config });
+
+    // The lane already de-duplicates, but health must not duplicate either.
+    expect(report.treasuryEvents).toMatchObject({
+      errorChains: [CHAIN_B, CHAIN_C],
+      checkedAt: '2026-01-01T00:00:00.000Z',
+    });
+    expect(report.treasuryEvents.ageSeconds).toBeLessThan(60);
+  });
+
   it('reports an unknown readiness when no worker ever recorded one', async () => {
     const report = await health({ pool, config });
     expect(report.indexer).toMatchObject({ ready: null, reason: null });
@@ -273,6 +359,7 @@ describe('health report', () => {
       measuredCycleSeconds: null,
       budgetPerSecond: null,
       cursor: null,
+      priceSnapshotAgeSeconds: null,
     });
     expect(report.heartbeat.stale).toBe(true);
     expect(report.ok).toBe(false);
@@ -281,5 +368,230 @@ describe('health report', () => {
       'SELECT count(*)::text AS rows FROM service_heartbeat',
     );
     expect(rows.rows[0]?.rows).toBe('0');
+  });
+
+  it('reports per-lane heartbeats and flips ok when a lane reports a last round error', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // Structure is fresh, so only its lastError can flip ok in this case.
+    await pool.query(
+      `INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now(), $2)`,
+      [
+        STRUCTURE_LANE_ID,
+        JSON.stringify({ intervalMs: 300_000, runs: 4, skipped: 1, lastError: 'graph down' }),
+      ],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.map((lane) => lane.lane)).toEqual([
+      'structure',
+      'price',
+      'rollup',
+      'treasury',
+      'reconcile',
+    ]);
+    expect(report.lanes.find((lane) => lane.lane === 'structure')).toMatchObject({
+      stale: false,
+      lastError: 'graph down',
+      intervalMs: 300_000,
+      runs: 4,
+      skipped: 1,
+    });
+    // No other lane is stale or failed: the lastError alone flips the verdict.
+    expect(report.lanes.find((lane) => lane.lane === 'price')).toMatchObject({
+      beatAt: null,
+      stale: false,
+      lastError: null,
+    });
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when a lane stops beating', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // Price's last round succeeded, but its beat is older than 2x its cadence.
+    await pool.query(
+      `INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now() - interval '30 minutes', $2)`,
+      [PRICE_LANE_ID, JSON.stringify({ intervalMs: 600_000, runs: 1, skipped: 0, lastError: null })],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'structure')).toMatchObject({
+      beatAt: null,
+      stale: false,
+    });
+    expect(report.lanes.find((lane) => lane.lane === 'price')).toMatchObject({
+      stale: true,
+      lastError: null,
+      intervalMs: 600_000,
+    });
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when the treasury event feed reports failed chains', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    await beatHeartbeat(pool, {
+      id: TREASURY_EVENTS_LANE_ID,
+      note: JSON.stringify({ errorChains: [CHAIN_B], checkedAt: '2026-01-01T00:00:00.000Z' }),
+    });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'treasury')?.lastError).toContain(
+      'treasury event feed failed',
+    );
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when the treasury event feed stops polling', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // The note is readable but two hours old: the poll stopped without writing
+    // an error (the early-exit paths in the treasury lane).
+    await pool.query(
+      `INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now() - interval '2 hours', $2)`,
+      [
+        TREASURY_EVENTS_LANE_ID,
+        JSON.stringify({ errorChains: [], checkedAt: '2026-01-01T00:00:00.000Z' }),
+      ],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'treasury')?.lastError).toContain(
+      'has not polled',
+    );
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when the reconcile round is partial', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    await beatHeartbeat(pool, {
+      id: RECONCILE_LANE_ID,
+      note: JSON.stringify({ generatedAt: new Date().toISOString(), partial: true, errors: 2 }),
+    });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'reconcile')?.lastError).toContain(
+      'reconcile partial',
+    );
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when a generic lane heartbeat note is corrupt', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // A beat that cannot be read is not a clean round: corruption must not read
+    // as "no error" just because the default note has lastError null.
+    await beatHeartbeat(pool, { id: PRICE_LANE_ID, note: 'not json' });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'price')).toMatchObject({
+      stale: false,
+      lastError: 'lane heartbeat note is corrupt',
+    });
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when the treasury summary note is corrupt', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // Valid JSON of the wrong shape is corruption too (same rule as the
+    // reconcile note): the unpriced tally must not read as a clean zero.
+    await beatHeartbeat(pool, { id: TREASURY_LANE_ID, note: '[]' });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'treasury')?.lastError).toBe(
+      'treasury summary note is corrupt',
+    );
+    expect(report.ok).toBe(false);
+  });
+
+  it('flips ok when the treasury event feed note is corrupt', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // Unreadable JSON: the feed's error chains are unknown, not "none failed".
+    await beatHeartbeat(pool, { id: TREASURY_EVENTS_LANE_ID, note: '{' });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'treasury')?.lastError).toBe(
+      'treasury event feed note is corrupt',
+    );
+    expect(report.ok).toBe(false);
+  });
+
+  it('uses the reconcile lane’s 24h cadence for staleness', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    // 60h is past 2x the 24h cadence: a real reconcile stall must flip ok.
+    await pool.query(
+      `INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now() - interval '60 hours', '{}')`,
+      [RECONCILE_LANE_ID],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'reconcile')).toMatchObject({
+      intervalMs: 24 * 60 * 60_000,
+      stale: true,
+    });
+    expect(report.ok).toBe(false);
+  });
+
+  it('does not treat a lane that never ran as stale', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.every((lane) => lane.beatAt === null && !lane.stale)).toBe(true);
+    expect(report.ok).toBe(true);
+  });
+});
+
+// A constants-only check needs no database, so it stays outside the database-gated suite.
+describe('health fallback cadence', () => {
+  it('keeps the health fallback in sync with the reconcile cadence', () => {
+    expect(LANE_HEARTBEATS.find((lane) => lane.lane === 'reconcile')?.fallbackMs).toBe(
+      RECONCILE_LANE_MS,
+    );
   });
 });

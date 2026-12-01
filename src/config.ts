@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 
 import { z } from 'zod';
 
+import { DEFAULT_PRICE_SNAPSHOT_TTL_MS } from './constants.ts';
 import { WHITELIST } from './metrics/treasury-assets.ts';
 
 export type Env = Record<string, string | undefined>;
@@ -109,7 +110,7 @@ const envSchema = z.object({
   // lane request for undici's 300 s default; 15 s matches the site's graph port.
   GRAPH_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
   // Matches the price lane's 10-minute cadence: one feed read per lane tick.
-  PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(600_000),
+  PRICE_SNAPSHOT_TTL_MS: z.coerce.number().int().positive().default(DEFAULT_PRICE_SNAPSHOT_TTL_MS),
   // 300 bps = 3%: a revaluation inside this band keeps the stored row version.
   TREASURY_REVALUE_THRESHOLD_BPS: z.coerce.number().int().min(0).default(300),
   // One full treasury cycle: the rolling pass derives its per-second write

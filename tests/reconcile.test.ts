@@ -10,9 +10,10 @@
 // re-selected forever. The persisted cursor advances every round and wraps,
 // which the rotation test pins down on a small table.
 import { createServer, type Server } from 'node:http';
+import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
-import { pino } from 'pino';
+import { pino, type Logger } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -31,7 +32,9 @@ import {
   DEFAULT_RECONCILE_SAMPLE_SIZE,
   RECONCILE_LANE_ID,
   RECONCILE_LANE_MS,
+  RECONCILE_SAMPLE_HOLD_ROUNDS,
   RECONCILE_STALE_MS,
+  RECONCILE_START_ID,
   ROTATION_SQL,
   SUPPLY_PAGE_SQL,
   reconcileSampleSize,
@@ -150,18 +153,42 @@ function setSupply(ports: FakePorts, chainId: number, verseId: bigint, value: bi
   ports.supplies.set(chainId, byChain);
 }
 
-function createFakeGovernors(grants: Map<string, Address>): {
+function createFakeGovernors(
+  grants: Map<string, Address>,
+  failChains: ReadonlySet<number> = new Set(),
+): {
   governors: TreasuryGovernorReader;
   calls: string[];
+  batches: { chainId: number; verseIds: string[] }[];
 } {
   const calls: string[] = [];
+  const batches: { chainId: number; verseIds: string[] }[] = [];
+  const lookup = (chainId: number, verseId: bigint): Address | null => {
+    const key = `${chainId}:${verseId.toString()}`;
+    calls.push(key);
+    return grants.get(key) ?? null;
+  };
   return {
     calls,
+    batches,
     governors: {
       async resolveGovernor(chainId, verseId) {
-        const key = `${chainId}:${verseId.toString()}`;
-        calls.push(key);
-        return grants.get(key) ?? null;
+        return lookup(chainId, verseId);
+      },
+      async resolveGovernors(chainId, verseIds) {
+        batches.push({ chainId, verseIds: verseIds.map((id) => id.toString()) });
+        if (failChains.has(chainId)) {
+          return {
+            resolved: new Map(verseIds.map((id) => [id.toString(), null])),
+            failed: 1,
+            failure: 'synthetic governor page failure',
+          };
+        }
+        const out = new Map<string, Address | null>();
+        for (const verseId of verseIds) {
+          out.set(verseId.toString(), lookup(chainId, verseId));
+        }
+        return { resolved: out, failed: 0 };
       },
     },
   };
@@ -301,6 +328,8 @@ type VerseSpec = {
   flash?: boolean;
   normal?: bigint;
   leverage?: bigint;
+  /** Leveraged principal; defaults to ten times the interest (a 10% rate). */
+  debt?: bigint;
   preorder?: bigint;
   holders?: number;
   end?: bigint;
@@ -320,6 +349,7 @@ function verse(spec: VerseSpec): VerseRow {
     flashGenesis: spec.flash ?? false,
     genesisRaised: spec.normal ?? 0n,
     leverageInterest: spec.leverage ?? 0n,
+    leveragedDebt: spec.debt ?? (spec.leverage ?? 0n) * 10n,
     preorderRaised: spec.preorder ?? 0n,
     participantCount: spec.holders ?? 0,
     endTime: spec.end ?? ts + 100_000n,
@@ -338,8 +368,12 @@ type InsertOverrides = {
   createdAt?: number;
   normal?: bigint;
   leverage?: bigint;
+  /** Stored leverage_debt; defaults to ten times the leverage, null = a pre-009 row. */
+  debt?: bigint | null;
   preorder?: bigint;
   holders?: number;
+  /** Stored local_supply; defaults to 0 (what the lane writes for a chain with nothing minted),
+   *  null = a row whose supply read never landed. */
   localSupply?: bigint | null;
   size?: bigint;
   progress?: string | null;
@@ -358,11 +392,11 @@ async function insertRow(
   await pool.query(
     `INSERT INTO verse_metrics (
        verse_id, chain_id, stage, created_at,
-       genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
+       genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
        progress_sort, ends_at, unlocks_at
      ) VALUES (
        $1::numeric, $2, $3, to_timestamp($4::double precision),
-       $5::numeric, $6::numeric, $7::numeric, $8, $9::numeric,
+       $5::numeric, $6::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
        $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision)
      )`,
     [
@@ -374,12 +408,13 @@ async function insertRow(
       (overrides.leverage ?? 0n).toString(),
       (overrides.preorder ?? 0n).toString(),
       overrides.holders ?? 0,
-      overrides.localSupply === undefined || overrides.localSupply === null
-        ? null
-        : overrides.localSupply.toString(),
+      overrides.localSupply === null ? null : (overrides.localSupply ?? 0n).toString(),
       overrides.progress ?? null,
       (overrides.endsAt ?? 1_700_100_000).toString(),
       (overrides.unlocksAt ?? 1_700_200_000).toString(),
+      overrides.debt === null
+        ? null
+        : (overrides.debt ?? (overrides.leverage ?? 0n) * 10n).toString(),
     ],
   );
   const defaultSize = (overrides.normal ?? 0n) + (overrides.leverage ?? 0n);
@@ -426,6 +461,7 @@ async function insertFromVerse(
     createdAt: Number(graphRow.registeredAtTimestamp),
     normal: graphRow.genesisRaised,
     leverage: graphRow.leverageInterest,
+    debt: graphRow.leveragedDebt,
     preorder: graphRow.preorderRaised,
     holders: graphRow.participantCount,
     size: graphRow.genesisRaised + graphRow.leverageInterest,
@@ -456,6 +492,7 @@ type StoredRow = {
   local_holders: number | null;
   genesis_raised: string;
   leverage_interest: string;
+  leverage_debt: string | null;
   treasury_assets: unknown;
   treasury_usd: string | null;
 };
@@ -469,7 +506,7 @@ async function storedRow(
     `SELECT m.stage, t.size_uasset::text AS size_uasset,
             m.local_supply::text AS local_supply,
             m.local_holders, m.genesis_raised::text AS genesis_raised,
-            m.leverage_interest::text AS leverage_interest,
+            m.leverage_interest::text AS leverage_interest, m.leverage_debt::text AS leverage_debt,
             t.treasury_assets, t.treasury_usd::text AS treasury_usd
      FROM verse_metrics m
      LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
@@ -506,6 +543,7 @@ type ReconcileNote = {
     chainId: number;
     missing: number;
     sampled: number;
+    graphMissing: number;
     rows: number | null;
     coverageDays: number | null;
     dormantCandidates: number;
@@ -516,10 +554,14 @@ type ReconcileNote = {
     errors: number;
     partial: boolean;
     nextSampleVerseId: string;
+    nextSampleHoldRounds: number;
     nextOmniVerseId: string;
   }>;
   mismatches: Array<{ chainId: number; verseId: string; fields: string[]; dormant: boolean }>;
-  cursors: Record<string, { sampleVerseId: string; omniVerseId: string }>;
+  cursors: Record<
+    string,
+    { sampleVerseId: string; omniVerseId: string; sampleHoldRounds: number }
+  >;
 };
 
 async function reconcileNote(pool: Pool): Promise<ReconcileNote | undefined> {
@@ -543,6 +585,10 @@ type WorldOptions = {
   sampleSize?: number;
   omniLimit?: number;
   failChains?: ReadonlySet<number>;
+  /** Chains whose governor batch reports a failed page (partial result path). */
+  failGovernorChains?: ReadonlySet<number>;
+  /** Capture lane error logs (defaults to the silent logger). */
+  logger?: Logger;
   /** Wraps the lane's pool (the assertion pool stays the real one). */
   wrapLanePool?: (pool: Pool) => Pool;
 };
@@ -551,6 +597,7 @@ type World = {
   pool: Pool;
   ports: FakePorts;
   governorCalls: string[];
+  governorBatches: { chainId: number; verseIds: string[] }[];
   fake: FakeReader;
   run: () => Promise<ReconcileResult>;
 };
@@ -568,7 +615,10 @@ async function setupWorld(
   }
   const fake = createFakeReader(rowsByChain, options.failChains ?? new Set());
   const ports = createFakePorts();
-  const { governors, calls } = createFakeGovernors(options.governors ?? new Map());
+  const { governors, calls, batches } = createFakeGovernors(
+    options.governors ?? new Map(),
+    options.failGovernorChains ?? new Set(),
+  );
   const config = loadConfig({
     DATABASE_URL: databaseUrl,
     RECOMPUTE_TOKEN: 'test-token',
@@ -583,23 +633,29 @@ async function setupWorld(
     ports: ports.ports,
     dirty: createDirtyStore(pool),
     governors,
-    logger: silentLogger,
+    logger: options.logger ?? silentLogger,
     ...(options.runIntervalMs === undefined ? {} : { runIntervalMs: options.runIntervalMs }),
     ...(options.sampleSize === undefined ? {} : { sampleSize: options.sampleSize }),
     ...(options.omniLimit === undefined ? {} : { omniLimit: options.omniLimit }),
   };
-  return { pool, ports, governorCalls: calls, fake, run: () => runReconcile(deps) };
+  return {
+    pool,
+    ports,
+    governorCalls: calls,
+    governorBatches: batches,
+    fake,
+    run: () => runReconcile(deps),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('reconcile lane', () => {
+describe.skipIf(!databaseUrl)('reconcile lane', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
     await runner({
       databaseUrl,
@@ -611,12 +667,15 @@ describe('reconcile lane', () => {
   });
 
   beforeEach(async () => {
-    if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    // Same set as the worker and rollup suites: the worker started below also
+    // runs the rollup lane, whose APR failure counter must not outlive a test.
+    await pool.query(
+      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state,
+                dirty, service_heartbeat, rollup_apr_state`,
+    );
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await pool.end();
   });
 
@@ -641,10 +700,13 @@ describe('reconcile lane', () => {
       expect(stored?.stage).toBe('genesis');
       expect(stored?.genesis_raised).toBe((100n * E18).toString());
       expect(stored?.leverage_interest).toBe((40n * E18).toString());
+      // The borrowed principal comes with the first-sight insert (10x the interest here).
+      expect(stored?.leverage_debt).toBe((400n * E18).toString());
       expect(stored?.local_holders).toBe(11);
       // size is genesis + leverage; the preorder leg never leaks in.
       expect(stored?.size_uasset).toBe((140n * E18).toString());
-      // Supply is read by the daily pass (genesis rows have no token yet).
+      // The insert carries no supply: the structure lane reads it (at any stage)
+      // off the dirty(structure) row queued just before the insert.
       expect(stored?.local_supply).toBeNull();
       // The structure lane still owns omni_*; the new row is queued for it.
       expect(await dirtyRows(pool)).toContainEqual({
@@ -716,6 +778,100 @@ describe('reconcile lane', () => {
     }
   });
 
+  it('revives a dead dirty(structure) row when a mismatch is detected', async () => {
+    const graphRow = verse({ chainId: CHAIN_A, verseId: 42n, normal: 10n * E18 });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, { holders: 999 });
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 42, 'structure', 5, now() + interval '1 hour')`,
+        [CHAIN_A],
+      );
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
+
+      const rows = await pool.query<{ attempts: number; due: boolean }>(
+        `SELECT attempts, next_attempt_at <= now() AS due FROM dirty
+         WHERE chain_id = $1 AND verse_id = '42' AND lane = 'structure'`,
+        [CHAIN_A],
+      );
+      expect(rows.rows[0]).toEqual({ attempts: 0, due: true });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('flags a stored NULL leveraged principal (a row predating migration 009) and queues it', async () => {
+    const graphRow = verse({ chainId: CHAIN_A, verseId: 10n, normal: 10n * E18, leverage: 4n * E18 });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, { debt: null });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
+      // The lane never writes the structure column itself; the structure lane's
+      // re-read fills it and the next rotation stops flagging the row.
+      expect((await storedRow(pool, CHAIN_A, 10n))?.leverage_debt).toBeNull();
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '10', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.mismatches).toEqual([
+        { chainId: CHAIN_A, verseId: '10', fields: ['leverage_debt'], dormant: false },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('flags a stored stage that no longer matches the Graph, and only that field', async () => {
+    const graphRow = verse({ chainId: CHAIN_A, verseId: 12n, normal: 10n * E18, stage: 'locked' });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      // The stage-diff arm never fired on this row: it still says genesis.
+      await insertFromVerse(pool, graphRow, { stage: 'genesis' });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
+      // The lane never writes the stage itself: the structure lane's re-read does.
+      expect((await storedRow(pool, CHAIN_A, 12n))?.stage).toBe('genesis');
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '12', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.mismatches).toEqual([
+        { chainId: CHAIN_A, verseId: '12', fields: ['stage'], dormant: false },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('flags a sampled row without a supply, whatever its stage, and queues it for the structure read', async () => {
+    const graphRow = verse({ chainId: CHAIN_A, verseId: 11n, normal: 10n * E18 });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      // A genesis row written before supplies were read at every stage.
+      await insertFromVerse(pool, graphRow, { localSupply: null });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
+      // The lane never writes the supply itself: the structure lane reads it.
+      expect((await storedRow(pool, CHAIN_A, 11n))?.local_supply).toBeNull();
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '11', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.mismatches).toEqual([
+        { chainId: CHAIN_A, verseId: '11', fields: ['local_supply'], dormant: false },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('does not diff landed_chain_ids, which is insert-only identity', async () => {
     // The structure lane writes landed_chain_ids once at first sight and the
     // spec gives no lane ownership for refreshing it. Diffing it would queue
@@ -730,6 +886,35 @@ describe('reconcile lane', () => {
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
       await insertFromVerse(pool, graphRow, { landed: [CHAIN_A] });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0 });
+      expect(await dirtyRows(pool)).toEqual([]);
+      const note = await reconcileNote(pool);
+      expect(note?.mismatches).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('does not diff first-sight identity columns no lane refreshes', async () => {
+    // The structure lane writes created_at/raise_asset/flash_genesis once at
+    // first sight (spec §8.1) and its update arms never refresh them, so a
+    // non-null divergence can never converge through the lane this diff
+    // enqueues. Identity drift is a rebuild (backfill) / migration concern.
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 43n,
+      normal: 10n * E18,
+      holders: 3,
+    });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, {
+        raiseAsset: UUSD.toLowerCase(), // config-gap / legacy address form
+        flashGenesis: !graphRow.flashGenesis,
+        createdAt: Number(graphRow.registeredAtTimestamp) - 86_400,
+      });
 
       const result = await world.run();
       expect(result).toMatchObject({ fixed: 0, mismatched: 0 });
@@ -810,13 +995,6 @@ describe('reconcile lane', () => {
     }
   });
 
-  it('scales the sample with table size instead of a constant 100', () => {
-    expect(reconcileSampleSize(3_000, 100, 30)).toBe(100);
-    expect(reconcileSampleSize(300_000, 100, 30)).toBe(10_000);
-    // A non-positive floor still disables sampling (omni-only rounds).
-    expect(reconcileSampleSize(300_000, 0, 30)).toBe(0);
-  });
-
   it('keeps the 100-row floor and the target coverage on a small table', async () => {
     const world = await setupWorld([], { omniLimit: 0 });
     try {
@@ -877,15 +1055,82 @@ describe('reconcile lane', () => {
       await markUpdated(pool, CHAIN_A, 10n, RECONCILE_STALE_MS + DAY_MS);
       // Cross-chain transfer moved supply after the locked-time read.
       setSupply(world.ports, CHAIN_A, 10n, 900n);
+      // A dead price row: a fresh supply change is new evidence and must
+      // revive it, not collide with ON CONFLICT DO NOTHING.
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 10, 'price', 5, now() + interval '1 hour')`,
+        [CHAIN_A],
+      );
 
       const result = await world.run();
       expect(result).toMatchObject({ fixed: 1, mismatched: 0 });
       expect((await storedRow(pool, CHAIN_A, 10n))?.local_supply).toBe('900');
+      // The price lane owns the market-value columns: the corrected supply must
+      // nudge it, or this dormant verse keeps the old market cap.
+      expect(await dirtyRows(pool)).toContainEqual({
+        chain_id: CHAIN_A,
+        verse_id: '10',
+        lane: 'price',
+      });
+      const revived = await pool.query<{ attempts: number; due: boolean }>(
+        `SELECT attempts, next_attempt_at <= now() AS due
+         FROM dirty WHERE chain_id = $1 AND verse_id = '10' AND lane = 'price'`,
+        [CHAIN_A],
+      );
+      expect(revived.rows).toEqual([{ attempts: 0, due: true }]);
 
       const note = await reconcileNote(pool);
       expect(note?.supplyUpdated).toBe(1);
       expect(note?.fixed).toBe(1);
       expect(note?.chains.find((chain) => chain.chainId === CHAIN_A)?.supplyUpdated).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('rolls the supply write back when its price nudge cannot be recorded', async () => {
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 10n,
+      stage: 'locked',
+      normal: 10n * E18,
+      holders: 2,
+    });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, { localSupply: 1_000n, treasuryUsd: '0.000000' });
+      await markUpdated(pool, CHAIN_A, 10n, RECONCILE_STALE_MS + DAY_MS);
+      setSupply(world.ports, CHAIN_A, 10n, 900n);
+
+      // One atomic statement: if the dirty insert cannot land, the supply
+      // update must not commit either. A two-statement version leaves the
+      // corrected supply behind with no nudge and fails this test.
+      await pool.query(`
+        CREATE OR REPLACE FUNCTION test_fail_price_nudge() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.chain_id = ${CHAIN_A} AND NEW.verse_id = 10 AND NEW.lane = 'price' THEN
+            RAISE EXCEPTION 'injected dirty(price) insert failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS test_fail_price_nudge ON dirty;
+        CREATE TRIGGER test_fail_price_nudge BEFORE INSERT ON dirty
+        FOR EACH ROW EXECUTE FUNCTION test_fail_price_nudge();
+      `);
+      try {
+        const result = await world.run();
+        expect(result).toMatchObject({ partial: true, errors: 1, fixed: 0 });
+        // The supply update rolled back with the failed nudge.
+        expect((await storedRow(pool, CHAIN_A, 10n))?.local_supply).toBe('1000');
+        expect(await dirtyRows(pool)).toEqual([]);
+      } finally {
+        await pool.query(`
+          DROP TRIGGER IF EXISTS test_fail_price_nudge ON dirty;
+          DROP FUNCTION IF EXISTS test_fail_price_nudge();
+        `);
+      }
     } finally {
       await world.pool.end();
     }
@@ -922,8 +1167,143 @@ describe('reconcile lane', () => {
       expect(world.governorCalls).toContain('421614:12');
       // A verse that already holds a treasury snapshot is not re-probed.
       expect(world.governorCalls).not.toContain('421614:13');
+      // One batch per chain replaces the per-verse probe: both missing verses
+      // travel in the same request, and the snapshotted verse is not read.
+      expect(world.governorBatches).toEqual([{ chainId: CHAIN_A, verseIds: ['11', '12'] }]);
       const note = await reconcileNote(pool);
       expect(note?.treasuryQueued).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('queues the lowest landed chain that actually holds the governor', async () => {
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 21n,
+      stage: 'locked',
+      normal: 5n * E18,
+      holders: 1,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    const world = await setupWorld([graphRow], {
+      governors: new Map([['84532:21', GOVERNOR]]),
+      omniLimit: 0,
+    });
+    try {
+      for (const chainId of [CHAIN_A, CHAIN_B]) {
+        await insertRow(pool, chainId, 21n, {
+          stage: 'locked',
+          landed: [CHAIN_A, CHAIN_B],
+          normal: 5n * E18,
+          holders: 1,
+          localSupply: 5n,
+          treasuryUsd: null,
+        });
+        setSupply(world.ports, chainId, 21n, 5n);
+      }
+
+      await world.run();
+
+      expect(await dirtyRows(pool)).toContainEqual({
+        chain_id: CHAIN_B,
+        verse_id: '21',
+        lane: 'treasury',
+      });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('prefers the lower landed chain when both hold a governor', async () => {
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 22n,
+      stage: 'locked',
+      normal: 5n * E18,
+      holders: 1,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    const world = await setupWorld([graphRow], {
+      governors: new Map([
+        ['421614:22', GOVERNOR],
+        ['84532:22', GOVERNOR],
+      ]),
+      omniLimit: 0,
+    });
+    try {
+      for (const chainId of [CHAIN_A, CHAIN_B]) {
+        await insertRow(pool, chainId, 22n, {
+          stage: 'locked',
+          landed: [CHAIN_A, CHAIN_B],
+          normal: 5n * E18,
+          holders: 1,
+          localSupply: 5n,
+          treasuryUsd: null,
+        });
+        setSupply(world.ports, chainId, 22n, 5n);
+      }
+
+      await world.run();
+
+      const rows = await dirtyRows(pool);
+      // 84532 sorts before 421614, so the lower chain id wins when both hold a governor.
+      expect(rows).toContainEqual({ chain_id: CHAIN_B, verse_id: '22', lane: 'treasury' });
+      expect(rows).not.toContainEqual({ chain_id: CHAIN_A, verse_id: '22', lane: 'treasury' });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the pages a chain already resolved when another chain batch fails', async () => {
+    const errors: { error?: string }[] = [];
+    const logger = pino(
+      { level: 'error' },
+      new Writable({
+        write(chunk, _encoding, callback) {
+          errors.push(JSON.parse(chunk.toString()) as { error?: string });
+          callback();
+        },
+      }),
+    );
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 23n,
+      stage: 'locked',
+      normal: 5n * E18,
+      holders: 1,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    const world = await setupWorld([graphRow], {
+      governors: new Map([['421614:23', GOVERNOR]]),
+      failGovernorChains: new Set([CHAIN_B]),
+      omniLimit: 0,
+      logger,
+    });
+    try {
+      for (const chainId of [CHAIN_A, CHAIN_B]) {
+        await insertRow(pool, chainId, 23n, {
+          stage: 'locked',
+          landed: [CHAIN_A, CHAIN_B],
+          normal: 5n * E18,
+          holders: 1,
+          localSupply: 5n,
+          treasuryUsd: null,
+        });
+        setSupply(world.ports, chainId, 23n, 5n);
+      }
+
+      const result = await world.run();
+
+      expect(result.partial).toBe(true);
+      expect(result.errors).toBeGreaterThanOrEqual(1);
+      expect(await dirtyRows(pool)).toContainEqual({
+        chain_id: CHAIN_A,
+        verse_id: '23',
+        lane: 'treasury',
+      });
+      // The partial read's reason reaches the lane log, not just the counter.
+      expect(errors.some((entry) => entry.error === 'synthetic governor page failure')).toBe(true);
     } finally {
       await world.pool.end();
     }
@@ -978,6 +1358,38 @@ describe('reconcile lane', () => {
       expect(world.fake.batches.length).toBe(batchesAfterFirst);
       expect(await reconcileNote(pool)).toEqual(firstNote);
       expect(RECONCILE_LANE_MS).toBe(DAY_MS);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('gates from the round start, so the next daily tick still runs', async () => {
+    const graphRow = verse({ chainId: CHAIN_A, verseId: 17n, normal: 2n * E18 });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, {
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      const first = await world.run();
+      expect(first.skipped).not.toBe(true);
+
+      // A round can start 24h+ ago and finish only minutes ago. The gate must
+      // read the start stamp; the old report-beat read would skip this tick.
+      await pool.query(
+        `UPDATE service_heartbeat SET beat_at = now() - interval '24 hours 5 minutes' WHERE id = $1`,
+        [RECONCILE_START_ID],
+      );
+      await pool.query(
+        `UPDATE service_heartbeat SET beat_at = now() - interval '5 minutes' WHERE id = $1`,
+        [RECONCILE_LANE_ID],
+      );
+
+      const walksBefore = world.fake.walks.length;
+      const second = await world.run();
+
+      expect(second.skipped).not.toBe(true);
+      expect(world.fake.walks.length).toBeGreaterThan(walksBefore);
     } finally {
       await world.pool.end();
     }
@@ -1105,6 +1517,155 @@ describe('reconcile lane', () => {
     }
   });
 
+  it('holds the sample window when a governor page fails', async () => {
+    const graphRows = [1n, 2n, 3n, 4n, 5n, 6n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, stage: 'locked', normal: 10n * E18, holders: 1 }),
+    );
+    const failGovernorChains = new Set<number>();
+    const world = await setupWorld(graphRows, {
+      sampleSize: 2,
+      omniLimit: 0,
+      runIntervalMs: 0,
+      failGovernorChains,
+    });
+    try {
+      for (const graphRow of graphRows) {
+        await insertFromVerse(pool, graphRow, { localSupply: 5n, treasuryUsd: null });
+        setSupply(world.ports, CHAIN_A, graphRow.verseId, 5n);
+      }
+
+      const first = await world.run();
+      expect(first.partial).toBe(false);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+
+      failGovernorChains.add(CHAIN_A);
+      const second = await world.run();
+      expect(second.partial).toBe(true);
+      expect(second.errors).toBeGreaterThan(0);
+      // The failed page leaves rows unexamined; the cursor must not skip them.
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+
+      failGovernorChains.delete(CHAIN_A);
+      const third = await world.run();
+      expect(third.partial).toBe(false);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('5');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('marks rows missing from the Graph partial, holds, then advances after the cap', async () => {
+    const graphRows = [1n, 2n, 5n, 6n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, stage: 'genesis', normal: 3n * E18, holders: 4 }),
+    );
+    const world = await setupWorld(graphRows, {
+      sampleSize: 2,
+      omniLimit: 0,
+      runIntervalMs: 0,
+    });
+    try {
+      for (const graphRow of graphRows) {
+        await insertFromVerse(pool, graphRow, {
+          treasuryAssets: { UUSD: '2' },
+          treasuryUsd: '2.000000',
+        });
+      }
+      // Stored rows 3 and 4 have no Graph counterpart: the by-id read cannot
+      // verify them, so the window must be retried instead of skipped.
+      await insertRow(pool, CHAIN_A, 3n);
+      await insertRow(pool, CHAIN_A, 4n);
+
+      const first = await world.run();
+      expect(first).toMatchObject({ partial: false, errors: 0 });
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+
+      // Retried up to the cap: partial every round, one aggregated error, no
+      // structural enqueue, and the cursor stays on the same window.
+      for (let held = 1; held < RECONCILE_SAMPLE_HOLD_ROUNDS; held += 1) {
+        const round = await world.run();
+        expect(round.partial).toBe(true);
+        expect(round.errors).toBe(1);
+        const note = await reconcileNote(pool);
+        const chain = note?.chains.find((entry) => entry.chainId === CHAIN_A);
+        expect(chain?.graphMissing).toBe(2);
+        // sampled is the window size; graphMissing is its unverified subset.
+        expect(chain?.sampled).toBe(2);
+        expect(chain?.nextSampleHoldRounds).toBe(held);
+        expect(note?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+        expect(await dirtyRows(pool)).toEqual([]);
+      }
+
+      // The cap round reports the anomaly and moves past the window instead of
+      // stalling the rotation forever.
+      const capped = await world.run();
+      expect(capped.partial).toBe(true);
+      expect(capped.errors).toBe(1);
+      const cappedNote = await reconcileNote(pool);
+      const cappedChain = cappedNote?.chains.find((entry) => entry.chainId === CHAIN_A);
+      expect(cappedChain?.graphMissing).toBe(2);
+      expect(cappedChain?.nextSampleHoldRounds).toBe(0);
+      expect(cappedNote?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('5');
+
+      // The next window verifies cleanly and keeps the counter reset.
+      const next = await world.run();
+      expect(next).toMatchObject({ partial: false, errors: 0 });
+      const nextNote = await reconcileNote(pool);
+      expect(nextNote?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('0');
+      expect(
+        nextNote?.chains.find((entry) => entry.chainId === CHAIN_A)?.nextSampleHoldRounds,
+      ).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('resumes the held window when the Graph returns the missing rows again', async () => {
+    const graphRows = [1n, 2n, 5n, 6n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, stage: 'genesis', normal: 3n * E18, holders: 4 }),
+    );
+    const world = await setupWorld(graphRows, {
+      sampleSize: 2,
+      omniLimit: 0,
+      runIntervalMs: 0,
+    });
+    try {
+      for (const graphRow of graphRows) {
+        await insertFromVerse(pool, graphRow, {
+          treasuryAssets: { UUSD: '2' },
+          treasuryUsd: '2.000000',
+        });
+      }
+      await insertRow(pool, CHAIN_A, 3n);
+      await insertRow(pool, CHAIN_A, 4n);
+
+      await world.run();
+      const held = await world.run();
+      expect(held.partial).toBe(true);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
+
+      // The subgraph catches up: the same window now resolves in full.
+      const underlying = world.fake.reader.fetchVersesByIds.bind(world.fake.reader);
+      world.fake.reader.fetchVersesByIds = async (chainId, verseIds) => {
+        const page = await underlying(chainId, verseIds);
+        const wanted = new Set(verseIds.map((id) => id.toString()));
+        const late = [3n, 4n]
+          .filter((verseId) => wanted.has(verseId.toString()))
+          .map((verseId) => verse({ chainId: CHAIN_A, verseId }));
+        return { verses: [...page.verses, ...late], headBlock: page.headBlock };
+      };
+
+      const resumed = await world.run();
+      expect(resumed).toMatchObject({ partial: false, errors: 0 });
+      const note = await reconcileNote(pool);
+      const chain = note?.chains.find((entry) => entry.chainId === CHAIN_A);
+      expect(chain?.graphMissing).toBe(0);
+      expect(chain?.nextSampleHoldRounds).toBe(0);
+      expect(note?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('5');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('enqueues the repair before inserting, so a failed insert is retried next round', async () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 20n, normal: 7n * E18 });
     const failing = await setupWorld([graphRow], {
@@ -1135,6 +1696,30 @@ describe('reconcile lane', () => {
       expect((await storedRow(pool, CHAIN_A, 20n))?.size_uasset).toBe((7n * E18).toString());
     } finally {
       await retry.pool.end();
+    }
+  });
+
+  it('enqueues a treasury read when reconcile first builds a settled row', async () => {
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 24n,
+      stage: 'locked',
+      normal: 7n * E18,
+      holders: 1,
+    });
+    const world = await setupWorld([graphRow], { omniLimit: 0, runIntervalMs: 0 });
+    try {
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 1, mismatched: 0, errors: 0 });
+      // The structure lane only reads treasury on first sight, and this row is
+      // already present when its repair runs — so reconcile must request it.
+      expect(await dirtyRows(pool)).toContainEqual({
+        chain_id: CHAIN_A,
+        verse_id: '24',
+        lane: 'treasury',
+      });
+    } finally {
+      await world.pool.end();
     }
   });
 
@@ -1170,7 +1755,7 @@ describe('reconcile lane', () => {
     }
   });
 
-  it('queues omni_supply repair once every landed row is past genesis with a supply', async () => {
+  it('queues omni_supply repair whenever the stored sum differs from the readable-chain sum', async () => {
     const world = await setupWorld([], { sampleSize: 0, omniLimit: 10 });
     // Complete omni family on every fixture so the older omni_pending arms
     // stay silent and only the omni_supply arm decides.
@@ -1192,11 +1777,13 @@ describe('reconcile lane', () => {
         size: 5n * E18,
       });
       await complete('40', null);
-      // 41: genesis row — no supply by design, nothing to aggregate yet.
+      // 41: genesis row whose read answered 0 (nothing minted yet). The readable
+      // sum is 0 and the stored sum agrees -> silent.
       await insertRow(pool, CHAIN_A, 41n, { landed: [CHAIN_A], stage: 'genesis' });
-      await complete('41', null);
-      // 42: sealed but the supply read never landed — the daily re-read owns
-      // healing local_supply; the omni queue waits for the input.
+      await complete('41', '0');
+      // 42: sealed but the supply read never landed, and no other row holds a
+      // supply: the readable sum is empty like the stored null -> silent here
+      // (the comparison rotation queues the row itself for the read).
       await insertRow(pool, CHAIN_A, 42n, {
         landed: [CHAIN_A],
         stage: 'locked',
@@ -1205,7 +1792,7 @@ describe('reconcile lane', () => {
         size: 5n * E18,
       });
       await complete('42', null);
-      // 43: sealed with every supply known but a stale keep-last sum -> repair.
+      // 43: sealed with every supply known but a stale sum -> repair.
       await insertRow(pool, CHAIN_A, 43n, {
         landed: [CHAIN_A],
         stage: 'locked',
@@ -1214,15 +1801,36 @@ describe('reconcile lane', () => {
         size: 5n * E18,
       });
       await complete('43', (9n * E18).toString());
+      // 46: mixed stages across two chains — A locked with a supply, B still in
+      // genesis with 0 — and the stored sum was never written. The arm no longer
+      // waits for every landed row to be past genesis: the readable sum is 5.
+      await insertRow(pool, CHAIN_A, 46n, {
+        landed: [CHAIN_A, CHAIN_B],
+        stage: 'locked',
+        localSupply: 5n * E18,
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await insertRow(pool, CHAIN_B, 46n, {
+        landed: [CHAIN_A, CHAIN_B],
+        stage: 'genesis',
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await complete('46', null);
 
       const result = await world.run();
       expect(result).toMatchObject({ fixed: 0, mismatched: 0, partial: false });
       expect(await dirtyRows(pool)).toEqual([
+        // the helper orders by chain id (84532 < 421614), then verse id
+        { chain_id: CHAIN_B, verse_id: '46', lane: 'structure' },
         { chain_id: CHAIN_A, verse_id: '40', lane: 'structure' },
         { chain_id: CHAIN_A, verse_id: '43', lane: 'structure' },
+        // one queue entry per chain the verse holds a row on
+        { chain_id: CHAIN_A, verse_id: '46', lane: 'structure' },
       ]);
       const note = await reconcileNote(pool);
-      expect(note?.omniQueued).toBe(2);
+      expect(note?.omniQueued).toBe(4);
     } finally {
       await world.pool.end();
     }
@@ -1422,6 +2030,9 @@ describe('reconcile lane', () => {
           async resolveGovernor() {
             return null;
           },
+          async resolveGovernors() {
+            return { resolved: new Map(), failed: 0 };
+          },
         },
         prices: () => ({}),
       },
@@ -1495,6 +2106,17 @@ describe('reconcile lane', () => {
         `${name} must not sort`,
       ).toBe(false);
     }
+  });
+});
+
+// Parameter arithmetic and the pinned defaults need no database, so they stay
+// outside the database-gated suite.
+describe('reconcile sampling parameters', () => {
+  it('scales the sample with table size instead of a constant 100', () => {
+    expect(reconcileSampleSize(3_000, 100, 30)).toBe(100);
+    expect(reconcileSampleSize(300_000, 100, 30)).toBe(10_000);
+    // A non-positive floor still disables sampling (omni-only rounds).
+    expect(reconcileSampleSize(300_000, 0, 30)).toBe(0);
   });
 
   it('keeps the defaults the brief pins', () => {

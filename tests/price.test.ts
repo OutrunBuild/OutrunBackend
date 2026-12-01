@@ -244,6 +244,8 @@ async function seedVerse(
     landed: number[];
     normal?: bigint;
     leverage?: bigint;
+    /** Stored leverage_debt; defaults to ten times the leverage, null = a row predating 009. */
+    debt?: bigint | null;
     supply?: bigint | null;
   },
 ): Promise<void> {
@@ -251,8 +253,8 @@ async function seedVerse(
   const leverage = p.leverage ?? 0n;
   await pool.query(
     `INSERT INTO verse_metrics (
-       verse_id, chain_id, stage, genesis_raised, leverage_interest, local_supply)
-     VALUES ($1::numeric, $2, $3, $4::numeric, $5::numeric, $6::numeric)`,
+       verse_id, chain_id, stage, genesis_raised, leverage_interest, leverage_debt, local_supply)
+     VALUES ($1::numeric, $2, $3, $4::numeric, $5::numeric, $7::numeric, $6::numeric)`,
     [
       p.verseId.toString(),
       p.chainId,
@@ -260,6 +262,7 @@ async function seedVerse(
       normal.toString(),
       leverage.toString(),
       p.supply === null || p.supply === undefined ? null : p.supply.toString(),
+      p.debt === null ? null : (p.debt ?? leverage * 10n).toString(),
     ],
   );
   await pool.query(
@@ -328,11 +331,10 @@ async function seedDirty(pool: Pool, chainId: number, verseId: bigint): Promise<
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('price lane', () => {
+describe.skipIf(!databaseUrl)('price lane', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
     await runner({
       databaseUrl,
@@ -344,12 +346,10 @@ describe('price lane', () => {
   });
 
   beforeEach(async () => {
-    if (!databaseUrl) return;
     await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await pool.end();
   });
 
@@ -358,7 +358,8 @@ describe('price lane', () => {
     const world = await setupWorld();
     try {
       // Verse 7 landed on A+B+C: A and B locked with pools at price 4 (one on
-      // each token-order branch), C still genesis contributing 0.7 × (6+4).
+      // each token-order branch), C still genesis contributing 0.7 × (6 + 40): the
+      // 4 of interest borrows 40 of principal, and the principal funds the pool.
       await seedVerse(pool, { verseId: 7n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], normal: 5n * E18, supply: 400n * E18 });
       await seedVerse(pool, { verseId: 7n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], leverage: 5n * E18, supply: 25n * E18 });
       await seedVerse(pool, { verseId: 7n, chainId: CHAIN_C, stage: 'genesis', landed: [CHAIN_A, CHAIN_B, CHAIN_C], normal: 6n * E18, leverage: 4n * E18 });
@@ -382,7 +383,7 @@ describe('price lane', () => {
       expect(result).toEqual({ scanned: 3, written: 2, staleKept: 0 }); // 7, 9, 99; 99 has no rows to write
 
       // The verse-level cap is identical on every landed row; per-chain columns differ.
-      const expectedCap = (207n * E18).toString(); // 100 + 100 + (6+4) × 7/10
+      const expectedCap = ((2_322n * E18) / 10n).toString(); // 100 + 100 + (6+40) × 7/10 = 232.2
       expect(await marketRow(pool, 7n, CHAIN_A)).toEqual({
         local_market_value_uasset: (100n * E18).toString(),
         chain_market_cap_uasset: (100n * E18).toString(),
@@ -395,7 +396,7 @@ describe('price lane', () => {
       });
       expect(await marketRow(pool, 7n, CHAIN_C)).toEqual({
         local_market_value_uasset: null, // genesis chain: no pool, no local price value
-        chain_market_cap_uasset: (7n * E18).toString(),
+        chain_market_cap_uasset: ((322n * E18) / 10n).toString(),
         market_cap_uasset: expectedCap,
       });
       // Three landed rows, one verse-level write: market_cap has one version.
@@ -534,6 +535,31 @@ describe('price lane', () => {
     }
   });
 
+  it('drains dirty past one batch inside a round when a drain budget is given', async () => {
+    const world = await setupWorld();
+    try {
+      // 600 due rows with no verse_metrics row: each take is "vacuously done"
+      // and cleared, so the test observes the drain itself, not the writes.
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         SELECT $1::int, g, 'price', 0, now() FROM generate_series(1000, 1599) AS g`,
+        [CHAIN_A],
+      );
+
+      // No budget (the /recompute path): exactly one batch leaves the rest queued.
+      expect(await world.run()).toEqual({ scanned: 500, written: 0, staleKept: 0 });
+      expect(await dirtyState(pool)).toHaveLength(100);
+
+      // With a budget (the timed lane): the round keeps taking batches until
+      // the queue is empty (short batch) instead of stopping at 500 rows.
+      const drained = await runPriceLane({ ...world.deps, drainBudgetMs: 60_000 });
+      expect(drained).toEqual({ scanned: 100, written: 0, staleKept: 0 });
+      expect(await dirtyState(pool)).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('treats sqrtPriceX96 = 0 as an unpriced verse instead of a poison row', async () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
@@ -563,6 +589,62 @@ describe('price lane', () => {
       });
       // The dirty row cleared: this is a conclusion, not a failure to retry.
       expect(await dirtyState(pool)).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps a transiently unreadable dirty row for the next tick', async () => {
+    const world = await setupWorld();
+    try {
+      // Locked, but the main pool has not been indexed yet: a retryable read,
+      // so the one-shot dirty nudge must survive the round.
+      await seedVerse(pool, { verseId: 29n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      await seedDirty(pool, CHAIN_A, 29n);
+
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 1, written: 0, staleKept: 1 });
+
+      const rows = await dirtyState(pool);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.attempts).toBe(1);
+      expect(rows[0]?.last_error).toContain('transient');
+      expect(await marketRow(pool, 29n, CHAIN_A)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: null,
+        market_cap_uasset: null,
+      });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps a dirty row invalidated after the settle snapshot', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 28n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 28n, Q96));
+      world.graphA.hours.push(hour(CHAIN_A, 28n, now - 60n));
+      await seedDirty(pool, CHAIN_A, 28n);
+
+      const fetchMainPools = world.deps.reader.fetchMainPools.bind(world.deps.reader);
+      world.deps.reader.fetchMainPools = async (chainId, verseIds) => {
+        // A new upstream invalidation lands while the batch is reading.
+        await world.deps.dirty.invalidateDirty([
+          { chainId: CHAIN_A, verseId: 28n, lane: 'price' },
+        ]);
+        return fetchMainPools(chainId, verseIds);
+      };
+
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+      expect(await marketRow(pool, 28n, CHAIN_A)).toMatchObject({
+        market_cap_uasset: (5n * E18).toString(),
+      });
+      // The write is current, but the row was re-invalidated after the settle
+      // stamp: a later tick must recompute, so the row survives the clear.
+      expect(await dirtyState(pool)).toHaveLength(1);
     } finally {
       await world.pool.end();
     }
@@ -694,7 +776,7 @@ describe('price lane', () => {
       const result = await world.run();
       expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
 
-      const expectedCap = (107n * E18).toString(); // A: 100, B: (6+4) × 7/10
+      const expectedCap = ((1_322n * E18) / 10n).toString(); // A: 100, B: (6+40) × 7/10 = 32.2
       expect(await marketRow(pool, 42n, CHAIN_A)).toEqual({
         local_market_value_uasset: (100n * E18).toString(),
         chain_market_cap_uasset: (100n * E18).toString(),
@@ -702,10 +784,60 @@ describe('price lane', () => {
       });
       expect(await marketRow(pool, 42n, CHAIN_B)).toEqual({
         local_market_value_uasset: null,
-        chain_market_cap_uasset: (7n * E18).toString(),
+        chain_market_cap_uasset: ((322n * E18) / 10n).toString(),
         market_cap_uasset: expectedCap,
       });
       expect(await updatedAtOf(pool, 42n, CHAIN_A)).not.toBe(OLD_UPDATED_AT);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('a genesis chain whose leveraged principal is still unknown contributes nothing — the interest never stands in', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      // Verse 60: A locked and priced (100); B is genesis with leveraged interest but
+      // no stored principal yet (a row migration 009 queued for a re-read). B
+      // contributes nothing and A's value is published alone.
+      await seedVerse(pool, { verseId: 60n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
+      await seedVerse(pool, { verseId: 60n, chainId: CHAIN_B, stage: 'genesis', landed: [CHAIN_A, CHAIN_B], normal: 6n * E18, leverage: 4n * E18, debt: null });
+      world.graphA.pools.push(poolUAsset0(CHAIN_A, 60n, Q97));
+      world.graphA.hours.push(hour(CHAIN_A, 60n, now - 60n));
+
+      // Verse 61: the same genesis row alone — no readable chain, nothing published
+      // (the interest-based 7e18 is not written as a stand-in).
+      await seedVerse(pool, { verseId: 61n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 6n * E18, leverage: 4n * E18, debt: null });
+      await seedDirty(pool, CHAIN_A, 61n);
+
+      // Verse 62: no leveraged interest and no stored principal — nothing was
+      // borrowed, so the unknown debt is exactly 0: 6 × 7/10 = 4.2.
+      await seedVerse(pool, { verseId: 62n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 6n * E18, debt: null });
+      await seedDirty(pool, CHAIN_A, 62n);
+
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 3, written: 2, staleKept: 1 });
+
+      expect(await marketRow(pool, 60n, CHAIN_A)).toEqual({
+        local_market_value_uasset: (100n * E18).toString(),
+        chain_market_cap_uasset: (100n * E18).toString(),
+        market_cap_uasset: (100n * E18).toString(),
+      });
+      expect(await marketRow(pool, 60n, CHAIN_B)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: null,
+        market_cap_uasset: (100n * E18).toString(),
+      });
+      expect(await marketRow(pool, 61n, CHAIN_A)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: null,
+        market_cap_uasset: null,
+      });
+      expect(await marketRow(pool, 62n, CHAIN_A)).toEqual({
+        local_market_value_uasset: null,
+        chain_market_cap_uasset: ((42n * E18) / 10n).toString(),
+        market_cap_uasset: ((42n * E18) / 10n).toString(),
+      });
     } finally {
       await world.pool.end();
     }

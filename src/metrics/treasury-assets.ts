@@ -3,16 +3,19 @@
 // 白名单外不计入"). The whitelist is the fixed 7-asset universe; a chain's
 // subset is "only the assets that actually exist there and whose address is
 // verifiable" (config/chains.json). Balances are base-unit integer strings in
-// verse_metrics.treasury_assets; the USD total is exact BigInt
+// verse_totals.treasury_assets; the USD total is exact BigInt
 // (balance × price ÷ 10^decimals), never Number.
 //
 // Price families: uusd/stable are fixed at par; native is the ETH-family feed
 // (UETH/WETH); bnb is the BNB-family feed (UBNB/WBNB). A native/bnb asset is
 // only priced on a chain that lists it AND has that family's feed — otherwise
-// it stays in treasury_assets but is excluded from the USD sum and reported as
-// unpriced. Never substitute a different feed for a missing one (an ETH price
-// for a BNB asset can be off by an order of magnitude).
+// it stays in treasury_assets and the verse's treasury_usd is NULL (the value
+// is unverified), with the asset reported as unpriced. Never substitute a
+// different feed for a missing one (an ETH price for a BNB asset can be off by
+// an order of magnitude).
 import { isAddress, type Address } from 'viem';
+
+import type { Config } from '../config.ts';
 
 /** Spec §3.2 whitelist universe, in display order. The per-chain subset is smaller. */
 export const WHITELIST = ['UUSD', 'UETH', 'UBNB', 'USDC', 'USDT', 'WETH', 'WBNB'] as const;
@@ -112,7 +115,7 @@ export type RaiseAssetEntry = { symbol: string; address: string };
 export type RaiseAssetResolver = (chainId: number, uAsset: string) => string | null;
 
 /**
- * `verse_metrics.raise_asset` is the whitelist symbol (`UUSD|UETH|UBNB`, spec
+ * `verse_totals.raise_asset` is the whitelist symbol (`UUSD|UETH|UBNB`, spec
  * §6 column comment and §7's `WHERE raise_asset = 'UUSD'` query contract),
  * while the Graph and the pool reads return the uAsset address. This is the
  * single address -> symbol table, built from config/chains.json's treasury
@@ -206,8 +209,9 @@ export function createTreasuryPriceResolver(
 /**
  * Σ whitelisted balances × USD price. Only assets named by `assets` are read,
  * so keys outside the whitelist can never contribute. A held asset with no
- * price is reported and skipped (deliberate low estimate, spec §14), while a
- * missing or zero balance contributes nothing (a real zero, not a null).
+ * price is reported in `unpriced`; the caller must not publish the partial sum
+ * when it is non-empty (the lane stores NULL, matching the SQL revaluation),
+ * while a missing or zero balance contributes nothing (a real zero, not null).
  */
 export function treasuryUsdMicros(
   assets: readonly TreasuryAssetSpec[],
@@ -243,6 +247,15 @@ export function formatUsdMicros(usdMicros: bigint): string {
  * returns null so the caller keeps the previous value instead of writing a
  * silently truncated total.
  */
+/** Whitelist per chain for the treasury lane, built once per process/run. */
+export function buildWhitelistByChain(config: Config): Record<number, readonly TreasuryAsset[]> {
+  const out: Record<number, readonly TreasuryAsset[]> = {};
+  for (const chainId of config.chains) {
+    out[chainId] = buildWhitelist(chainId, config.treasuryWhitelist[chainId] ?? []);
+  }
+  return out;
+}
+
 export function parseTreasuryAssets(value: unknown): Map<string, bigint> | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const out = new Map<string, bigint>();

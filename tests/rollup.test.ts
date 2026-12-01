@@ -24,6 +24,7 @@ const CHAIN_A = 421614;
 const CHAIN_B = 84532;
 const CHAIN_C = 11155111;
 const NOW = 1_760_000_000n; // arbitrary fixed epoch, deliberately not hour-aligned
+const MINUTE = 60n;
 const HOUR = 3600n;
 const DAY = 86400n;
 const E18 = 10n ** 18n;
@@ -35,7 +36,7 @@ const VAULT_3 = '0x00000000000000000000000000000000000000a3';
 const VAULT_4 = '0x00000000000000000000000000000000000000a4';
 
 // ---------------------------------------------------------------------------
-// Fake Graph port (one per chain): hour keyset, vaulted verses, rate-day keyset
+// Fake Graph port (one per chain): hour keyset, vault keyset, verse-by-vault map
 // ---------------------------------------------------------------------------
 
 type FakeHour = {
@@ -48,7 +49,15 @@ type FakeHour = {
 
 type FakeVaultedVerse = { id: string; chainId: number; verseId: string; yieldVault: string };
 
-type FakeRateDay = { id: string; chainId: number; vault: string; day: string; rate: string };
+type FakeVault = {
+  id: string;
+  chainId: number;
+  vault: string;
+  deployedAt: string;
+  lastRate: string;
+  lastRateAt: string;
+  startRate7d: string;
+};
 
 type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
@@ -66,7 +75,19 @@ class FakeRollupGraph {
   readonly requests: RecordedRequest[] = [];
   hours: FakeHour[] = [];
   vaultedVerses: FakeVaultedVerse[] = [];
-  rateDays: FakeRateDay[] = [];
+  vaults: FakeVault[] = [];
+  failVaultReads = false;
+  failVerseMap = false;
+  /** Simulate a subgraph that reports indexing errors in `_meta`. */
+  hasIndexingErrors = false;
+  /**
+   * Latest indexed block time; rows newer than this are not visible yet (the
+   * whole row is hidden, which is a simplification of an unindexed accrual).
+   * null = the response carries no `_meta` head.
+   */
+  headTimestamp: bigint | null = NOW + 3_650n * DAY;
+  /** Wire the head as a BigInt string, as a self-hosted indexer may. */
+  headTimestampAsString = false;
 
   private readonly server: Server;
 
@@ -115,16 +136,46 @@ class FakeRollupGraph {
         },
       };
     }
-    if (query.includes('vaultRateDays')) {
-      const since = BigInt(String(variables.sinceDay));
+    if (query.includes('vaults(')) {
+      if (this.failVaultReads) {
+        return { errors: [{ message: 'fake rollup graph: vault read failed' }] };
+      }
+      const since = variables.since === undefined ? null : BigInt(String(variables.since));
+      const head = this.headTimestamp;
       return {
         data: {
-          vaultRateDays: page(this.rateDays, variables, (row) => BigInt(row.day) >= since),
+          vaults: page(
+            this.vaults,
+            variables,
+            (row) =>
+              (head === null || BigInt(row.lastRateAt) <= head) &&
+              (since === null || BigInt(row.lastRateAt) >= since),
+          ),
+          ...(head === null
+            ? {}
+            : {
+                _meta: {
+                  block: {
+                    timestamp: this.headTimestampAsString ? head.toString() : Number(head),
+                  },
+                  hasIndexingErrors: this.hasIndexingErrors,
+                },
+              }),
         },
       };
     }
-    if (query.includes('yieldVault_not')) {
-      return { data: { verses: page(this.vaultedVerses, variables, () => true) } };
+    if (query.includes('yieldVault_in')) {
+      if (this.failVerseMap) {
+        return { errors: [{ message: 'fake rollup graph: verse map read failed' }] };
+      }
+      const wanted = new Set(
+        ((variables.vaults as string[] | undefined) ?? []).map((vault) => vault.toLowerCase()),
+      );
+      return {
+        data: {
+          verses: this.vaultedVerses.filter((row) => wanted.has(row.yieldVault.toLowerCase())),
+        },
+      };
     }
     return { errors: [{ message: `fake rollup graph: unexpected query ${query}` }] };
   }
@@ -243,13 +294,22 @@ function vaulted(chainId: number, verseId: bigint, vault: string): FakeVaultedVe
   };
 }
 
-function rateDay(chainId: number, vault: string, day: bigint, rate: bigint): FakeRateDay {
+function vaultRow(p: {
+  chainId: number;
+  vault: string;
+  deployedAt: bigint;
+  lastRateAt: bigint;
+  lastRate?: bigint;
+  startRate7d?: bigint;
+}): FakeVault {
   return {
-    id: `${chainId}-${vault}-${day.toString()}`,
-    chainId,
-    vault,
-    day: day.toString(),
-    rate: rate.toString(),
+    id: `${p.chainId}-${p.vault.toLowerCase()}`,
+    chainId: p.chainId,
+    vault: p.vault.toLowerCase(),
+    deployedAt: p.deployedAt.toString(),
+    lastRate: (p.lastRate ?? 1_050n * 10n ** 15n).toString(),
+    lastRateAt: p.lastRateAt.toString(),
+    startRate7d: (p.startRate7d ?? E18).toString(),
   };
 }
 
@@ -276,11 +336,10 @@ async function bucketHours(pool: Pool): Promise<string[]> {
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('rollup lane', () => {
+describe.skipIf(!databaseUrl)('rollup lane', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
     await runner({
       databaseUrl,
@@ -292,16 +351,17 @@ describe('rollup lane', () => {
   });
 
   beforeEach(async () => {
-    if (!databaseUrl) return;
-    await pool.query('TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state,
+                dirty, service_heartbeat, rollup_apr_state`,
+    );
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await pool.end();
   });
 
-  it('upserts hourly buckets, writes the verse-wide 25-bucket sum to every landed row, and replays idempotently', async () => {
+  it('upserts hourly buckets, publishes the verse-wide 25-bucket sum, and replays idempotently', async () => {
     const world = await setupWorld();
     const hourStart = (NOW / HOUR) * HOUR;
     try {
@@ -316,8 +376,13 @@ describe('rollup lane', () => {
       world.graphB.hours.push(bucket(CHAIN_B, 7n, hourStart - 3n * HOUR, 4n * E18));
 
       const first = await world.run();
-      expect(first).toMatchObject({ scanned: 1, written: 1, deletedBuckets: 0 });
-      // Verse-wide, cross-chain uAsset sum written to all landed rows.
+      expect(first).toMatchObject({
+        scanned: 1,
+        written: 1,
+        upsertedBuckets: 3,
+        deletedBuckets: 0,
+      });
+      // The verse-wide, cross-chain uAsset sum: every landed chain's row sees the same value.
       const expected = (12n * E18).toString();
       for (const chainId of [CHAIN_A, CHAIN_B, CHAIN_C]) {
         expect(await metricRow(pool, 7n, chainId)).toEqual({
@@ -336,7 +401,12 @@ describe('rollup lane', () => {
       const replay = await world.run();
       // Unchanged values write no row versions (IS DISTINCT FROM guard):
       // scanned still counts the candidate, but nothing is rewritten.
-      expect(replay).toMatchObject({ scanned: 1, written: 0, deletedBuckets: 0 });
+      expect(replay).toMatchObject({
+        scanned: 1,
+        written: 0,
+        upsertedBuckets: 0,
+        deletedBuckets: 0,
+      });
       expect(await bucketHours(pool)).toHaveLength(3); // same buckets, no duplicates
       expect((await metricRow(pool, 7n, CHAIN_A))?.volume_uasset_24h).toBe(expected);
 
@@ -346,6 +416,33 @@ describe('rollup lane', () => {
       expect(pruned.deletedBuckets).toBe(1);
       expect(await bucketHours(pool)).toHaveLength(3);
       expect((await metricRow(pool, 7n, CHAIN_A))?.volume_uasset_24h).toBe(expected);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('upserts only the buckets whose value changed since the previous round', async () => {
+    const world = await setupWorld();
+    const hourStart = (NOW / HOUR) * HOUR;
+    try {
+      await seedVerse(pool, { verseId: 8n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      world.graphA.hours.push(
+        bucket(CHAIN_A, 8n, hourStart - 2n * HOUR, 5n * E18),
+        bucket(CHAIN_A, 8n, hourStart - 1n * HOUR, 3n * E18),
+      );
+
+      const first = await world.run();
+      expect(first.upsertedBuckets).toBe(2);
+
+      // One bucket's volume moved: exactly that bucket is rewritten.
+      world.graphA.hours[0]!.volumeUAsset = (6n * E18).toString();
+      const changed = await world.run();
+      expect(changed.upsertedBuckets).toBe(1);
+      expect((await metricRow(pool, 8n, CHAIN_A))?.volume_uasset_24h).toBe((9n * E18).toString());
+
+      // A replay with no value change rewrites nothing.
+      const steady = await world.run();
+      expect(steady.upsertedBuckets).toBe(0);
     } finally {
       await world.pool.end();
     }
@@ -375,9 +472,8 @@ describe('rollup lane', () => {
     }
   });
 
-  it('writes APR for every landed row with the three states: young sample null, flat window 0, computed ratio', async () => {
+  it('writes APR from the Vault row with the three states: young vault null, flat window 0, computed ratio', async () => {
     const world = await setupWorld();
-    const currentDay = NOW / DAY;
     try {
       await seedVerse(pool, { verseId: 11n, chainId: CHAIN_A, landed: [CHAIN_A] });
       await seedVerse(pool, { verseId: 12n, chainId: CHAIN_A, landed: [CHAIN_A] });
@@ -391,23 +487,50 @@ describe('rollup lane', () => {
         vaulted(CHAIN_A, 13n, VAULT_3),
         vaulted(CHAIN_A, 14n, VAULT_4),
       );
-      // Verse 11: only a 3-day-old sample — the 7-day window start is unavailable.
-      world.graphA.rateDays.push(rateDay(CHAIN_A, VAULT_1, currentDay - 3n, 1_050n * 10n ** 15n));
-      // Verse 12: samples 7 days apart but the rate never moved — a real zero.
-      world.graphA.rateDays.push(
-        rateDay(CHAIN_A, VAULT_2, currentDay - 7n, 1_050n * 10n ** 15n),
-        rateDay(CHAIN_A, VAULT_2, currentDay, 1_050n * 10n ** 15n),
+      // Verse 11: deployed 3 days ago — the 7-day window has not opened.
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 3n * DAY,
+          lastRateAt: NOW - 3n * DAY,
+        }),
+      );
+      // Verse 12: the rate did not move inside the window — a real zero.
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_2,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: 1_050n * 10n ** 15n,
+        }),
       );
       // Verse 13: +5% over 7 days -> 0.05 x 365 / 7 = 2.607142 (ratio, 6dp).
-      world.graphA.rateDays.push(
-        rateDay(CHAIN_A, VAULT_3, currentDay - 7n, E18),
-        rateDay(CHAIN_A, VAULT_3, currentDay, 1_050n * 10n ** 15n),
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_3,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
       );
-      // Verse 14 has no samples in the read window; its stale non-zero APR decays to 0.
+      // Verse 14: the last accrual is older than the whole window — a real zero.
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_4,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW - 10n * DAY,
+        }),
+      );
 
       const result = await world.run();
-      // Verse 11's APR stays NULL (young window): no row version is written.
-      expect(result).toMatchObject({ scanned: 4, written: 3 });
+      // Verse 11 records only its accrual anchor (APR stays NULL).
+      expect(result).toMatchObject({ scanned: 4, written: 4 });
       expect((await metricRow(pool, 11n, CHAIN_A))?.staking_apr).toBeNull();
       expect((await metricRow(pool, 12n, CHAIN_A))?.staking_apr).toBe('0.000000');
       expect((await metricRow(pool, 13n, CHAIN_A))?.staking_apr).toBe('2.607142');
@@ -418,6 +541,800 @@ describe('rollup lane', () => {
       );
       expect(totalsRows[0]?.count).toBe('1');
       expect((await metricRow(pool, 14n, CHAIN_A))?.staking_apr).toBe('0.000000');
+      const { rows: anchors } = await pool.query<{ last_rate_at: string | null }>(
+        `SELECT last_rate_at::text AS last_rate_at FROM verse_totals WHERE verse_id = '13'`,
+      );
+      expect(anchors[0]?.last_rate_at).toBe(NOW.toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('reads only vaults whose lastRateAt moved after the first sweep', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 31n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 31n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+        }),
+      );
+      // 1,500 settled vaults that did not accrue recently: they belong to the
+      // first sweep (two Graph pages), not to the hourly change set. A regression
+      // back to a full walk would need two pages here and fail the count below.
+      for (let i = 0; i < 1_500; i += 1) {
+        const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
+        world.graphA.vaults.push(
+          vaultRow({
+            chainId: CHAIN_A,
+            vault,
+            deployedAt: NOW - 60n * DAY,
+            lastRateAt: NOW - 30n * DAY,
+          }),
+        );
+      }
+
+      await world.run(); // first round: the sweep walks every vault once
+      for (const graph of [world.graphA, world.graphB, world.graphC]) graph.requests.length = 0;
+
+      world.clock.now = NOW + HOUR;
+      const changed = world.graphA.vaults.find((row) => row.vault === VAULT_1.toLowerCase());
+      expect(changed).toBeDefined();
+      changed!.lastRateAt = (NOW + HOUR).toString();
+      changed!.lastRate = (1_100n * 10n ** 15n).toString();
+
+      const result = await world.run();
+      const vaultQueries = world.graphA.requests.filter((request) =>
+        request.query.includes('vaults('),
+      );
+      // One page for the single changed vault, not two pages for the settled set.
+      expect(vaultQueries).toHaveLength(1);
+      // The request must be the watermark-filtered one, not an unconditional walk.
+      expect(vaultQueries[0]?.variables.since).not.toBeUndefined();
+      expect(
+        world.graphA.requests.filter((request) => request.query.includes('yieldVault_in')),
+      ).toHaveLength(1);
+      // One probe per chain per round is the floor; it does not grow with the
+      // 1,500 settled vaults. B/C have nothing changed, so their probe is empty.
+      expect(
+        world.graphB.requests.filter((request) => request.query.includes('vaults(')),
+      ).toHaveLength(1);
+      expect(
+        world.graphC.requests.filter((request) => request.query.includes('vaults(')),
+      ).toHaveLength(1);
+      expect(result.scanned).toBe(1);
+      // +10% over the 7d window -> 0.10 x 365 / 7 = 5.214285 (truncated, 6dp).
+      expect((await metricRow(pool, 31n, CHAIN_A))?.staking_apr).toBe('5.214285');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps an accrual that appears only after the indexer head catches up', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 61n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 61n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW - 20n * MINUTE,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+      // The indexer head is 30 minutes behind: the accrual 20 minutes ago is not
+      // visible yet, so the first round cannot read it. The head arrives as a
+      // BigInt string here, exercising both wire shapes.
+      world.graphA.headTimestamp = NOW - 30n * MINUTE;
+      world.graphA.headTimestampAsString = true;
+      await world.run();
+      expect((await metricRow(pool, 61n, CHAIN_A))?.staking_apr).toBeNull();
+      const { rows } = await pool.query<{ changed_through: string | null }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.changed_through).toBe((NOW - 30n * MINUTE).toString());
+
+      // Next round: the indexer caught up. The watermark is the previous indexed
+      // head, so the query still reaches back before the missed accrual.
+      world.clock.now = NOW + HOUR;
+      world.graphA.headTimestamp = NOW + HOUR;
+      world.graphA.headTimestampAsString = false;
+      await world.run();
+      expect((await metricRow(pool, 61n, CHAIN_A))?.staking_apr).toBe('2.607142');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the watermark when the response carries no head', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = null;
+      await seedVerse(pool, { verseId: 71n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 71n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+      await world.run();
+      expect((await metricRow(pool, 71n, CHAIN_A))?.staking_apr).toBe('2.607142');
+      // A missing head cannot prove coverage: the watermark must stay at the
+      // initial value so the next round re-reads the same window.
+      const { rows } = await pool.query<{ changed_through: string | null }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.changed_through).toBe((NOW - 10n * MINUTE).toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('does not skip a later-visible accrual after a null-head round', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = NOW;
+      await world.run(); // complete the sweep at the real head NOW
+      await seedVerse(pool, { verseId: 161n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '161'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      // Round 2: no `_meta` head. The watermark must not advance to the wall
+      // clock, or round 3 would start after an accrual that only becomes
+      // visible once the indexer catches up.
+      world.clock.now = NOW + HOUR;
+      world.graphA.headTimestamp = null;
+      await world.run();
+      const { rows: afterNull } = await pool.query<{ changed_through: string | null }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(afterNull[0]?.changed_through).toBe(NOW.toString());
+
+      // The accrual lands after the null-head round; round 3 must still see it.
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 161n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 60n * DAY,
+          lastRateAt: NOW + 30n * MINUTE,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+      world.clock.now = NOW + 2n * HOUR;
+      world.graphA.headTimestamp = NOW + 2n * HOUR;
+      const result = await world.run();
+      expect(result.written).toBe(1);
+      expect((await metricRow(pool, 161n, CHAIN_A))?.staking_apr).toBe('2.607142');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the sweep cursor and skips decay when a sweep page mapping read fails', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = null;
+      // One old vault: the change probe is empty, so only the sweep reads it.
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_2,
+          deployedAt: NOW - 60n * DAY,
+          lastRateAt: NOW - 30n * DAY,
+        }),
+      );
+      await seedVerse(pool, { verseId: 81n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '81'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      world.graphA.failVerseMap = true;
+      const failed = await world.run();
+      expect(failed.written).toBe(0);
+      expect((await metricRow(pool, 81n, CHAIN_A))?.staking_apr).toBe('1.500000');
+      const state = () =>
+        pool
+          .query<{ sweep_cursor: string | null; swept_at: string | null }>(
+            `SELECT sweep_cursor, swept_at::text AS swept_at
+             FROM rollup_apr_state WHERE chain_id = $1`,
+            [CHAIN_A],
+          )
+          .then(({ rows }) => rows[0]);
+      // '' marks a started sweep whose first page failed; it resumes next round.
+      expect((await state())?.sweep_cursor).toBe('');
+      expect((await state())?.swept_at).toBeNull();
+
+      world.graphA.failVerseMap = false;
+      world.graphA.headTimestamp = NOW; // a real sweep can now prove the head
+      const healed = await world.run();
+      expect(healed.written).toBe(1); // the decay applies once the sweep can read
+      expect((await metricRow(pool, 81n, CHAIN_A))?.staking_apr).toBe('0.000000');
+      expect((await state())?.swept_at).not.toBeNull();
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the stored APR when the indexed head is stale, then decays once it is fresh', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 121n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '121'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 121n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 60n * DAY,
+          lastRateAt: NOW - 10n * DAY,
+        }),
+      );
+      // The indexer is two hours behind: "no newer accrual" cannot be proved.
+      world.graphA.headTimestamp = NOW - 2n * HOUR;
+      const stale = await world.run();
+      expect(stale.written).toBe(0);
+      expect((await metricRow(pool, 121n, CHAIN_A))?.staking_apr).toBe('1.500000');
+      const { rows: staleState } = await pool.query<{
+        swept_head: string | null;
+        sweep_cursor: string | null;
+      }>(
+        `SELECT swept_head::text AS swept_head, sweep_cursor
+         FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(staleState[0]?.swept_head).toBeNull();
+      // A stale short page must reset the cursor so the next round re-sweeps.
+      expect(staleState[0]?.sweep_cursor).toBeNull();
+
+      // Once the indexer catches up, the sweep proves the window and the same
+      // row is allowed to decay.
+      world.graphA.headTimestamp = NOW;
+      world.clock.now = NOW + 30n * MINUTE;
+      const fresh = await world.run();
+      expect(fresh.written).toBe(1);
+      expect((await metricRow(pool, 121n, CHAIN_A))?.staking_apr).toBe('0.000000');
+      const { rows: freshState } = await pool.query<{ swept_head: string | null }>(
+        `SELECT swept_head::text AS swept_head FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(freshState[0]?.swept_head).toBe(NOW.toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the stored APR while the subgraph reports indexing errors, then decays once clear', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 131n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '131'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 131n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 60n * DAY,
+          lastRateAt: NOW - 10n * DAY,
+        }),
+      );
+      world.graphA.hasIndexingErrors = true;
+      const errored = await world.run();
+      expect(errored.written).toBe(0);
+      expect((await metricRow(pool, 131n, CHAIN_A))?.staking_apr).toBe('1.500000');
+      const { rows: erroredState } = await pool.query<{
+        swept_head: string | null;
+        changed_through: string | null;
+      }>(
+        `SELECT swept_head::text AS swept_head, changed_through::text AS changed_through
+         FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(erroredState[0]?.swept_head).toBeNull();
+      // The indexing-error page must not advance the watermark: the next round
+      // has to re-read the same window.
+      expect(erroredState[0]?.changed_through).toBe((NOW - 10n * MINUTE).toString());
+
+      world.graphA.hasIndexingErrors = false;
+      const healed = await world.run();
+      expect(healed.written).toBe(1);
+      expect((await metricRow(pool, 131n, CHAIN_A))?.staking_apr).toBe('0.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the decay open across a fresh incremental round after the weekly sweep', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = NOW;
+      await world.run(); // first sweep completes at the real head NOW
+      await seedVerse(pool, { verseId: 141n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '141'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      // Two hours later the head is fresh again while the weekly sweep is not
+      // due. The completed-sweep proof is historical; the current freshness
+      // comes from this incremental round, so the quiet row must still decay.
+      world.clock.now = NOW + 2n * HOUR;
+      world.graphA.headTimestamp = NOW + 2n * HOUR;
+      const result = await world.run();
+      expect(result.written).toBe(1);
+      expect((await metricRow(pool, 141n, CHAIN_A))?.staking_apr).toBe('0.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('marks the chain degraded when the incremental head is stale', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = NOW;
+      await world.run(); // first sweep completes at the real head NOW
+      await seedVerse(pool, { verseId: 151n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '151'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      // The head does not move and the weekly sweep is not due: the lane cannot
+      // prove the current source is fresh, so the decay must stay closed and the
+      // round must count as degraded for the per-chain failure counter.
+      world.clock.now = NOW + 2n * HOUR;
+      const result = await world.run();
+      expect(result.written).toBe(0);
+      expect((await metricRow(pool, 151n, CHAIN_A))?.staking_apr).toBe('1.500000');
+      const { rows } = await pool.query<{ failures: number }>(
+        `SELECT failures FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.failures).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('forces a fresh sweep when a pre-migration state has no sweep head', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = NOW;
+      await world.run(); // completed sweep at NOW
+      await pool.query(
+        `UPDATE rollup_apr_state SET swept_head = NULL WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      await seedVerse(pool, { verseId: 171n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '171'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      const result = await world.run();
+      expect(result.written).toBe(1);
+      expect((await metricRow(pool, 171n, CHAIN_A))?.staking_apr).toBe('0.000000');
+      const { rows } = await pool.query<{ swept_head: string | null }>(
+        `SELECT swept_head::text AS swept_head FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.swept_head).toBe(NOW.toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the decay closed while a re-sweep is in flight without a sweep head', async () => {
+    const world = await setupWorld();
+    world.deps.sweepPagesPerRound = 1;
+    world.deps.bootstrapPagesPerRound = 1;
+    try {
+      world.graphA.headTimestamp = NOW;
+      await world.run(); // completed empty sweep at NOW
+      await pool.query(
+        `UPDATE rollup_apr_state SET swept_head = NULL WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      for (let i = 0; i < 1_500; i += 1) {
+        const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
+        world.graphA.vaults.push(
+          vaultRow({
+            chainId: CHAIN_A,
+            vault,
+            deployedAt: NOW - 60n * DAY,
+            lastRateAt: NOW - 30n * DAY,
+          }),
+        );
+      }
+      await seedVerse(pool, { verseId: 181n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '181'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      const result = await world.run();
+      expect(result.written).toBe(0);
+      expect((await metricRow(pool, 181n, CHAIN_A))?.staking_apr).toBe('1.500000');
+      const { rows } = await pool.query<{
+        swept_head: string | null;
+        sweep_cursor: string | null;
+      }>(
+        `SELECT swept_head::text AS swept_head, sweep_cursor
+         FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.swept_head).toBeNull();
+      expect(rows[0]?.sweep_cursor).not.toBeNull();
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('decays per chain: a degraded chain keeps its value, a fresh one decays', async () => {
+    const world = await setupWorld();
+    try {
+      await world.run(); // both chains complete the empty sweep: swept_at fresh, failures 0
+      await seedVerse(pool, { verseId: 91n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await seedVerse(pool, { verseId: 92n, chainId: CHAIN_B, landed: [CHAIN_B] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '91'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 84532
+         WHERE verse_id = '92'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      world.graphA.failVaultReads = true; // chain A's anchors are no longer proved fresh
+      const degraded = await world.run();
+      expect(degraded.written).toBe(1); // chain B's row decays, chain A's does not
+      expect((await metricRow(pool, 92n, CHAIN_B))?.staking_apr).toBe('0.000000');
+      expect((await metricRow(pool, 91n, CHAIN_A))?.staking_apr).toBe('1.500000');
+
+      world.graphA.failVaultReads = false;
+      const healed = await world.run();
+      expect(healed.written).toBe(1);
+      expect((await metricRow(pool, 91n, CHAIN_A))?.staking_apr).toBe('0.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('reports a health error only after repeated degraded rounds', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.failVaultReads = true;
+      await world.run(); // failures 1
+      await world.run(); // failures 2
+      await expect(world.run()).rejects.toThrow('degraded for 3 consecutive rounds'); // failures 3
+
+      world.graphA.failVaultReads = false;
+      const healed = await world.run();
+      const { rows } = await pool.query<{ failures: number }>(
+        `SELECT failures FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.failures).toBe(0);
+      expect(healed.written).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('hands a missing verse_totals row to the structure lane and retries the write', async () => {
+    const world = await setupWorld();
+    try {
+      await world.run(); // sweep complete, watermark stored, chain clean
+      await seedVerse(pool, { verseId: 101n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(`DELETE FROM verse_totals WHERE verse_id = '101'`);
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 101n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+      for (const graph of [world.graphA, world.graphB, world.graphC]) graph.requests.length = 0;
+
+      const first = await world.run();
+      expect(first.written).toBe(0);
+      const { rows: queued } = await pool.query<{ verse_id: string }>(
+        `SELECT verse_id::text AS verse_id FROM dirty WHERE lane = 'structure' AND chain_id = 421614`,
+      );
+      expect(queued.map((row) => row.verse_id)).toEqual(['101']);
+      // The watermark rewound onto the missed accrual instead of stepping over it.
+      const { rows: state } = await pool.query<{ changed_through: string | null }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(state[0]?.changed_through).toBe((NOW - 1n).toString());
+
+      // The structure lane's repair: the totals row exists again and the queue
+      // entry is settled (the structure lane clears it; simulated here).
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids)
+         VALUES ('101', 'UUSD', false, ARRAY[421614]::int[])`,
+      );
+      await pool.query(`DELETE FROM dirty WHERE lane = 'structure' AND verse_id = '101'`);
+
+      const second = await world.run();
+      expect(second.written).toBe(1);
+      expect((await metricRow(pool, 101n, CHAIN_A))?.staking_apr).toBe('2.607142');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('degrades a failed APR row and rewinds to retry it next round', async () => {
+    const world = await setupWorld();
+    try {
+      await world.run();
+      await seedVerse(pool, { verseId: 111n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '111'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 111n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+      world.deps.hooks = { failVerseWrite: (verseId) => verseId === 111n };
+      for (const graph of [world.graphA, world.graphB, world.graphC]) graph.requests.length = 0;
+
+      const failed = await world.run();
+      expect(failed.written).toBe(0);
+      // The stale anchor is degraded (NULL), so the decay cannot turn it into a
+      // fabricated 0 while the write is being retried.
+      const { rows: anchor } = await pool.query<{ last_rate_at: string | null }>(
+        `SELECT last_rate_at::text AS last_rate_at FROM verse_totals WHERE verse_id = '111'`,
+      );
+      expect(anchor[0]?.last_rate_at).toBeNull();
+      const { rows: state } = await pool.query<{ changed_through: string | null }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(state[0]?.changed_through).toBe((NOW - 1n).toString());
+
+      world.deps.hooks = {};
+      const healed = await world.run();
+      expect(healed.written).toBe(1);
+      expect((await metricRow(pool, 111n, CHAIN_A))?.staking_apr).toBe('2.607142');
+      const { rows: anchor2 } = await pool.query<{ last_rate_at: string | null }>(
+        `SELECT last_rate_at::text AS last_rate_at FROM verse_totals WHERE verse_id = '111'`,
+      );
+      expect(anchor2[0]?.last_rate_at).toBe(NOW.toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('decays a quiet APR to zero with a local UPDATE after the sweep is complete', async () => {
+    const world = await setupWorld();
+    try {
+      await world.run(); // complete the empty first sweep and store the watermark
+      await seedVerse(pool, { verseId: 41n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '41'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+      for (const graph of [world.graphA, world.graphB, world.graphC]) graph.requests.length = 0;
+
+      const result = await world.run();
+      // One empty watermark probe, not a vault walk: the decay itself is local.
+      const probes = world.graphA.requests.filter((request) =>
+        request.query.includes('vaults('),
+      );
+      expect(probes).toHaveLength(1);
+      expect(probes[0]?.variables.since).not.toBeUndefined();
+      expect(
+        world.graphA.requests.filter((request) => request.query.includes('yieldVault_in')),
+      ).toHaveLength(0);
+      expect(result.written).toBe(1);
+      expect((await metricRow(pool, 41n, CHAIN_A))?.staking_apr).toBe('0.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('resumes the backlog sweep from its cursor and restarts it weekly', async () => {
+    const world = await setupWorld();
+    world.deps.sweepPagesPerRound = 1;
+    world.deps.bootstrapPagesPerRound = 1;
+    try {
+      // Two Graph pages: 1,000 + 500 vaults with no verse mapping.
+      for (let i = 0; i < 1_500; i += 1) {
+        const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
+        world.graphA.vaults.push(
+          vaultRow({
+            chainId: CHAIN_A,
+            vault,
+            deployedAt: NOW - 60n * DAY,
+            lastRateAt: NOW - 30n * DAY,
+          }),
+        );
+      }
+      const state = () =>
+        pool
+          .query<{ sweep_cursor: string | null; swept_at: string | null }>(
+            `SELECT sweep_cursor, swept_at::text AS swept_at
+             FROM rollup_apr_state WHERE chain_id = $1`,
+            [CHAIN_A],
+          )
+          .then(({ rows }) => rows[0]);
+
+      await world.run(); // first page only; the cursor must survive the round
+      expect((await state())?.sweep_cursor).not.toBeNull();
+      expect((await state())?.swept_at).toBeNull();
+
+      await world.run(); // second page completes the sweep
+      expect((await state())?.sweep_cursor).toBeNull();
+      expect((await state())?.swept_at).toBe(NOW.toString());
+
+      // A completed sweep is redone after the weekly interval.
+      world.deps.sweepPagesPerRound = 50;
+      world.clock.now = NOW + 7n * DAY + HOUR;
+      await world.run();
+      expect((await state())?.sweep_cursor).toBeNull();
+      expect((await state())?.swept_at).toBe((NOW + 7n * DAY + HOUR).toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('decays in bounded batches so one round cannot exceed the statement timeout', async () => {
+    const world = await setupWorld();
+    world.deps.decayBatchRows = 100;
+    try {
+      await world.run(); // complete the empty sweep and store the watermark
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, staking_apr, last_rate_at, apr_chain_id)
+         SELECT g, 'UUSD', 1.5, $1::bigint, 421614 FROM generate_series(2001, 2250) AS g`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      const result = await world.run();
+      // 250 rows with a 100-row batch: one batch in the loop would leave 150.
+      expect(result.written).toBe(250);
+      const { rows } = await pool.query<{ n: string }>(
+        `SELECT count(*)::text AS n FROM verse_totals WHERE staking_apr = 0`,
+      );
+      expect(rows[0]?.n).toBe('250');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('skips the quiet-window decay when a chain read fails', async () => {
+    const world = await setupWorld();
+    try {
+      await world.run(); // complete the empty sweep and store the watermark
+      await seedVerse(pool, { verseId: 51n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '51'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      world.graphA.failVaultReads = true;
+      const failed = await world.run();
+      // A failed read leaves the anchor stale; decaying now would fabricate a 0.
+      expect(failed.written).toBe(0);
+      expect((await metricRow(pool, 51n, CHAIN_A))?.staking_apr).toBe('1.500000');
+
+      world.graphA.failVaultReads = false;
+      const healed = await world.run();
+      expect(healed.written).toBe(1);
+      expect((await metricRow(pool, 51n, CHAIN_A))?.staking_apr).toBe('0.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('skips the decay for a chain whose APR state read fails', async () => {
+    const world = await setupWorld();
+    try {
+      await world.run(); // complete the empty sweep and store the watermark
+      await seedVerse(pool, { verseId: 55n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals
+         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
+         WHERE verse_id = '55'`,
+        [(NOW - 10n * DAY).toString()],
+      );
+
+      const realPool = world.pool;
+      let failStateRead = true;
+      const flakyPool = {
+        query: (text: string, params?: unknown[]) => {
+          if (
+            failStateRead &&
+            text.includes('FROM rollup_apr_state') &&
+            params?.[0] === CHAIN_A
+          ) {
+            failStateRead = false;
+            throw new Error('state read failed (test)');
+          }
+          return realPool.query(text, params as unknown[]);
+        },
+      } as unknown as Pool;
+      world.deps.pool = flakyPool;
+
+      const result = await world.run();
+      // No state row proof for chain A this round: its row must keep the stored
+      // APR instead of decaying to 0. The other chains still run normally.
+      expect(result.written).toBe(0);
+      expect((await metricRow(pool, 55n, CHAIN_A))?.staking_apr).toBe('1.500000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('surfaces a lane error when every chain APR read fails', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.failVaultReads = true;
+      world.graphB.failVaultReads = true;
+      world.graphC.failVaultReads = true;
+      await expect(world.run()).rejects.toThrow('APR read failed on every chain');
     } finally {
       await world.pool.end();
     }
@@ -456,6 +1373,32 @@ describe('rollup lane', () => {
       expect(observations).toEqual([{ volume: (2n * E18).toString(), staleBuckets: 1 }]);
       expect(result.deletedBuckets).toBe(1);
       expect(await bucketHours(pool)).toEqual([(hourStart - 2n * HOUR).toString()]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('makes a no-trade verse a real zero without a bucket-table candidate scan', async () => {
+    const world = await setupWorld();
+    try {
+      // The structure/reconcile/backfill inserts omit volume_uasset_24h, so
+      // the column default publishes the real zero (spec §7) before the verse
+      // ever trades — no stale-bucket candidate arm is needed for it.
+      await pool.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+         VALUES (41, $1, 'locked')`,
+        [CHAIN_A],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids)
+         VALUES (41, 'UUSD', false, $1::int[])`,
+        [[CHAIN_A]],
+      );
+      expect((await metricRow(pool, 41n, CHAIN_A))?.volume_uasset_24h).toBe('0');
+
+      const result = await world.run();
+      expect(result).toMatchObject({ scanned: 0, written: 0 });
+      expect((await metricRow(pool, 41n, CHAIN_A))?.volume_uasset_24h).toBe('0');
     } finally {
       await world.pool.end();
     }

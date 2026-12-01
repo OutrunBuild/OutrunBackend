@@ -39,6 +39,7 @@ type FakeVerse = {
   flashGenesis: boolean;
   totalGenesisFunds: string;
   totalLeveragedInterest: string;
+  totalLeveragedDebt: string;
   totalPreorderFunds: string;
   participantCount: number;
   endTime: string;
@@ -65,6 +66,7 @@ function fakeVerse(p: {
     flashGenesis: false,
     totalGenesisFunds: (p.normal ?? 0n).toString(),
     totalLeveragedInterest: (p.leverage ?? 0n).toString(),
+    totalLeveragedDebt: ((p.leverage ?? 0n) * 10n).toString(),
     totalPreorderFunds: '0',
     participantCount: p.holders ?? 0,
     endTime: (p.ts + 100_000n).toString(),
@@ -75,10 +77,26 @@ function fakeVerse(p: {
   };
 }
 
+/**
+ * Answer only what the document asked for, as a real GraphQL server does. The
+ * verses block of every reader document is a flat field list, so its identifiers
+ * are exactly the fields a row may carry: a fixture key no document requests is
+ * dropped, and a decoder that still reads it fails the way it would in production
+ * (BigInt and list fields throw inside the reader; plain fields come back undefined).
+ */
+function pickRequested(query: string, row: FakeVerse): Partial<FakeVerse> {
+  const block = /verses\([^)]*\)\s*\{([^}]*)\}/.exec(query);
+  if (block === null) throw new Error('fake graph: the document selects no verses { ... } block');
+  const requested = new Set(block[1]!.trim().split(/\s+/));
+  return Object.fromEntries(Object.entries(row).filter(([key]) => requested.has(key)));
+}
+
 class FakeGraph {
   readonly url: string;
   readonly queries: string[] = [];
   rows: FakeVerse[] = [];
+  /** Answer the readiness probe the way a subgraph without the field does. */
+  probeError = false;
 
   private readonly server: Server;
 
@@ -106,7 +124,11 @@ class FakeGraph {
         target.queries.push(body.query);
         const variables = body.variables ?? {};
         let payload: unknown;
-        if (body.query.includes('IndexerReadiness')) {
+        if (body.query.includes('IndexerReadiness') && target.probeError) {
+          payload = {
+            errors: [{ message: 'Cannot query field `lastActivityAt` on type `Verse`' }],
+          };
+        } else if (body.query.includes('IndexerReadiness')) {
           const top = [...target.rows].sort(
             (a, b) => (BigInt(a.lastActivityAt) < BigInt(b.lastActivityAt) ? 1 : -1),
           )[0];
@@ -117,7 +139,9 @@ class FakeGraph {
           const wanted = (variables.ids as string[]).map((id) => BigInt(id));
           payload = {
             data: {
-              verses: target.rows.filter((row) => wanted.some((id) => id === BigInt(row.verseId))),
+              verses: target.rows
+                .filter((row) => wanted.some((id) => id === BigInt(row.verseId)))
+                .map((row) => pickRequested(body.query, row)),
               _meta: { block: { number: '777' } },
             },
           };
@@ -341,12 +365,15 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
       genesis_raised: (10n * E18).toString(),
       leverage_interest: (4n * E18).toString(),
       size_uasset: (14n * E18).toString(), // normal + leverage, preorder excluded
-      progress_sort: '50.000000', // max(10, 4) / 20 × 100
+      // Threshold-derived progress is published by the timed structure lane,
+      // not this request path; a new row stays NULL until that lane covers it.
+      progress_sort: null,
       local_holders: 3,
     });
     expect(row?.created_at?.getTime()).toBe(1_700_000_100 * 1000 - 1_000_000);
-    // Genesis market cap = 0.7 × (normal + leverage), non-null on the first call.
-    expect(row?.market_cap_uasset).toBe((9_800_000_000_000_000_000n).toString()); // 14e18 × 7/10
+    // Genesis market cap = 0.7 × (normal + leveraged principal), non-null on the first call:
+    // the 4 of interest borrows 40, so (10 + 40) × 7/10 — the interest-based 9.8e18 is gone.
+    expect(row?.market_cap_uasset).toBe((35_000_000_000_000_000_000n).toString());
 
     // Targeted: the recompute path never walks the chain's change stream —
     // the timed structure lane owns that watermark.
@@ -356,6 +383,13 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(await dirtyCount(world.pool)).toBe(1);
     const remainingDirty = await world.pool.query<{ lane: string }>('SELECT lane FROM dirty');
     expect(remainingDirty.rows.map((row) => row.lane)).toEqual(['treasury']);
+
+    // The request path defers the combo-wide refresh: it must not write the
+    // marker, or the timed lane would skip the batch.
+    const marker = await world.pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM threshold_state',
+    );
+    expect(marker.rows[0]?.count).toBe('0');
   });
 
   it('rejects a wrong or missing token with 401 and writes nothing', async () => {
@@ -376,6 +410,34 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(world.graph.queries).toEqual([]);
   });
 
+  it('answers a non-POST method with 405 before the token check', async () => {
+    const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
+
+    const get = await fetch(world.url);
+    expect(get.status).toBe(405);
+    expect(await get.json()).toEqual({ ok: false, error: 'method not allowed' });
+
+    // Not a 401: the method is rejected even without a token.
+    const put = await fetch(world.url, { method: 'PUT', body: '{}' });
+    expect(put.status).toBe(405);
+    expect(await rowCount(world.pool)).toBe(0);
+    expect(world.graph.queries).toEqual([]);
+  });
+
+  it('answers an unknown path with 404', async () => {
+    const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
+
+    const response = await fetch(`${world.url}/extra`, {
+      method: 'POST',
+      headers: { 'x-recompute-token': RECOMPUTE_TOKEN },
+      body: JSON.stringify({ chainId: CHAIN_A, verseId: '7' }),
+    });
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ ok: false, error: 'not found' });
+    expect(await rowCount(world.pool)).toBe(0);
+    expect(world.graph.queries).toEqual([]);
+  });
+
   it('is idempotent: a repeated call yields the same row values and no duplicate row', async () => {
     const world = await setupWorld([
       fakeVerse({ verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18, leverage: 4n * E18, holders: 3 }),
@@ -391,6 +453,10 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     // The idempotent replay re-enqueues the treasury request but never adds a
     // second row for the same (chain, verse, lane).
     expect(await dirtyCount(world.pool)).toBe(1);
+    const marker = await world.pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM threshold_state',
+    );
+    expect(marker.rows[0]?.count).toBe('0');
   });
 
   it('answers malformed JSON with 400', async () => {
@@ -399,6 +465,16 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     const response = await world.post('{"chainId": 421614, "verseId": ');
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ ok: false, error: 'invalid JSON body' });
+    expect(await rowCount(world.pool)).toBe(0);
+  });
+
+  it('answers an oversized body with 413', async () => {
+    const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
+
+    const oversized = JSON.stringify({ chainId: CHAIN_A, verseId: '7', padding: 'x'.repeat(64 * 1024) });
+    const response = await world.post(oversized);
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({ ok: false, error: 'request body too large' });
     expect(await rowCount(world.pool)).toBe(0);
   });
 
@@ -430,6 +506,17 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(await response.json()).toEqual({ ok: false, error: 'unknown chain 1' });
   });
 
+  it('rejects a verseId that does not fit in uint256 with 400 and names the limit', async () => {
+    const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
+
+    // 2^256 is still a 78-digit decimal string, so only the range check can reject it.
+    const response = await world.post({ chainId: CHAIN_A, verseId: (1n << 256n).toString() });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { ok: boolean; error: string; issues: string[] };
+    expect(body).toEqual({ ok: false, error: 'invalid body', issues: ['verseId: exceeds uint256'] });
+    expect(await rowCount(world.pool)).toBe(0);
+  });
+
   it('returns a structured error (not a crash) when the verse is not in the subgraph', async () => {
     const world = await setupWorld([]);
 
@@ -440,6 +527,49 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     // The handler is still alive for the next request.
     const again = await world.post({ chainId: CHAIN_A, verseId: '99' });
     expect(again.status).toBe(502);
+  });
+
+  it('answers an unready indexer with 503 and the probe reason, not "verse not found"', async () => {
+    const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
+    // A subgraph redeployed without the readiness field: the lane writes nothing.
+    world.graph.probeError = true;
+
+    const response = await world.post({ chainId: CHAIN_A, verseId: '7' });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      ok: false,
+      error:
+        'indexer not ready on chain 421614: indexer lacks lastActivityAt/totalLeveragedDebt: ' +
+        'Cannot query field `lastActivityAt` on type `Verse`',
+    });
+    expect(await rowCount(world.pool)).toBe(0);
+    // The request's own dirty row is left for the timed lane, untouched: a
+    // skipped chain must not burn an attempt (five would retire the row).
+    const { rows: dirty } = await world.pool.query<{ attempts: number }>(
+      `SELECT attempts FROM dirty WHERE chain_id = $1 AND verse_id = '7' AND lane = 'structure'`,
+      [CHAIN_A],
+    );
+    expect(dirty.map((row) => row.attempts)).toEqual([0]);
+  });
+
+  it('answers an unexpected failure with 500 and stays usable', async () => {
+    const world = await setupWorld([
+      fakeVerse({ verseId: 7n, ts: 1_700_000_100n }),
+      fakeVerse({ verseId: 8n, ts: 1_700_000_200n }),
+    ]);
+    // A dependency failing with a plain error (not a RecomputeError) is a bug, not a
+    // bad request or an upstream outage: the caller must not see it dressed up as one.
+    const enqueueDirty = world.deps.structure.dirty.enqueueDirty;
+    world.deps.structure.dirty.enqueueDirty = async () => {
+      throw new TypeError('queue down');
+    };
+
+    const response = await world.post({ chainId: CHAIN_A, verseId: '7' });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ ok: false, error: 'recompute failed' });
+
+    world.deps.structure.dirty.enqueueDirty = enqueueDirty;
+    expect((await world.post({ chainId: CHAIN_A, verseId: '8' })).status).toBe(200);
   });
 
   it('names the expected verseId wire type in the 400 issues', async () => {

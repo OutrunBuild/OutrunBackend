@@ -10,29 +10,35 @@
 //     structure lane still receives the repair request.
 //   - local_supply, re-read once a day for every sealed row: Transfer is not
 //     indexed, so cross-chain OFT movement changes each chain's share without
-//     changing the verse total (the locked-time read alone goes stale).
+//     changing the verse total (the locked-time read alone goes stale). A row
+//     without any supply is not re-read here: the comparison rotation queues
+//     it for the structure lane, which reads it at any stage.
 //
 // Candidate selection is a rotating PK window, not `updated_at`: updated_at is
 // a fleet-wide write marker (treasury/price refresh it), so an `updated_at <
 // now() - 7d` filter re-selects the same rows forever and starves the tail.
 // Each round reads the next `sampleSize` verse_ids after a persisted cursor
-// and wraps at the end of the chain. With R stored rows per chain the whole
-// table is verified once every ceil(R / sampleSize) rounds; the cursor lives
-// in the reconcile heartbeat note, so a restart resumes instead of restarting.
-// `stale` in the report is informational: how many of the examined rows had
-// not been touched by any lane for 7 days.
+// and wraps at the end of the chain. A window the Graph did not return in full
+// is retried for up to RECONCILE_SAMPLE_HOLD_ROUNDS rounds before the cursor
+// moves past it, so a permanently absent row costs a bounded delay instead of
+// stalling the rotation. With a complete Graph, R stored rows per chain are
+// verified once every ceil(R / sampleSize) rounds; the cursor lives in the
+// reconcile heartbeat note, so a restart resumes instead of restarting.
+// `dormantCandidates` in the report is informational: how many of the window's
+// rows had not been touched by any lane for 7 days.
 //
 // Failure paths never masquerade as a clean round: every swallowed error
 // increments `errors` and sets `partial`, the report is persisted for health,
 // and the worker records lane.lastError when the result is partial.
-import { DatabaseError, type Pool, type QueryResult, type QueryResultRow } from 'pg';
+import { type Pool, type QueryResult } from 'pg';
 import type { Logger } from 'pino';
+import type { Address } from 'viem';
 
 import type { Config } from '../config.ts';
-import { queryLong } from '../db.ts';
+import { queryLong, queryWithRetry as query } from '../db.ts';
 import { RECONCILE_LANE_ID } from '../health.ts';
-import type { DirtyStore } from '../ingest/dirty.ts';
-import type { GraphReader, VerseRow } from '../ingest/graph.ts';
+import { DIRTY_MAX_ATTEMPTS, requeueDirty, type DirtyStore } from '../ingest/dirty.ts';
+import { GRAPH_PAGE_MAX, type GraphReader, type VerseRow } from '../ingest/graph.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
@@ -50,13 +56,21 @@ export const DEFAULT_RECONCILE_SAMPLE_SIZE = 100;
 export const DEFAULT_RECONCILE_COVERAGE_DAYS = 30;
 /** The cadence the worker mounts and the self-gate enforces. */
 export const RECONCILE_LANE_MS = 24 * 60 * 60_000;
+/** The self-gate's start stamp; the report row keeps the completion + cursors. */
+export const RECONCILE_START_ID = 'reconcile-start';
 /** The old stale cutoff, now only used to label examined rows in the report. */
 export const RECONCILE_STALE_MS = 7 * 24 * 60 * 60_000;
 /** How many omni-incomplete rows are queued per chain per round. */
 export const DEFAULT_RECONCILE_OMNI_LIMIT = 1_000;
 
-/** The Graph's hard page cap; one existence check per page keeps memory flat. */
-const MISSING_CHECK_PAGE = 1000;
+/**
+ * Consecutive daily rounds a Graph-incomplete window is retried before the
+ * cursor moves past it. Covers a transient subgraph reindex; a row still absent
+ * after this many rounds is treated as permanently gone (redeploy/reorg) and
+ * reported instead of stalling the rotation forever.
+ */
+export const RECONCILE_SAMPLE_HOLD_ROUNDS = 3;
+
 /** Same batch size as the structure lane's supply multicall. */
 const SUPPLY_BATCH = 500;
 /** Keeps the heartbeat note bounded while counters stay exact. */
@@ -71,7 +85,7 @@ export type ReconcileDeps = {
   reader: GraphReader;
   /** The structure lane's RPC port (totalSupply + threshold reads). */
   ports: Pick<StructureLanePorts, 'readThresholds' | 'readTotalSupplies'>;
-  dirty: Pick<DirtyStore, 'enqueueDirty'>;
+  dirty: Pick<DirtyStore, 'enqueueDirty' | 'invalidateDirty' | 'enqueueOrReviveDirty'>;
   /** `Verse.governor` from the subgraph — decides whether a treasury exists. */
   governors: TreasuryGovernorReader;
   logger?: Logger;
@@ -81,7 +95,7 @@ export type ReconcileDeps = {
    * a full cycle on the target cadence.
    */
   sampleSize?: number;
-  /** Label threshold for the informational `stale` count (default 7 days). */
+  /** Label threshold for the informational `dormantCandidates` count (default 7 days). */
   staleAfterMs?: number;
   /** Omni-incomplete rows queued per chain per round (default 1000). */
   omniLimit?: number;
@@ -89,6 +103,14 @@ export type ReconcileDeps = {
   runIntervalMs?: number;
   /** Row-based read budget per second (defaults to config.writeRate). */
   readRate?: number;
+  /**
+   * The worker's shutdown signal. Once it aborts the round leaves at its next
+   * loop boundary: it rejects with the abort and writes no report. The one
+   * exception is the end of the last chain, past its last checkpoint: the
+   * chains are done there, so the round is finished instead of thrown away,
+   * and the optional landed-set probe is skipped unless it is already running.
+   */
+  signal?: AbortSignal;
 };
 
 /** The persisted diff plus the outcome the worker needs to surface failures. */
@@ -97,7 +119,10 @@ export type ReconcileResult = {
   mismatched: number;
   errors: number;
   partial: boolean;
-  /** Verses whose landed_chain_ids != the stored-row set; null = probe failed. */
+  /**
+   * Verses whose landed_chain_ids != the stored-row set; null = the probe
+   * failed or was skipped by a shutdown.
+   */
   landedDivergent: number | null;
   /** True when the self-gate found the previous round too recent. */
   skipped?: boolean;
@@ -112,8 +137,11 @@ export type ReconcileChainReport = {
   /** ceil(rows / sampleSize); null when rows is unknown or sampling is off. */
   coverageDays: number | null;
   missing: number;
+  /** Rotation-window rows this round; `graphMissing` is the unverified subset. */
   sampled: number;
-  /** Examined rows whose updated_at was older than staleAfterMs. */
+  /** Window rows the Graph did not return; >0 marks the round partial (cursor held up to the cap). */
+  graphMissing: number;
+  /** Window rows whose updated_at was older than staleAfterMs (includes graphMissing). */
   dormantCandidates: number;
   mismatched: number;
   supplyUpdated: number;
@@ -123,6 +151,8 @@ export type ReconcileChainReport = {
   partial: boolean;
   /** Keyset cursor for the next rotation window (0 = wrapped to the start). */
   nextSampleVerseId: string;
+  /** Consecutive Graph-incomplete holds carried into the next round (0 = none). */
+  nextSampleHoldRounds: number;
   /** Keyset cursor for the next omni-incomplete scan (0 = wrapped). */
   nextOmniVerseId: string;
 };
@@ -136,7 +166,10 @@ export type ReconcileMismatch = {
 };
 
 /** Per-chain cursors persisted in the heartbeat note between rounds. */
-export type ReconcileCursors = Record<string, { sampleVerseId: string; omniVerseId: string }>;
+export type ReconcileCursors = Record<
+  string,
+  { sampleVerseId: string; omniVerseId: string; sampleHoldRounds: number }
+>;
 
 export type ReconcileDiffReport = {
   generatedAt: string;
@@ -145,14 +178,17 @@ export type ReconcileDiffReport = {
   /** Rows handed to dirty(structure); never written by this lane. */
   mismatched: number;
   missing: number;
-  /** Examined rows untouched by any lane for staleAfterMs. */
+  /** Rotation-window rows untouched by any lane for staleAfterMs (includes Graph-missing rows). */
   dormantCandidates: number;
   supplyUpdated: number;
   treasuryQueued: number;
   omniQueued: number;
-  /** Verses whose landed_chain_ids != the stored-row set; null = probe failed. */
+  /**
+   * Verses whose landed_chain_ids != the stored-row set; null = the probe
+   * failed or was skipped by a shutdown.
+   */
   landedDivergent: number | null;
-  /** Rows compared against the Graph this round (the rotation window). */
+  /** Rotation-window rows this round; rows the Graph did not return are in each chain's graphMissing. */
   sampled: number;
   /**
    * Whole-table rotation period at this chain's sampleSize, max over chains:
@@ -174,12 +210,11 @@ type CandidateRow = {
   chain_id: number;
   stage: string;
   /** Verse-level identity from verse_totals; null when the row is missing. */
-  raise_asset: string | null;
-  flash_genesis: boolean | null;
   landed_chain_ids: number[] | null;
-  created_at_epoch: string | null;
   genesis_raised: string;
   leverage_interest: string;
+  /** NULL only on a row that predates migration 009: a diff against the Graph value re-queues it. */
+  leverage_debt: string | null;
   preorder_raised: string;
   local_holders: number | null;
   local_supply: string | null;
@@ -195,29 +230,13 @@ type ChainReportState = ReconcileChainReport & { mismatches: ReconcileMismatch[]
 
 type PreviousState = {
   recent: boolean;
-  cursors: Map<number, { sample: bigint; omni: bigint }>;
+  cursors: Map<number, { sample: bigint; omni: bigint; sampleHoldRounds: number }>;
 };
 
 type SupplyPageRow = { verse_id: string; local_supply: string | null };
 
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);
-}
-
-/** Spec §8.3: retry a deadlock (40P01) exactly once. */
-async function query<Row extends QueryResultRow>(
-  pool: Pool,
-  sql: string,
-  params: readonly unknown[],
-): Promise<QueryResult<Row>> {
-  try {
-    return await pool.query<Row>(sql, params as unknown[]);
-  } catch (error) {
-    if (error instanceof DatabaseError && error.code === '40P01') {
-      return await pool.query<Row>(sql, params as unknown[]);
-    }
-    throw error;
-  }
 }
 
 /** Mark the round partial and count one swallowed failure. */
@@ -236,12 +255,10 @@ const CANDIDATE_COLUMNS = `
   m.verse_id::text AS verse_id,
   m.chain_id,
   m.stage,
-  t.raise_asset,
-  t.flash_genesis,
   t.landed_chain_ids,
-  EXTRACT(EPOCH FROM m.created_at)::bigint::text AS created_at_epoch,
   m.genesis_raised::text AS genesis_raised,
   m.leverage_interest::text AS leverage_interest,
+  m.leverage_debt::text AS leverage_debt,
   m.preorder_raised::text AS preorder_raised,
   m.local_holders,
   m.local_supply::text AS local_supply,
@@ -270,11 +287,10 @@ export const ROTATION_SQL = `
 // Omni backfill channel: rows whose verse-level sum was never written while
 // every landed sibling row exists. The sibling NOT EXISTS keeps legitimately
 // incomplete verses (a landed chain has no row yet) out of the queue. The
-// omni_supply arm waits for its inputs the same way: supply is a post-lock
-// quantity (a genesis row legitimately has none) and a missing supply is
-// healed by the daily re-read below, so the arm fires only once every landed
-// row is past genesis and holds a supply — covering both never-written sums
-// and stale keep-last sums left behind after a sibling's supply healed.
+// omni_supply arm compares against the same readable-chain sum the structure
+// lane writes (SUM ignores a chain without a supply, exactly like the lane):
+// it covers never-written sums and sums left stale after the daily re-read or
+// a structure repair moved a chain's supply.
 const OMNI_PENDING_SQL = `
   SELECT m.verse_id::text AS verse_id
   FROM verse_metrics m
@@ -284,18 +300,10 @@ const OMNI_PENDING_SQL = `
     AND (
       COALESCE(t.omni_complete, false) = false
       OR t.omni_raised IS NULL
-      OR (
-        t.omni_supply IS DISTINCT FROM (
-          SELECT SUM(sibling.local_supply) FROM verse_metrics sibling
-          WHERE sibling.verse_id = m.verse_id
-            AND sibling.chain_id = ANY(t.landed_chain_ids)
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM verse_metrics sibling
-          WHERE sibling.verse_id = m.verse_id
-            AND sibling.chain_id = ANY(t.landed_chain_ids)
-            AND (sibling.stage = 'genesis' OR sibling.local_supply IS NULL)
-        )
+      OR t.omni_supply IS DISTINCT FROM (
+        SELECT SUM(sibling.local_supply) FROM verse_metrics sibling
+        WHERE sibling.verse_id = m.verse_id
+          AND sibling.chain_id = ANY(t.landed_chain_ids)
       )
     )
     AND NOT EXISTS (
@@ -326,7 +334,11 @@ const LANDED_DIVERGENT_SQL = `
 
 // Exported for the plan-regression test: the cursor always exists (-1 starts
 // before every non-negative verse id), so the PK range is usable on page one.
-// ORDER BY is qualified for the same reason as ROTATION_SQL.
+// ORDER BY is qualified for the same reason as ROTATION_SQL. Scope: sealed rows
+// only — their share moves with OFT transfers. A row without any supply (a
+// failed read, or one written before supplies were read at every stage) is
+// caught by the comparison rotation (`diffStructure`) and repaired by the
+// structure lane, whatever its stage.
 export const SUPPLY_PAGE_SQL = `
   SELECT verse_id::text AS verse_id, local_supply::text AS local_supply
   FROM verse_metrics
@@ -337,12 +349,17 @@ export const SUPPLY_PAGE_SQL = `
   LIMIT $3`;
 
 // The state read doubles as the self-gate: `recent` is computed by Postgres so
-// the app clock cannot disagree with the stored beat.
+// the app clock cannot disagree with the stored beat. It measures from the
+// round-start row, not the report's completion, so a round that finishes after
+// the tick boundary cannot push the next daily run to 48h.
 const PREVIOUS_STATE_SQL = `
-  SELECT note,
-         ($2::bigint > 0 AND beat_at > now() - ($2::bigint * interval '1 millisecond')) AS recent
-  FROM service_heartbeat
-  WHERE id = $1`;
+  SELECT report.note,
+         COALESCE(
+           $3::bigint > 0 AND start.beat_at > now() - ($3::bigint * interval '1 millisecond'),
+           false
+         ) AS recent
+  FROM (SELECT beat_at FROM service_heartbeat WHERE id = $2) AS start
+  FULL OUTER JOIN (SELECT note FROM service_heartbeat WHERE id = $1) AS report ON TRUE`;
 
 // Missing-row insert: the structure lane's first-sight structural columns for
 // the chain row, plus the verse-level identity row in verse_totals. A
@@ -351,11 +368,11 @@ const PREVIOUS_STATE_SQL = `
 const INSERT_MISSING_SQL = `
   INSERT INTO verse_metrics (
     verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, preorder_raised, local_holders, local_supply,
+    genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
     progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
     $1::numeric, $2, $3, to_timestamp($4::double precision),
-    $5::numeric, $6::numeric, $7::numeric, $8, NULL,
+    $5::numeric, $6::numeric, $12::numeric, $7::numeric, $8, NULL,
     $9::numeric, to_timestamp($10::double precision),
     to_timestamp($11::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO NOTHING`;
@@ -400,22 +417,31 @@ function diffStructure(
 
   const raiseAsset =
     raiseAssetOf(graphRow.chainId, graphRow.uAsset) ?? graphRow.uAsset.toLowerCase();
-  if (row.raise_asset !== raiseAsset) fields.push('raise_asset');
-  if (row.flash_genesis !== graphRow.flashGenesis) fields.push('flash_genesis');
-  // landed_chain_ids is first-insert identity (spec §8.3): no lane refreshes
-  // it, so diffing it would re-flag the same verse forever. The structure lane
-  // unions stored sibling sets when it computes omni_* instead.
-  if (row.created_at_epoch !== graphRow.registeredAtTimestamp.toString()) fields.push('created_at');
+  // created_at / raise_asset / flash_genesis are first-sight inserts (spec
+  // §8.1); landed_chain_ids is refreshed as a monotonic union on every
+  // structure/backfill write. The lane's update arms never remove a chain, so a
+  // stored extra chain cannot converge by re-running the lane this diff
+  // enqueues — the Graph's omnichainIds is the registration request set, not
+  // landing evidence. A missing verse_totals row is still repaired: the omni
+  // queue enqueues structure and its insert arm writes the identity columns.
   if (row.genesis_raised !== graphRow.genesisRaised.toString()) fields.push('genesis_raised');
   if (row.leverage_interest !== graphRow.leverageInterest.toString()) {
     fields.push('leverage_interest');
   }
+  // A stored NULL (row predating migration 009, or a re-read the queue gave up on)
+  // differs from every Graph value, so the daily rotation keeps re-queueing it.
+  if (row.leverage_debt !== graphRow.leveragedDebt.toString()) fields.push('leverage_debt');
   if (row.preorder_raised !== graphRow.preorderRaised.toString()) fields.push('preorder_raised');
   if (row.local_holders !== graphRow.participantCount) fields.push('local_holders');
+  // The supply is not a Graph field, but a row without one is the same kind of
+  // drift: the structure lane reads it at any stage (the memecoin exists from
+  // registration), so a missing value is a failed or pre-dating read.
+  if (row.local_supply === null) fields.push('local_supply');
 
   const legs: FundraisingLegs = {
     normal: graphRow.genesisRaised,
     leverage: graphRow.leverageInterest,
+    leverageDebt: graphRow.leveragedDebt,
     preorder: graphRow.preorderRaised,
   };
 
@@ -478,8 +504,10 @@ function decimalCursor(value: unknown): bigint | null {
  * Parse the previous round's note: the cursors are the only part reused. A
  * note from another lane/version is ignored (fresh cursor), never an error.
  */
-function parseCursors(note: string | null): Map<number, { sample: bigint; omni: bigint }> {
-  const out = new Map<number, { sample: bigint; omni: bigint }>();
+function parseCursors(
+  note: string | null,
+): Map<number, { sample: bigint; omni: bigint; sampleHoldRounds: number }> {
+  const out = new Map<number, { sample: bigint; omni: bigint; sampleHoldRounds: number }>();
   if (note === null) return out;
   let parsed: unknown;
   try {
@@ -493,7 +521,14 @@ function parseCursors(note: string | null): Map<number, { sample: bigint; omni: 
     if (!Number.isSafeInteger(chainId) || !isRecord(value)) continue;
     const sample = decimalCursor(value.sampleVerseId) ?? 0n;
     const omni = decimalCursor(value.omniVerseId) ?? 0n;
-    out.set(chainId, { sample, omni });
+    // Old notes predate the hold counter; a missing/invalid value is "no holds".
+    const sampleHoldRounds =
+      typeof value.sampleHoldRounds === 'number' &&
+      Number.isSafeInteger(value.sampleHoldRounds) &&
+      value.sampleHoldRounds >= 0
+        ? value.sampleHoldRounds
+        : 0;
+    out.set(chainId, { sample, omni, sampleHoldRounds });
   }
   return out;
 }
@@ -507,7 +542,7 @@ async function loadPreviousState(
     const { rows } = await query<{ note: string | null; recent: boolean }>(
       deps.pool,
       PREVIOUS_STATE_SQL,
-      [RECONCILE_LANE_ID, runIntervalMs.toString()],
+      [RECONCILE_LANE_ID, RECONCILE_START_ID, runIntervalMs.toString()],
     );
     const row = rows[0];
     if (row === undefined) return { recent: false, cursors: new Map() };
@@ -520,6 +555,24 @@ async function loadPreviousState(
       'reconcile previous-state read failed; gate and cursors unavailable this round',
     );
     return { recent: false, cursors: new Map() };
+  }
+}
+
+/**
+ * Give back the daily slot of a round that a graceful shutdown cut short: it
+ * never wrote a report, so its start stamp would hold the self-gate for a whole
+ * interval and the next process would skip the round the day was still owed.
+ * Only a round that knows it was interrupted does this — a crash leaves the
+ * stamp, which is what keeps a crash loop from re-walking the Graph.
+ */
+async function releaseStartStamp(deps: ReconcileDeps, log: Logger): Promise<void> {
+  try {
+    await query(deps.pool, 'DELETE FROM service_heartbeat WHERE id = $1', [RECONCILE_START_ID]);
+  } catch (error) {
+    log.warn(
+      { error: errorMessage(error) },
+      'reconcile start stamp could not be released; the next round waits for the daily interval',
+    );
   }
 }
 
@@ -542,7 +595,7 @@ async function insertMissingRow(
   raiseAssetOf: RaiseAssetResolver,
 ): Promise<InsertOutcome> {
   try {
-    await deps.dirty.enqueueDirty(graphRow.chainId, graphRow.verseId, 'structure');
+    await requeueDirty(deps.dirty, graphRow.chainId, graphRow.verseId, 'structure');
   } catch (error) {
     log.error(
       {
@@ -555,9 +608,33 @@ async function insertMissingRow(
     return 'failed';
   }
 
+  // First build is a spec read trigger too (spec §8.1/§16). A row reconcile
+  // inserts directly at locked never passes the structure lane's first-sight
+  // (`prior` already exists when structure drains) or its stage diff, so queue
+  // the treasury read here. A failure only loses the fast path — the reconcile
+  // rotation's missing-treasury repair remains the backstop.
+  if (
+    (graphRow.stage === 'locked' || graphRow.stage === 'unlocked') &&
+    (deps.config.treasuryWhitelist[graphRow.chainId]?.length ?? 0) > 0
+  ) {
+    try {
+      await requeueDirty(deps.dirty, graphRow.chainId, graphRow.verseId, 'treasury');
+    } catch (error) {
+      log.warn(
+        {
+          chainId: graphRow.chainId,
+          verseId: graphRow.verseId.toString(),
+          error: errorMessage(error),
+        },
+        'reconcile treasury enqueue failed; rotation repair remains the backstop',
+      );
+    }
+  }
+
   const legs: FundraisingLegs = {
     normal: graphRow.genesisRaised,
     leverage: graphRow.leverageInterest,
+    leverageDebt: graphRow.leveragedDebt,
     preorder: graphRow.preorderRaised,
   };
   const resolved = raiseAssetOf(graphRow.chainId, graphRow.uAsset);
@@ -586,6 +663,7 @@ async function insertMissingRow(
         progress === null ? null : progress.toFixed(6),
         graphRow.endTime.toString(),
         graphRow.unlockTime.toString(),
+        graphRow.leveragedDebt.toString(),
       ],
     );
     if ((result.rowCount ?? 0) > 0) {
@@ -615,7 +693,7 @@ async function insertMissingRow(
 /**
  * Graph-side missing-row check: walk every verse once a day and test each page
  * against the DB. The existence query is per page (1000 ids), so memory stays
- * flat regardless of verse count.
+ * flat regardless of verse count. Returns the verse ids inserted this round.
  */
 async function repairMissingRows(
   deps: ReconcileDeps,
@@ -625,9 +703,12 @@ async function repairMissingRows(
   raiseAssetOf: RaiseAssetResolver,
   pacer: Pacer,
   state: ChainReportState,
-): Promise<void> {
+): Promise<Set<string>> {
+  const inserted = new Set<string>();
   try {
-    for await (const page of deps.reader.fetchChangedVerses(chainId, 0n, '', MISSING_CHECK_PAGE)) {
+    const walk = deps.reader.fetchChangedVerses(chainId, 0n, '', GRAPH_PAGE_MAX, deps.signal);
+    for await (const page of walk) {
+      deps.signal?.throwIfAborted();
       if (page.verses.length === 0) continue;
       state.graphRows += page.verses.length;
       const ids = page.verses.map((row) => row.verseId.toString());
@@ -638,24 +719,27 @@ async function repairMissingRows(
         [chainId, ids],
       );
       const present = new Set(rows.map((row) => row.verse_id));
-      let inserted = 0;
+      let insertedCount = 0;
       for (const graphRow of page.verses) {
         if (present.has(graphRow.verseId.toString())) continue;
         const outcome = await insertMissingRow(deps, log, graphRow, thresholds, raiseAssetOf);
         if (outcome === 'inserted') {
           state.missing += 1;
-          inserted += 1;
+          inserted.add(graphRow.verseId.toString());
+          insertedCount += 1;
         } else if (outcome === 'failed') {
           fail(state, log, 'reconcile missing-row repair failed');
         }
       }
-      await pacer.pace(inserted);
+      await pacer.pace(insertedCount);
     }
   } catch (error) {
+    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
     // A failed walk leaves the chain's missing check partial; the next daily
     // round retries it. Never let one chain abort the others.
     fail(state, log, 'reconcile missing-row walk failed; chain report is partial', error);
   }
+  return inserted;
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +787,8 @@ async function compareCandidates(
   candidates: readonly CandidateRow[],
   thresholds: ReadonlyMap<string, bigint | null>,
   raiseAssetOf: RaiseAssetResolver,
+  /** Verse ids the missing-row repair inserted earlier this round. */
+  insertedThisRound: ReadonlySet<string>,
   state: ChainReportState,
 ): Promise<boolean> {
   if (candidates.length === 0) return true;
@@ -714,22 +800,36 @@ async function compareCandidates(
     const page = await deps.reader.fetchVersesByIds(
       chainId,
       candidates.map((candidate) => BigInt(candidate.verse_id)),
+      deps.signal,
     );
     graphById = new Map(page.verses.map((row) => [row.verseId.toString(), row]));
   } catch (error) {
+    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
     // The cursor must not advance: these rows were not actually verified.
     fail(state, log, 'reconcile comparison read failed; window not advanced', error);
     return false;
   }
 
+  let missingFromGraph = 0;
   for (const candidate of candidates) {
     const graphRow = graphById.get(candidate.verse_id);
-    if (graphRow === undefined) continue;
-    const fields = diffStructure(candidate, graphRow, thresholds, raiseAssetOf);
+    if (graphRow === undefined) {
+      // Absence is not a match: the row was never compared, so the window must
+      // not advance past it (same contract as the read throw above). Not queued
+      // for structure: that lane cannot repair a verse the Graph lacks.
+      missingFromGraph += 1;
+      continue;
+    }
+    const fields = diffStructure(candidate, graphRow, thresholds, raiseAssetOf).filter(
+      // A row inserted earlier this round is already queued for the structure
+      // lane, which reads its supply: reporting the missing one would count
+      // the same repair twice.
+      (field) => !(field === 'local_supply' && insertedThisRound.has(candidate.verse_id)),
+    );
     if (fields.length === 0) continue;
     state.mismatched += 1;
     try {
-      await deps.dirty.enqueueDirty(chainId, BigInt(candidate.verse_id), 'structure');
+      await requeueDirty(deps.dirty, chainId, BigInt(candidate.verse_id), 'structure');
     } catch (error) {
       fail(state, log, 'reconcile mismatch enqueue failed', error);
     }
@@ -742,6 +842,10 @@ async function compareCandidates(
       });
     }
   }
+  // The hold/advance policy lives in reconcileChain (it needs the persisted
+  // consecutive-hold count); the comparator only records what it could not
+  // verify.
+  if (missingFromGraph > 0) state.graphMissing += missingFromGraph;
   return true;
 }
 
@@ -768,6 +872,7 @@ async function refreshSupplies(
   // and the query never needs a NULL-cursor OR branch.
   let cursor = '-1';
   while (true) {
+    deps.signal?.throwIfAborted();
     // The daily supply pass walks every sealed row; it is the second known
     // long scan and gets the elevated per-query timeout.
     const page: QueryResult<SupplyPageRow> = await queryLong<SupplyPageRow>(
@@ -795,11 +900,27 @@ async function refreshSupplies(
       const value = read.get(row.verse_id);
       if (value === undefined || value === null) continue;
       if (row.local_supply !== null && BigInt(row.local_supply) === value) continue;
+      // The supply write and its price nudge must not diverge: one statement
+      // commits both, so a failure leaves the row stale for the next daily
+      // pass instead of updating supply without its recompute. The upsert
+      // mirrors enqueueOrReviveDirty: a fresh invalidation, and attempts reset
+      // only at the cap.
       await query(
         deps.pool,
-        `UPDATE verse_metrics SET local_supply = $3::numeric, updated_at = now()
-         WHERE chain_id = $1 AND verse_id = $2::numeric`,
-        [chainId, row.verse_id, value.toString()],
+        `WITH updated AS (
+           UPDATE verse_metrics
+           SET local_supply = $3::numeric, updated_at = now()
+           WHERE chain_id = $1 AND verse_id = $2::numeric
+           RETURNING verse_id
+         )
+         INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         SELECT $1::int, updated.verse_id, 'price', 0, now()
+         FROM updated
+         ON CONFLICT (chain_id, verse_id, lane) DO UPDATE
+         SET invalidated_at = now(),
+             attempts = CASE WHEN dirty.attempts >= $4::int THEN 0 ELSE dirty.attempts END,
+             next_attempt_at = CASE WHEN dirty.attempts >= $4::int THEN now() ELSE dirty.next_attempt_at END`,
+        [chainId, row.verse_id, value.toString(), DIRTY_MAX_ATTEMPTS],
       );
       state.supplyUpdated += 1;
       updated += 1;
@@ -819,31 +940,76 @@ async function refreshSupplies(
  * (treasury_usd is null with empty balances) and whose governor exists on a
  * whitelisted landed chain gets a dirty(treasury) row. The treasury lane does
  * the actual balance read; this lane only detects the gap.
+ *
+ * Governor probes are grouped per chain and resolved in pages: an unsettled
+ * verse has no governor on any landed chain, so the per-verse loop this lane
+ * used to run spent one subgraph POST per verse per chain just to confirm null.
+ * A failed page is counted once and leaves only that page's ids unresolved;
+ * the pages that already resolved still feed the enqueue pass, so a transient
+ * page failure cannot drop the whole chain's repairs for a rotation cycle.
+ * The boolean result is whether every governor conclusion completed; false
+ * holds the sample cursor so the same window is retried next round.
  */
 async function queueMissingTreasury(
   deps: ReconcileDeps,
   log: Logger,
   candidates: readonly CandidateRow[],
   state: ChainReportState,
-): Promise<void> {
+): Promise<boolean> {
+  const missing: { verseId: bigint; chains: number[] }[] = [];
+  const idsByChain = new Map<number, Set<string>>();
   for (const candidate of candidates) {
     if (!treasuryMissing(candidate)) continue;
     const verseId = BigInt(candidate.verse_id);
     const chains = [
       ...new Set([candidate.chain_id, ...(candidate.landed_chain_ids ?? [])]),
-    ].sort((a, b) => a - b);
+    ]
+      .sort((a, b) => a - b)
+      .filter((chainId) => (deps.config.treasuryWhitelist[chainId]?.length ?? 0) > 0);
+    if (chains.length === 0) continue;
+    missing.push({ verseId, chains });
+    const verseKey = verseId.toString();
     for (const chainId of chains) {
-      if ((deps.config.treasuryWhitelist[chainId]?.length ?? 0) === 0) continue;
-      let governor: string | null;
-      try {
-        governor = await deps.governors.resolveGovernor(chainId, verseId);
-      } catch (error) {
-        fail(state, log, 'reconcile governor read failed; treasury gap not concluded', error);
-        continue;
+      const ids = idsByChain.get(chainId) ?? new Set<string>();
+      ids.add(verseKey);
+      idsByChain.set(chainId, ids);
+    }
+  }
+
+  const resolvedByChain = new Map<number, Map<string, Address | null>>();
+  let concluded = true;
+  for (const [chainId, ids] of idsByChain) {
+    try {
+      const result = await deps.governors.resolveGovernors(
+        chainId,
+        [...ids].map((id) => BigInt(id)),
+        deps.signal,
+      );
+      resolvedByChain.set(chainId, result.resolved);
+      if (result.failed > 0) {
+        concluded = false;
+        fail(
+          state,
+          log,
+          `reconcile governor read failed on chain ${chainId} (${result.failed} failure(s)); treasury gap partially concluded`,
+          result.failure,
+        );
       }
+    } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      concluded = false;
+      fail(state, log, 'reconcile governor read failed; treasury gap not concluded', error);
+    }
+  }
+
+  for (const { verseId, chains } of missing) {
+    for (const chainId of chains) {
+      const resolved = resolvedByChain.get(chainId);
+      if (resolved === undefined) continue;
+      const governor = resolved.get(verseId.toString()) ?? null;
       if (governor === null) continue;
       try {
-        await deps.dirty.enqueueDirty(chainId, verseId, 'treasury');
+        await requeueDirty(deps.dirty, chainId, verseId, 'treasury');
         state.treasuryQueued += 1;
       } catch (error) {
         fail(state, log, 'reconcile treasury enqueue failed', error);
@@ -851,6 +1017,7 @@ async function queueMissingTreasury(
       break;
     }
   }
+  return concluded;
 }
 
 /**
@@ -886,7 +1053,7 @@ async function queueOmniPending(
   }
   for (const row of rows) {
     try {
-      await deps.dirty.enqueueDirty(chainId, BigInt(row.verse_id), 'structure');
+      await requeueDirty(deps.dirty, chainId, BigInt(row.verse_id), 'structure');
       state.omniQueued += 1;
     } catch (error) {
       fail(state, log, 'reconcile omni enqueue failed; cursor not advanced', error);
@@ -951,7 +1118,7 @@ async function reconcileChain(
   coverageDays: number,
   staleAfterMs: number,
   omniLimit: number,
-  cursor: { sample: bigint; omni: bigint },
+  cursor: { sample: bigint; omni: bigint; sampleHoldRounds: number },
   raiseAssetOf: RaiseAssetResolver,
 ): Promise<ChainReportState> {
   const state: ChainReportState = {
@@ -961,6 +1128,7 @@ async function reconcileChain(
     coverageDays: null,
     missing: 0,
     sampled: 0,
+    graphMissing: 0,
     dormantCandidates: 0,
     mismatched: 0,
     supplyUpdated: 0,
@@ -969,6 +1137,7 @@ async function reconcileChain(
     errors: 0,
     partial: false,
     nextSampleVerseId: cursor.sample.toString(),
+    nextSampleHoldRounds: cursor.sampleHoldRounds,
     nextOmniVerseId: cursor.omni.toString(),
     mismatches: [],
   };
@@ -987,12 +1156,23 @@ async function reconcileChain(
   const writePacer = createSharedWritePacer(deps.config.writeRate);
   const readPacer = createPacer(deps.readRate ?? deps.config.writeRate);
 
-  await repairMissingRows(deps, log, chainId, thresholdRead.thresholds, raiseAssetOf, writePacer, state);
+  const insertedThisRound = await repairMissingRows(
+    deps,
+    log,
+    chainId,
+    thresholdRead.thresholds,
+    raiseAssetOf,
+    writePacer,
+    state,
+  );
 
   // Without thresholds every progress comparison would be skipped; advancing
   // the window would silently drop those rows for a whole coverage cycle, so
   // the window stays put and the next round retries it.
   let sampleCursor = cursor.sample;
+  let nextSampleCursor = sampleCursor;
+  let sampleHoldRounds = cursor.sampleHoldRounds;
+  let compared = false;
   let candidates: CandidateRow[] = [];
   if (thresholdRead.ok) {
     const loaded = await loadCandidates(
@@ -1005,28 +1185,63 @@ async function reconcileChain(
       state,
     );
     candidates = loaded.candidates;
-    const compared = await compareCandidates(
+    nextSampleCursor = loaded.nextCursor;
+    compared = await compareCandidates(
       deps,
       log,
       chainId,
       candidates,
       thresholdRead.thresholds,
       raiseAssetOf,
+      insertedThisRound,
       state,
     );
-    if (compared) sampleCursor = loaded.nextCursor;
   }
 
   try {
     await refreshSupplies(deps, log, chainId, writePacer, readPacer, state);
   } catch (error) {
+    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
     fail(state, log, 'reconcile supply refresh failed; chain report is partial', error);
   }
+  let treasuryConcluded = true;
   try {
-    await queueMissingTreasury(deps, log, candidates, state);
+    treasuryConcluded = await queueMissingTreasury(deps, log, candidates, state);
   } catch (error) {
+    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+    treasuryConcluded = false;
     fail(state, log, 'reconcile treasury scan failed; chain report is partial', error);
   }
+  // A Graph-incomplete window is retried, but not forever: after
+  // RECONCILE_SAMPLE_HOLD_ROUNDS consecutive rounds the row is treated as
+  // permanently gone (subgraph redeploy/reorg), reported, and the rotation
+  // moves past it. A clean comparison resets the counter.
+  let holdWindow = compared;
+  if (compared && state.graphMissing > 0) {
+    sampleHoldRounds += 1;
+    if (sampleHoldRounds < RECONCILE_SAMPLE_HOLD_ROUNDS) {
+      fail(
+        state,
+        log,
+        `reconcile comparison incomplete: ${state.graphMissing} row(s) missing from the Graph; window not advanced (hold ${sampleHoldRounds}/${RECONCILE_SAMPLE_HOLD_ROUNDS})`,
+      );
+      holdWindow = false;
+    } else {
+      fail(
+        state,
+        log,
+        `reconcile comparison incomplete: ${state.graphMissing} row(s) missing from the Graph; window advanced after ${RECONCILE_SAMPLE_HOLD_ROUNDS} held rounds`,
+      );
+      sampleHoldRounds = 0;
+    }
+  } else if (compared) {
+    sampleHoldRounds = 0;
+  }
+  // A partial governor read leaves some rows unexamined; advancing the window
+  // would skip them until the rotation wraps (coverageDays). Hold the window,
+  // matching the threshold-failure contract above.
+  if (holdWindow && treasuryConcluded) sampleCursor = nextSampleCursor;
+  state.nextSampleHoldRounds = sampleHoldRounds;
 
   let omniCursor = cursor.omni;
   try {
@@ -1045,10 +1260,15 @@ async function reconcileChain(
  * previous heartbeat first: a round that ran less than runIntervalMs ago is
  * skipped (deploy/crash loops must not trigger full Graph walks). The full
  * diff report is persisted in service_heartbeat for health, and the returned
- * outcome tells the worker whether the round was partial.
+ * outcome tells the worker whether the round was partial. A round cut short by
+ * a graceful shutdown writes no report and gives its start stamp back, so the
+ * next process runs the round the day is still owed; a crash keeps the stamp.
+ * The end of the last chain is the exception: past its last checkpoint the
+ * round is finished as it stands (see `signal`).
  */
 export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult> {
   const log = deps.logger ?? defaultLogger;
+  deps.signal?.throwIfAborted();
   const sampleSize = deps.sampleSize ?? DEFAULT_RECONCILE_SAMPLE_SIZE;
   const coverageDays = deps.config.reconcileCoverageDays ?? DEFAULT_RECONCILE_COVERAGE_DAYS;
   const staleAfterMs = deps.staleAfterMs ?? RECONCILE_STALE_MS;
@@ -1072,10 +1292,49 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
     };
   }
 
+  // Stamp the round start: the report (written at the end) carries cursors and
+  // counters, but the next tick must measure the daily interval from when this
+  // round began, not when it finished. From here on an abort owes the stamp back.
+  deps.signal?.throwIfAborted();
+  await beatHeartbeat(deps.pool, { id: RECONCILE_START_ID });
+  try {
+    return await reconcileFromStart(deps, log, {
+      sampleSize,
+      coverageDays,
+      staleAfterMs,
+      omniLimit,
+      raiseAssetOf,
+      cursors: previous.cursors,
+    });
+  } catch (error) {
+    if (deps.signal?.aborted) await releaseStartStamp(deps, log);
+    throw error;
+  }
+}
+
+/** What the self-gate settled for the round now under way. */
+type ReconcileRound = {
+  sampleSize: number;
+  coverageDays: number;
+  staleAfterMs: number;
+  omniLimit: number;
+  raiseAssetOf: RaiseAssetResolver;
+  /** Per-chain cursors the previous completed round left. */
+  cursors: PreviousState['cursors'];
+};
+
+/** The round proper: every chain, then the landed-set probe and the report. */
+async function reconcileFromStart(
+  deps: ReconcileDeps,
+  log: Logger,
+  round: ReconcileRound,
+): Promise<ReconcileResult> {
+  const { sampleSize, coverageDays, staleAfterMs, omniLimit, raiseAssetOf, cursors } = round;
   const chains: ReconcileChainReport[] = [];
   const mismatches: ReconcileMismatch[] = [];
   for (const chainId of deps.config.chains) {
-    const cursor = previous.cursors.get(chainId) ?? { sample: 0n, omni: 0n };
+    deps.signal?.throwIfAborted();
+    const cursor = cursors.get(chainId) ?? { sample: 0n, omni: 0n, sampleHoldRounds: 0 };
     try {
       const state = await reconcileChain(
         deps,
@@ -1095,6 +1354,7 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
         coverageDays: state.coverageDays,
         missing: state.missing,
         sampled: state.sampled,
+        graphMissing: state.graphMissing,
         dormantCandidates: state.dormantCandidates,
         mismatched: state.mismatched,
         supplyUpdated: state.supplyUpdated,
@@ -1103,10 +1363,12 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
         errors: state.errors,
         partial: state.partial,
         nextSampleVerseId: state.nextSampleVerseId,
+        nextSampleHoldRounds: state.nextSampleHoldRounds,
         nextOmniVerseId: state.nextOmniVerseId,
       });
       mismatches.push(...state.mismatches);
     } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       // Last-resort guard: keep the chain in the report (and its cursor
       // unchanged) instead of losing the failure from the diff entirely.
       log.error(
@@ -1120,6 +1382,7 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
         coverageDays: null,
         missing: 0,
         sampled: 0,
+        graphMissing: 0,
         dormantCandidates: 0,
         mismatched: 0,
         supplyUpdated: 0,
@@ -1128,21 +1391,29 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
         errors: 1,
         partial: true,
         nextSampleVerseId: cursor.sample.toString(),
+        nextSampleHoldRounds: cursor.sampleHoldRounds,
         nextOmniVerseId: cursor.omni.toString(),
       });
     }
   }
 
   // Verse-level integrity probe (see LANDED_DIVERGENT_SQL): one count over
-  // all verses, so it runs at round level, not per chain. The third known
+  // all verses, so it runs at round level, not per chain. Another known
   // full-table scan, hence queryLong (see db.ts). A failed probe is reported
   // as null — it must not fail the round's real findings.
   let landedDivergent: number | null = null;
-  try {
-    const probe = await queryLong<{ divergent: number }>(deps.pool, LANDED_DIVERGENT_SQL, []);
-    landedDivergent = probe.rows[0]?.divergent ?? null;
-  } catch (error) {
-    log.error({ error: errorMessage(error) }, 'landed-set divergence probe failed');
+  if (deps.signal?.aborted) {
+    // Past the last chain no checkpoint remains. Its chains are done, so the
+    // round is finished rather than thrown away for a re-walk on the next
+    // start: only this optional probe, itself a full-table scan, is dropped.
+    log.info({ landedDivergent: null }, 'landed-set probe skipped: shutdown in progress');
+  } else {
+    try {
+      const probe = await queryLong<{ divergent: number }>(deps.pool, LANDED_DIVERGENT_SQL, []);
+      landedDivergent = probe.rows[0]?.divergent ?? null;
+    } catch (error) {
+      log.error({ error: errorMessage(error) }, 'landed-set divergence probe failed');
+    }
   }
 
   const sum = (pick: (chain: ReconcileChainReport) => number): number =>
@@ -1183,7 +1454,11 @@ export async function runReconcile(deps: ReconcileDeps): Promise<ReconcileResult
     cursors: Object.fromEntries(
       chains.map((chain) => [
         String(chain.chainId),
-        { sampleVerseId: chain.nextSampleVerseId, omniVerseId: chain.nextOmniVerseId },
+        {
+          sampleVerseId: chain.nextSampleVerseId,
+          omniVerseId: chain.nextOmniVerseId,
+          sampleHoldRounds: chain.nextSampleHoldRounds,
+        },
       ]),
     ),
   };

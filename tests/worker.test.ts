@@ -15,7 +15,7 @@ import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { pino } from 'pino';
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -29,7 +29,7 @@ import {
 } from 'viem';
 
 import { loadConfig, type Config } from '../src/config.ts';
-import { health } from '../src/health.ts';
+import { STRUCTURE_LANE_ID, health } from '../src/health.ts';
 import { createDirtyStore, type DirtyStore } from '../src/ingest/dirty.ts';
 import type { GraphReader, VersePage } from '../src/ingest/graph.ts';
 import { createWatermarkStore } from '../src/ingest/watermark.ts';
@@ -42,7 +42,13 @@ import {
   toTreasuryPriceSnapshot,
   type UsdSnapshotReader,
 } from '../src/prices/usd-snapshot.ts';
-import { startWorker, WorkerBusyError, type WorkerDeps } from '../src/worker.ts';
+import {
+  ADVISORY_LOCK_KEY,
+  startWorker,
+  stopWithinGrace,
+  WorkerBusyError,
+  type WorkerDeps,
+} from '../src/worker.ts';
 
 const CHAIN_A = 421614;
 const GOVERNOR = '0x00000000000000000000000000000000000000e0' as Address;
@@ -62,6 +68,8 @@ const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 class FakeIndexer {
   url: string;
   mode: 'ready' | 'error' = 'ready';
+  /** Holds a readiness answer back, so a shutdown can land while it is in flight. */
+  probeDelayMs = 0;
 
   private readonly server: Server;
 
@@ -88,7 +96,15 @@ class FakeIndexer {
             );
             return;
           }
-          res.end(JSON.stringify({ data: { verses: [{ lastActivityAt: '1700000000' }] } }));
+          const answer = JSON.stringify({ data: { verses: [{ lastActivityAt: '1700000000' }] } });
+          const delayMs = target?.probeDelayMs ?? 0;
+          if (delayMs > 0) {
+            setTimeout(() => {
+              if (!res.destroyed) res.end(answer);
+            }, delayMs);
+            return;
+          }
+          res.end(answer);
           return;
         }
         // Every other lane document reads an empty dataset.
@@ -140,6 +156,9 @@ function idleTreasury(): WorkerDeps['treasury'] {
   const governors: TreasuryGovernorReader = {
     async resolveGovernor() {
       return null;
+    },
+    async resolveGovernors() {
+      return { resolved: new Map(), failed: 0 };
     },
   };
   return { balances, governors, prices: () => ({}) };
@@ -270,13 +289,12 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 
 // Tests
 // ---------------------------------------------------------------------------
 
-describe('worker main loop', () => {
+describe.skipIf(!databaseUrl)('worker main loop', () => {
   let pool: Pool;
   let indexer: FakeIndexer;
   let config: Config;
 
   beforeAll(async () => {
-    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
     indexer = await FakeIndexer.start();
     config = loadConfig({
@@ -296,13 +314,17 @@ describe('worker main loop', () => {
   });
 
   beforeEach(async () => {
-    if (!databaseUrl) return;
     indexer.mode = 'ready';
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    // Same set as the rollup suite: the rollup lane persists volume buckets and
+    // its APR failure counter, which would otherwise outlive a test and flip
+    // the next test's health verdict.
+    await pool.query(
+      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state,
+                dirty, service_heartbeat, rollup_apr_state`,
+    );
   });
 
   afterAll(async () => {
-    if (!databaseUrl) return;
     await indexer.close();
     await pool.end();
   });
@@ -337,6 +359,118 @@ describe('worker main loop', () => {
     };
   }
 
+  /** Reads every whitelisted balance as zero behind a governor: syncBalances writes. */
+  function drainingTreasury(): WorkerDeps['treasury'] {
+    return {
+      balances: {
+        async readBalances(_chainId, _holder, tokens) {
+          const out = new Map<string, bigint | null>();
+          for (const token of tokens) out.set(token.address.toLowerCase(), 0n);
+          return out;
+        },
+      },
+      governors: {
+        async resolveGovernor() {
+          return GOVERNOR;
+        },
+        async resolveGovernors(_chainId, verseIds) {
+          return {
+            resolved: new Map(verseIds.map((verseId) => [verseId.toString(), GOVERNOR])),
+            failed: 0,
+          };
+        },
+      },
+      prices: () => ({}),
+    };
+  }
+
+  /** One verse + a treasury retry, as a CLI run that closed the gate leaves them. */
+  async function seedLegacyTreasuryRetry(cursor: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO sync_state
+         (chain_id, backfill_done, last_activity_ts, last_activity_verse,
+          scanned_through_ts, scanned_through_block, updated_at, backfill_cursor)
+       VALUES ($1, false, 1000000, '1', 1000000, 900, now(), $2::jsonb)`,
+      [CHAIN_A, cursor],
+    );
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('1', $1, 'locked')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids)
+       VALUES ('1', 'UUSD', false, ARRAY[$1::int])`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       VALUES ($1, '1', 'treasury', 0, now())`,
+      [CHAIN_A],
+    );
+  }
+
+  it('takes no lock and starts nothing when stop() lands while the lock session is connecting', async () => {
+    const gate = createGate();
+    const client = new Client({ connectionString: databaseUrl });
+    const realConnect = client.connect.bind(client);
+    // Hold the session open: the shutdown below lands inside start()'s await.
+    client.connect = async () => {
+      await gate.promise;
+      return realConnect();
+    };
+    const worker = startWorker(baseDeps({ createLockClient: () => client }));
+    try {
+      const starting = worker.start();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await worker.stop();
+      expect(worker.status().started).toBe(false);
+      gate.release();
+      await starting.catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      // The stopped worker must not come back to life through the lock that was
+      // already on its way in.
+      expect(worker.status().started).toBe(false);
+      expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
+      const holders = await pool.query(
+        `SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        [ADVISORY_LOCK_KEY],
+      );
+      expect(holders.rows).toHaveLength(0);
+    } finally {
+      gate.release();
+      await worker.stop();
+      await client.end().catch(() => {});
+    }
+  }, 15_000);
+
+  it('starts nothing from a readiness retry that was in flight when stop() ran', async () => {
+    indexer.mode = 'error';
+    // Long enough that the first retry is still ahead when the delay is armed.
+    const worker = startWorker(baseDeps({ readinessRetryMs: 200 }));
+    try {
+      const status = await worker.start();
+      expect(status.indexerReady).toBe(false);
+      // The retry now in flight will answer "ready", but only after the stop.
+      indexer.mode = 'ready';
+      indexer.probeDelayMs = 300;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await worker.stop();
+      // Past the delayed answer (three chains are probed in sequence): a stopped
+      // worker may start nothing and write nothing.
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      expect(worker.status().started).toBe(false);
+      expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
+      const beats = await pool.query<{ id: string }>('SELECT id FROM service_heartbeat ORDER BY id');
+      expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness']);
+    } finally {
+      indexer.probeDelayMs = 0;
+      await worker.stop();
+    }
+  }, 15_000);
+
   it('writes no metrics and records the indexer not-ready state when the probe fails', async () => {
     indexer.mode = 'error';
     const worker = startWorker(baseDeps({ readinessRetryMs: 3_600_000 }));
@@ -361,6 +495,60 @@ describe('worker main loop', () => {
       expect(report.indexer.ready).toBe(false);
       expect(report.indexer.reason).toContain('lastActivityAt');
       expect(report.ok).toBe(false);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('keeps a runtime not-ready round on the structure lane as its last error until a ready round', async () => {
+    // A watermark for every chain keeps the lagging-chain signal out of the way,
+    // so ok flips on the lane error alone.
+    for (const chainId of config.chains) {
+      await pool.query(
+        `INSERT INTO sync_state
+           (chain_id, backfill_done, last_activity_ts, last_activity_verse,
+            scanned_through_ts, scanned_through_block, updated_at)
+         VALUES ($1, true, 1, '1', 1, 1, now())`,
+        [chainId],
+      );
+    }
+    const structureError = async (): Promise<string | null | undefined> => {
+      const { rows } = await pool.query<{ note: string | null }>(
+        'SELECT note FROM service_heartbeat WHERE id = $1',
+        [STRUCTURE_LANE_ID],
+      );
+      return rows[0]?.note == null
+        ? undefined
+        : (JSON.parse(rows[0].note) as { lastError: string | null }).lastError;
+    };
+
+    // Ready at startup, so the lanes start; only the structure lane ticks fast.
+    const worker = startWorker(
+      baseDeps({
+        intervals: { structure: 40, price: 3_600_000, rollup: 3_600_000, treasury: 3_600_000 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => (await structureError()) === null);
+      expect((await health({ pool, config })).ok).toBe(true);
+
+      // A subgraph redeployed after startup loses the readiness field: every
+      // structure round now writes nothing, which is not a clean round.
+      indexer.mode = 'error';
+      await waitFor(async () => (await structureError())?.includes('indexer not ready') === true);
+      const degraded = await health({ pool, config });
+      expect(
+        degraded.lanes
+          .filter((lane) => lane.stale || lane.lastError !== null)
+          .map((lane) => lane.lane),
+      ).toEqual(['structure']);
+      expect(degraded.ok).toBe(false);
+
+      // The next ready round clears it by itself.
+      indexer.mode = 'ready';
+      await waitFor(async () => (await structureError()) === null);
+      expect((await health({ pool, config })).ok).toBe(true);
     } finally {
       await worker.stop();
     }
@@ -465,7 +653,7 @@ describe('worker main loop', () => {
         return row.rows.length === 1;
       });
       const report = await health({ pool, config });
-      // No ETH feed in the injected snapshot: the balance stays, USD excludes it.
+      // No ETH feed in the injected snapshot: the balance stays and the value is NULL.
       expect(report.unpricedTreasuryAssets).toEqual({ UETH: 1 });
       expect(report.unpricedTreasuryAssetTotal).toBe(1);
     } finally {
@@ -667,6 +855,12 @@ describe('worker main loop', () => {
         async resolveGovernor() {
           return GOVERNOR;
         },
+        async resolveGovernors(_chainId, verseIds) {
+          return {
+            resolved: new Map(verseIds.map((verseId) => [verseId.toString(), GOVERNOR])),
+            failed: 0,
+          };
+        },
       },
       prices: () => ({}),
     };
@@ -692,14 +886,252 @@ describe('worker main loop', () => {
     }
   });
 
+  it('drains dirty(treasury) past one batch inside a tick when the round has budget', async () => {
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       SELECT g, $1::int, 'locked' FROM generate_series(1, 600) AS g`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids)
+       SELECT g, 'UUSD', false, ARRAY[$1::int] FROM generate_series(1, 600) AS g`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       SELECT $1::int, g, 'treasury', 0, now() FROM generate_series(1, 600) AS g`,
+      [CHAIN_A],
+    );
+    let multicalls = 0;
+    const treasury: WorkerDeps['treasury'] = {
+      balances: {
+        async readBalances(_chainId, _holder, tokens) {
+          multicalls += 1;
+          const out = new Map<string, bigint | null>();
+          for (const token of tokens) out.set(token.address.toLowerCase(), 0n);
+          return out;
+        },
+      },
+      governors: {
+        async resolveGovernor() {
+          return GOVERNOR;
+        },
+        async resolveGovernors(_chainId, verseIds) {
+          return {
+            resolved: new Map(verseIds.map((verseId) => [verseId.toString(), GOVERNOR])),
+            failed: 0,
+          };
+        },
+      },
+      prices: () => ({}),
+    };
+    const worker = startWorker(
+      baseDeps({
+        treasury,
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 60_000 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ rows: string }>(
+          `SELECT count(*)::text AS rows FROM dirty WHERE chain_id = $1 AND lane = 'treasury'`,
+          [CHAIN_A],
+        );
+        return row.rows[0]?.rows === '0';
+      }, 20_000);
+      // 600 rows went through the lane, not the old single batch of 500.
+      expect(multicalls).toBeGreaterThan(500);
+    } finally {
+      await worker.stop();
+    }
+  }, 30_000);
+
+  it('drains dirty(price) past one batch inside a tick when the round has budget', async () => {
+    // Rows without a verse_metrics row are vacuously done and cleared, so the
+    // drain itself is observable without seeding a price graph.
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       SELECT $1::int, g, 'price', 0, now() FROM generate_series(1, 600) AS g`,
+      [CHAIN_A],
+    );
+    const worker = startWorker(baseDeps());
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ rows: string }>(
+          `SELECT count(*)::text AS rows FROM dirty WHERE chain_id = $1 AND lane = 'price'`,
+          [CHAIN_A],
+        );
+        return row.rows[0]?.rows === '0';
+      }, 20_000);
+    } finally {
+      await worker.stop();
+    }
+  }, 30_000);
+
+  it('drains dirty(structure) past one batch inside a tick when the round has budget', async () => {
+    // The fake reader knows no verse ids, so every taken row is marked failed
+    // instead of cleared: attempts > 0 on all 600 proves two batches ran.
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       SELECT $1::int, g, 'structure', 0, now() FROM generate_series(1, 600) AS g`,
+      [CHAIN_A],
+    );
+    const worker = startWorker(baseDeps());
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ rows: string }>(
+          `SELECT count(*)::text AS rows FROM dirty
+           WHERE chain_id = $1 AND lane = 'structure' AND attempts > 0`,
+          [CHAIN_A],
+        );
+        return row.rows[0]?.rows === '600';
+      }, 20_000);
+    } finally {
+      await worker.stop();
+    }
+  }, 30_000);
+
+  it('opens the backfill gate when the drain clears the last retryable treasury row', async () => {
+    // A CLI run finished the walk but exited with the gate closed (pending
+    // retries); the cursor carries that fact so the drain can re-derive it.
+    await seedLegacyTreasuryRetry(
+      '{"lastActivityTs":"1000000","verseId":"1","finished":true}',
+    );
+    const worker = startWorker(
+      baseDeps({
+        treasury: drainingTreasury(),
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ backfill_done: boolean }>(
+          'SELECT backfill_done FROM sync_state WHERE chain_id = $1',
+          [CHAIN_A],
+        );
+        return row.rows[0]?.backfill_done === true;
+      });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('keeps the gate closed when the cursor carries no completion marker', async () => {
+    // A --limit run leaves a mid-walk cursor: draining its retries must not
+    // open a gate whose history was never fully loaded.
+    await seedLegacyTreasuryRetry('{"lastActivityTs":"1000000","verseId":"1"}');
+    const worker = startWorker(
+      baseDeps({
+        treasury: drainingTreasury(),
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ rows: string }>(
+          `SELECT count(*)::text AS rows FROM dirty WHERE chain_id = $1 AND lane = 'treasury'`,
+          [CHAIN_A],
+        );
+        return row.rows[0]?.rows === '0' && !worker.status().lanes.treasury.running;
+      });
+      const gate = await pool.query<{ backfill_done: boolean }>(
+        'SELECT backfill_done FROM sync_state WHERE chain_id = $1',
+        [CHAIN_A],
+      );
+      expect(gate.rows[0]?.backfill_done).toBe(false);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('opens the gate when the walk is finished and nothing is pending', async () => {
+    // The CLI can persist completion and die before evaluating; with an empty
+    // retry queue no drain can trigger the check, so every tick must re-derive
+    // the flag from the cursor.
+    await pool.query(
+      `INSERT INTO sync_state
+         (chain_id, backfill_done, last_activity_ts, last_activity_verse,
+          scanned_through_ts, scanned_through_block, updated_at, backfill_cursor)
+       VALUES ($1, false, 1000000, '1', 1000000, 900, now(),
+               '{"lastActivityTs":"1000000","verseId":"1","finished":true}'::jsonb)`,
+      [CHAIN_A],
+    );
+    const worker = startWorker(
+      baseDeps({
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ backfill_done: boolean }>(
+          'SELECT backfill_done FROM sync_state WHERE chain_id = $1',
+          [CHAIN_A],
+        );
+        return row.rows[0]?.backfill_done === true;
+      });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('treats a superseded balance write as settled without touching the newer snapshot', async () => {
+    // The stored snapshot carries a read stamp newer than this drain's: the
+    // write is skipped, the retry is cleared, and the newer value survives.
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('1', $1, 'locked')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids,
+                                 treasury_assets, treasury_usd, treasury_as_of)
+       VALUES ('1', 'UUSD', false, ARRAY[$1::int],
+               '{"UUSD":"7000000000000000000"}'::jsonb, 7, now() + interval '1 hour')`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+       VALUES ($1, '1', 'treasury', 0, now())`,
+      [CHAIN_A],
+    );
+    const worker = startWorker(
+      baseDeps({
+        treasury: drainingTreasury(),
+        intervals: { structure: 3_600_000, price: 3_600_000, rollup: 3_600_000, treasury: 10 },
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(async () => {
+        const row = await pool.query<{ rows: string }>(
+          `SELECT count(*)::text AS rows FROM dirty WHERE chain_id = $1 AND lane = 'treasury'`,
+          [CHAIN_A],
+        );
+        return row.rows[0]?.rows === '0' && !worker.status().lanes.treasury.running;
+      });
+      const row = await pool.query<{ treasury_usd: string }>(
+        `SELECT treasury_usd::text AS treasury_usd FROM verse_totals WHERE verse_id = '1'::numeric`,
+      );
+      expect(row.rows[0]?.treasury_usd).toBe('7.000000');
+    } finally {
+      await worker.stop();
+    }
+  });
+
   it('clears a lane lastError after the next successful round', async () => {
     const base = createDirtyStore(pool);
     let failing = true;
     const dirty: DirtyStore = {
       ...base,
-      async takeDirty(lane, limit) {
+      async takeDirty(lane, limit, options) {
         if (failing && lane === 'price') throw new Error('synthetic price failure');
-        return base.takeDirty(lane, limit);
+        return base.takeDirty(lane, limit, options);
       },
     };
     const worker = startWorker(
@@ -726,12 +1158,42 @@ describe('worker main loop', () => {
     try {
       await worker.start();
       await waitFor(() => worker.status().lanes.price.lastError !== null);
+      // The lane heartbeat is the persisted liveness signal health reads, so
+      // the round error must land there, not only in the in-memory status.
+      await waitFor(async () => {
+        const { rows } = await pool.query<{ note: string | null }>(
+          `SELECT note FROM service_heartbeat WHERE id = 'price-lane'`,
+        );
+        return rows[0]?.note?.includes('synthetic price failure') ?? false;
+      });
+      const failed = await pool.query<{ note: string | null }>(
+        `SELECT note FROM service_heartbeat WHERE id = 'price-lane'`,
+      );
+      expect(JSON.parse(failed.rows[0]?.note ?? '{}')).toMatchObject({
+        intervalMs: 10,
+        lastError: 'synthetic price failure',
+      });
+
       failing = false;
       await waitFor(
         () =>
           worker.status().lanes.price.runs >= 2 &&
           worker.status().lanes.price.lastError === null,
       );
+      await waitFor(async () => {
+        const { rows } = await pool.query<{ note: string | null }>(
+          `SELECT note FROM service_heartbeat WHERE id = 'price-lane'`,
+        );
+        const note = JSON.parse(rows[0]?.note ?? '{}') as { lastError?: unknown };
+        return note.lastError === null;
+      });
+      const recovered = await pool.query<{ note: string | null }>(
+        `SELECT note FROM service_heartbeat WHERE id = 'price-lane'`,
+      );
+      expect(JSON.parse(recovered.rows[0]?.note ?? '{}')).toMatchObject({
+        intervalMs: 10,
+        lastError: null,
+      });
     } finally {
       await worker.stop();
     }
@@ -745,5 +1207,244 @@ describe('worker main loop', () => {
     } finally {
       await worker.stop();
     }
+  });
+
+  /** The backend running this worker's advisory lock session. */
+  async function lockSessionPid(): Promise<number> {
+    // Advisory locks are per database while pg_locks is instance-wide: a worker
+    // running against another database of the same server holds the same key
+    // and must be neither counted here nor terminated. objsubid = 1 is the
+    // single-bigint-key form the worker takes; the (int4, int4) pair made of the
+    // same numbers is a different lock.
+    const holder = await pool.query<{ pid: number }>(
+      `SELECT pid FROM pg_locks
+        WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+      [ADVISORY_LOCK_KEY],
+    );
+    expect(holder.rows).toHaveLength(1);
+    return holder.rows[0]!.pid;
+  }
+
+  /** The last statement a backend ran. */
+  async function lastStatementOf(pid: number): Promise<string> {
+    const { rows } = await pool.query<{ query: string }>(
+      'SELECT query FROM pg_stat_activity WHERE pid = $1',
+      [pid],
+    );
+    return rows[0]?.query ?? '';
+  }
+
+  /** Ends the session that holds this worker's advisory lock, as a server restart would. */
+  async function terminateLockHolder(): Promise<void> {
+    await pool.query('SELECT pg_terminate_backend($1)', [await lockSessionPid()]);
+  }
+
+  /** Names of the lanes with a round in flight right now. */
+  const lanesRunning = (worker: ReturnType<typeof startWorker>): string[] =>
+    Object.entries(worker.status().lanes)
+      .filter(([, lane]) => lane.running)
+      .map(([name]) => name);
+
+  it('probes the lock session on its own cadence, so a silently dead session is noticed', async () => {
+    // The lock session is otherwise idle for the worker's whole life: a
+    // half-open connection would only surface at the next write without this.
+    const worker = startWorker(baseDeps({ lockHeartbeatMs: 20 }));
+    try {
+      await worker.start();
+      const pid = await lockSessionPid();
+      await waitFor(async () => /^select 1/i.test((await lastStatementOf(pid)).trim()));
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('stops in a controlled way when the server terminates the advisory lock session', async () => {
+    const fatal: Error[] = [];
+    const worker = startWorker(baseDeps({ onFatal: (error) => fatal.push(error) }));
+    try {
+      await worker.start();
+      await terminateLockHolder();
+      await waitFor(() => fatal.length === 1);
+      expect(worker.status().started).toBe(false);
+      await worker.stop();
+      // A dying session emits more than one error; the owner is told once.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(fatal).toHaveLength(1);
+      expect(fatal[0]?.message).toMatch(/terminating connection|Connection terminated/);
+    } finally {
+      await Promise.race([worker.stop(), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    }
+  });
+
+  it('tells the owner at once when the lock session is lost under a round that ignores the signal', async () => {
+    const fatal: Error[] = [];
+    // A round that only ends once it is told to.
+    const round = createGate();
+    const worker = startWorker(
+      baseDeps({
+        onFatal: (error) => {
+          fatal.push(error);
+        },
+        intervals: {
+          structure: 3_600_000,
+          price: 3_600_000,
+          rollup: 3_600_000,
+          treasury: 3_600_000,
+          reconcile: 3_600_000,
+        },
+        // The rollup / treasury-pass shape: takes the signal, never looks at it.
+        reconcile: () => round.promise,
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(() => lanesRunning(worker).join() === 'reconcile', 4_000);
+      const lostAt = Date.now();
+      await terminateLockHolder();
+      await waitFor(() => fatal.length === 1, 4_000);
+      // Nothing may write without the lock: the owner learns of the loss right
+      // away, not once the round that ignores the signal has run out.
+      expect(Date.now() - lostAt).toBeLessThan(1_000);
+      expect(worker.status().started).toBe(false);
+    } finally {
+      round.release();
+      await worker.stop();
+    }
+  }, 15_000);
+
+  it('stays stopped when the owner\'s onFatal itself throws', async () => {
+    const uncaught: unknown[] = [];
+    const listener = (error: unknown): void => {
+      uncaught.push(error);
+    };
+    process.on('uncaughtException', listener);
+    const worker = startWorker(
+      baseDeps({
+        onFatal: () => {
+          throw new Error('owner bug');
+        },
+      }),
+    );
+    try {
+      await worker.start();
+      await terminateLockHolder();
+      // The callback runs inside the lock session's error event: a throw there
+      // must not resurface as the uncaught exception this path exists to end.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(uncaught).toEqual([]);
+      expect(worker.status().started).toBe(false);
+      await worker.stop();
+    } finally {
+      process.off('uncaughtException', listener);
+      await Promise.race([worker.stop(), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    }
+  });
+
+  it('stop() unwinds a round that observes the shutdown signal instead of waiting it out', async () => {
+    let observed: AbortSignal | undefined;
+    const worker = startWorker(
+      baseDeps({
+        intervals: {
+          structure: 3_600_000,
+          price: 3_600_000,
+          rollup: 3_600_000,
+          treasury: 3_600_000,
+          reconcile: 3_600_000,
+        },
+        reconcile: (...args: unknown[]) => {
+          const signal = args[0] as AbortSignal | undefined;
+          observed = signal;
+          // A round that only ends once it is told to.
+          return new Promise<never>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        },
+      }),
+    );
+    try {
+      await worker.start();
+      // The other lanes' first rounds end on their own; only the round under
+      // test may still be in flight when the clock starts.
+      await waitFor(() => lanesRunning(worker).join() === 'reconcile');
+      const settled = await Promise.race([
+        worker.stop().then(() => true),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), 1_000)),
+      ]);
+      expect(settled).toBe(true);
+      expect(observed?.aborted).toBe(true);
+      // A round cut short by stop() is not a lane failure.
+      expect(worker.status().lanes.reconcile).toMatchObject({ running: false, lastError: null });
+    } finally {
+      await Promise.race([worker.stop(), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    }
+  });
+
+  it('stop() unwinds a structure walk at its next page instead of finishing the round', async () => {
+    const pages = 60;
+    const pageMs = 50;
+    let served = 0;
+    let walks = 0;
+    const slowWalk: GraphReader = {
+      // One page every pageMs, so a whole walk takes pages × pageMs per chain.
+      async *fetchChangedVerses() {
+        walks += 1;
+        for (let index = 0; index < pages; index += 1) {
+          await new Promise((resolve) => setTimeout(resolve, pageMs));
+          served += 1;
+          yield { verses: [], headBlock: 0n };
+        }
+      },
+      async fetchVersesByIds() {
+        return { verses: [], headBlock: 0n };
+      },
+    };
+    const worker = startWorker(
+      baseDeps({
+        structure: {
+          reader: slowWalk,
+          watermark: createWatermarkStore(pool),
+          dirty: createDirtyStore(pool),
+          ports: {
+            async readThresholds() {
+              return new Map<string, bigint | null>();
+            },
+            async readTotalSupplies() {
+              return new Map<string, bigint | null>();
+            },
+            async readUAssetDecimals() {
+              return new Map<string, number | null>();
+            },
+          },
+        },
+      }),
+    );
+    try {
+      await worker.start();
+      // The other lanes' first rounds end on their own; only the walk under
+      // test may still be in flight when the clock starts.
+      await waitFor(() => served >= 2 && lanesRunning(worker).join() === 'structure');
+      const startedAt = Date.now();
+      await worker.stop();
+      // Left alone, the round would have walked three chains × pages × pageMs = 9 s.
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(served).toBeLessThan(pages);
+      // The shutdown must leave the round outright, not be caught as one
+      // chain's scan failure while the next chain starts walking.
+      expect(walks).toBe(1);
+      expect(worker.status().lanes.structure).toMatchObject({ running: false, lastError: null });
+    } finally {
+      await worker.stop();
+    }
+  }, 20_000);
+});
+
+describe('stopWithinGrace', () => {
+  it('resolves true once the stop settles inside the grace period', async () => {
+    await expect(stopWithinGrace(Promise.resolve(), 1_000)).resolves.toBe(true);
+  });
+
+  it('resolves false when the stop outlives the grace period', async () => {
+    await expect(stopWithinGrace(new Promise<void>(() => {}), 20)).resolves.toBe(false);
   });
 });

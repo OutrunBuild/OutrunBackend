@@ -6,17 +6,20 @@
 // explicit record*() helpers the worker/backfill call to persist lane results
 // the report then reads.
 //
-// The two worker-owned state records live in service_heartbeat (id, beat_at,
+// The worker-owned state records live in service_heartbeat (id, beat_at,
 // note) — the schema's generic liveness row. Their notes are JSON so the
 // report stays machine-readable without a schema change:
 //   indexer-readiness: { ready, reason, chainId, checkedAt }
 //   treasury-lane:     { unpricedAssets: { UETH: 2, ... }, checkedAt }
+//   structure-lane / price-lane / rollup-lane:
+//                      { intervalMs, runs, skipped, lastError, lastStartedAt, lastFinishedAt }
 import { pathToFileURL } from 'node:url';
 
 import type { Pool } from 'pg';
 
 import { loadConfig, type Config } from './config.ts';
 import { createDatabasePool } from './db.ts';
+import { DIRTY_MAX_ATTEMPTS, type DirtyLane } from './ingest/dirty.ts';
 import { beatHeartbeat } from './ingest/watermark.ts';
 import type { TreasuryRefreshResult } from './lanes/treasury.ts';
 import { logger } from './logger.ts';
@@ -26,8 +29,30 @@ import { WHITELIST, type TreasurySymbol } from './metrics/treasury-assets.ts';
 export const WORKER_HEARTBEAT_ID = 'worker';
 export const INDEXER_READINESS_ID = 'indexer-readiness';
 export const TREASURY_LANE_ID = 'treasury-lane';
+/** The governance-event feed's cursor row (written by src/lanes/treasury.ts). */
+export const TREASURY_EVENTS_LANE_ID = 'treasury-events';
 /** The daily reconcile lane's diff report (written by src/lanes/reconcile.ts). */
 export const RECONCILE_LANE_ID = 'reconcile-lane';
+/** Per-round lane heartbeat rows (spec §8.1); treasury/reconcile persist their own notes. */
+export const STRUCTURE_LANE_ID = 'structure-lane';
+export const PRICE_LANE_ID = 'price-lane';
+export const ROLLUP_LANE_ID = 'rollup-lane';
+
+/**
+ * Lanes whose liveness health reports. `fallbackMs` is the documented cadence,
+ * used only when a note does not carry its own interval (the reconcile report
+ * and rows written before this field existed). A lane is stale at 2x cadence.
+ */
+export const LANE_HEARTBEATS = [
+  { lane: 'structure', id: STRUCTURE_LANE_ID, fallbackMs: 5 * 60_000 },
+  { lane: 'price', id: PRICE_LANE_ID, fallbackMs: 10 * 60_000 },
+  { lane: 'rollup', id: ROLLUP_LANE_ID, fallbackMs: 60 * 60_000 },
+  { lane: 'treasury', id: TREASURY_LANE_ID, fallbackMs: 20 * 60_000 },
+  // Matches RECONCILE_LANE_MS (spec §8.1: 1 day).
+  { lane: 'reconcile', id: RECONCILE_LANE_ID, fallbackMs: 24 * 60 * 60_000 },
+] as const;
+
+export type LaneHeartbeatName = (typeof LANE_HEARTBEATS)[number]['lane'];
 
 /** Spec §3.3/§15: "可用行占比 <95%" — a sort key that is null on >5% of rows is a data problem. */
 export const NULL_RATIO_THRESHOLD = 0.05;
@@ -35,7 +60,7 @@ export const NULL_RATIO_THRESHOLD = 0.05;
 /** A chain whose watermark trails the newest configured chain by more than this is lagging. */
 export const DEFAULT_LAG_SECONDS = 3_600;
 
-/** The site falls back to live after an hour without a beat (spec §9); health uses the same line. */
+/** The site falls back to live after an hour without a beat (spec §10.2); health uses the same line. */
 export const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
 
 /** Per-chain ranking keys that stayed on verse_metrics (spec §14). */
@@ -85,11 +110,14 @@ export type ReconcileState = {
   fixed: number;
   mismatched: number;
   missing: number;
-  /** Examined rows whose updated_at was older than the 7-day dormant line. */
+  /** Rotation-window rows older than the 7-day dormant line (includes Graph-missing rows). */
   dormantCandidates: number;
   /** Whole-table rotation period (max over chains); null when unknown. */
   coverageDays: number | null;
-  /** Verses whose landed_chain_ids != the stored-row set; null = probe failed. */
+  /**
+   * Verses whose landed_chain_ids != the stored-row set; null = the probe
+   * failed or was skipped by a shutdown.
+   */
   landedDivergent: number | null;
   /** Swallowed failures in the last round. */
   errors: number;
@@ -127,8 +155,39 @@ export type VerseNullRatioEntry = {
   nullRatio: number;
 };
 
+/** One dirty lane's queue depth, split at the retry cap (spec §8.1). */
+export type DirtyRetryState = {
+  lane: DirtyLane;
+  /** Rows still under DIRTY_MAX_ATTEMPTS; the timed lane will take these. */
+  pending: number;
+  /** Rows parked at DIRTY_MAX_ATTEMPTS; they need reconcile or a manual clear. */
+  exhausted: number;
+};
+
+/** One lane's liveness, assembled from its service_heartbeat row (spec §8.1). */
+export type LaneHealth = {
+  lane: LaneHeartbeatName;
+  beatAt: string | null;
+  ageSeconds: number | null;
+  /** Cadence reported by the lane (fallback: the documented one). */
+  intervalMs: number;
+  /** Age above 2x the cadence. A missing row is not stale: the lane may not have run yet. */
+  stale: boolean;
+  /** Last round's error: generic lanes from the note, treasury from its event feed,
+   *  reconcile from a partial round. */
+  lastError: string | null;
+  runs: number | null;
+  skipped: number | null;
+};
+
+/** Shared ops message for a failed governance-event feed (worker status + health). */
+export function treasuryEventFeedError(chains: readonly number[]): string {
+  return `treasury event feed failed on chain(s) ${chains.join(', ')}`;
+}
+
 export type HealthReport = {
-  /** Indexer ready, heartbeat fresh, no lagging chain. Data-quality warnings do not flip it. */
+  /** Indexer ready, worker heartbeat fresh, no lagging chain, no stale/failed lane (spec §8.1).
+   *  Data-quality counts (null ratios, unpriced assets, reconcile mismatches) do not flip it. */
   ok: boolean;
   generatedAt: string;
   heartbeat: {
@@ -138,9 +197,15 @@ export type HealthReport = {
     stale: boolean;
   };
   indexer: IndexerState;
+  /** Per-lane liveness: age, cadence, stale flag, last error (spec §8.1). */
+  lanes: LaneHealth[];
   reconcile: ReconcileState;
+  /** Retry queue depth per lane; exhausted rows are the ones lanes stopped taking. */
+  dirty: DirtyRetryState[];
   /** Treasury lane cadence/freshness, from its heartbeat note. */
   treasury: TreasuryState;
+  /** Governance-event feed cursor health, from the `treasury-events` note. */
+  treasuryEvents: TreasuryEventFeedState;
   chains: ChainHealth[];
   laggingChains: number[];
   /** Only sort keys above the threshold (nulls > 0 and ratio > threshold). */
@@ -161,12 +226,28 @@ export type TreasuryState = {
   freshnessSeconds: number | null;
   /** Target period for one full pass over verse_totals, seconds. */
   targetCycleSeconds: number | null;
-  /** ceil(rows / budgetPerSecond): the measured full-cycle period, seconds. */
+  /** Full-cycle period: the measured spacing of the last two real passes times
+   *  the passes one rotation takes, seconds; null before two passes. */
   measuredCycleSeconds: number | null;
   /** Verses refreshed per second by the rolling window. */
   budgetPerSecond: number | null;
   /** Decimal string of the rotation cursor (0 = wrapped to the start). */
   cursor: string | null;
+  /** Age of the price snapshot the last pass valued with, seconds (null = never read). */
+  priceSnapshotAgeSeconds: number | null;
+};
+
+/**
+ * Treasury governance-event feed state. `errorChains` is written by the lane's
+ * last poll; a non-empty list means those chains' income/spend/claim
+ * invalidations are not flowing (the DB snapshots will go stale).
+ */
+export type TreasuryEventFeedState = {
+  errorChains: number[];
+  /** ISO timestamp of the last cursor write (null = never polled). */
+  checkedAt: string | null;
+  /** Age of the cursor row, seconds (null = never polled). */
+  ageSeconds: number | null;
 };
 
 type HeartbeatRow = { id: string; beat_at: Date; note: string | null; age_seconds: string | number };
@@ -205,15 +286,19 @@ export type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'>
       | 'skippedStable'
       | 'skippedUnchangedPrices'
       | 'durationMs'
-      | 'priceHash'
       | 'intervalMs'
       | 'lastDurationMs'
+      | 'skipped'
       | 'targetCycleSeconds'
       | 'budgetPerSecond'
       | 'measuredCycleSeconds'
       | 'cursor'
     >
-  >;
+  > & {
+    priceHash?: string | null;
+    previousRoundAt?: number | null;
+    priceSnapshotAgeSeconds?: number | null;
+  };
 
 /** Persist the treasury lane's last pass: the tally health reads plus pacing. */
 export async function recordTreasurySummary(
@@ -225,6 +310,7 @@ export async function recordTreasurySummary(
     note: JSON.stringify({
       unpricedAssets: result.unpricedAssets,
       ...(result.priceHash === undefined ? {} : { priceHash: result.priceHash }),
+      ...(result.skipped === undefined ? {} : { skipped: result.skipped }),
       ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
       ...(result.written === undefined ? {} : { written: result.written }),
       ...(result.skippedStable === undefined ? {} : { skippedStable: result.skippedStable }),
@@ -244,6 +330,11 @@ export async function recordTreasurySummary(
         ? {}
         : { measuredCycleSeconds: result.measuredCycleSeconds }),
       ...(result.cursor === undefined ? {} : { cursor: result.cursor }),
+      // Lane state, not a health field: the start time the next pass measures its cycle from.
+      ...(result.previousRoundAt === undefined ? {} : { previousRoundAt: result.previousRoundAt }),
+      ...(result.priceSnapshotAgeSeconds === undefined
+        ? {}
+        : { priceSnapshotAgeSeconds: result.priceSnapshotAgeSeconds }),
       checkedAt: new Date().toISOString(),
     }),
   });
@@ -346,10 +437,45 @@ type ParsedTreasuryNote = {
   measuredCycleSeconds: number | null;
   budgetPerSecond: number | null;
   cursor: string | null;
+  priceSnapshotAgeSeconds: number | null;
+  /** True when a note exists but cannot be read; a missing note is not corruption. */
+  corrupt: boolean;
 };
 
 function decimalCursor(value: unknown): string | null {
   return typeof value === 'string' && /^\d+$/.test(value) ? value : null;
+}
+
+/** The event feed state plus whether its note could be read at all. */
+type ParsedTreasuryEventFeed = TreasuryEventFeedState & { corrupt: boolean };
+
+function parseTreasuryEventFeed(
+  note: string | null,
+  ageSeconds: number | null,
+): ParsedTreasuryEventFeed {
+  const empty: ParsedTreasuryEventFeed = {
+    errorChains: [],
+    checkedAt: null,
+    ageSeconds,
+    corrupt: false,
+  };
+  if (note === null) return empty;
+  // An unreadable note is corruption, not a clean "no chain failed".
+  const corrupt: ParsedTreasuryEventFeed = { ...empty, corrupt: true };
+  try {
+    const parsed = JSON.parse(note) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return corrupt;
+    const record = parsed as Record<string, unknown>;
+    const errorChains = Array.isArray(record.errorChains)
+      ? record.errorChains.filter(
+          (value): value is number => typeof value === 'number' && Number.isSafeInteger(value),
+        )
+      : [];
+    const checkedAt = typeof record.checkedAt === 'string' ? record.checkedAt : null;
+    return { errorChains: [...new Set(errorChains)], checkedAt, ageSeconds, corrupt: false };
+  } catch {
+    return corrupt;
+  }
 }
 
 function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
@@ -361,11 +487,16 @@ function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
     measuredCycleSeconds: null,
     budgetPerSecond: null,
     cursor: null,
+    priceSnapshotAgeSeconds: null,
+    corrupt: false,
   };
   if (note === null) return empty;
+  // An unreadable note is corruption — the unpriced tally is unknown, not a
+  // clean zero — by the same rule as parseReconcile.
+  const corrupt: ParsedTreasuryNote = { ...empty, corrupt: true };
   try {
     const parsed: unknown = JSON.parse(note);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return empty;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return corrupt;
     const record = parsed as Record<string, unknown>;
     const assets = record.unpricedAssets;
     const unpricedAssets: Partial<Record<TreasurySymbol, number>> = {};
@@ -384,9 +515,53 @@ function parseTreasurySummary(note: string | null): ParsedTreasuryNote {
       measuredCycleSeconds: nullableCount(record.measuredCycleSeconds),
       budgetPerSecond: nullableCount(record.budgetPerSecond),
       cursor: decimalCursor(record.cursor),
+      priceSnapshotAgeSeconds: nullableCount(record.priceSnapshotAgeSeconds),
+      corrupt: false,
     };
   } catch {
-    return empty;
+    return corrupt;
+  }
+}
+
+type ParsedLaneNote = {
+  intervalMs: number | null;
+  lastError: string | null;
+  runs: number | null;
+  skipped: number | null;
+  /** True when a note exists but cannot be read; a missing note is not corruption. */
+  corrupt: boolean;
+};
+
+/**
+ * Generic per-lane note written by the worker's tick(). Unknown fields read as
+ * null; an unreadable note is flagged instead of reading as a clean round.
+ */
+function parseLaneNote(note: string | null): ParsedLaneNote {
+  const empty: ParsedLaneNote = {
+    intervalMs: null,
+    lastError: null,
+    runs: null,
+    skipped: null,
+    corrupt: false,
+  };
+  if (note === null) return empty;
+  const corrupt: ParsedLaneNote = { ...empty, corrupt: true };
+  try {
+    const parsed: unknown = JSON.parse(note);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return corrupt;
+    const record = parsed as Record<string, unknown>;
+    return {
+      intervalMs: nullableCount(record.intervalMs),
+      lastError:
+        typeof record.lastError === 'string' && record.lastError.length > 0
+          ? record.lastError
+          : null,
+      runs: nullableCount(record.runs),
+      skipped: nullableCount(record.skipped),
+      corrupt: false,
+    };
+  } catch {
+    return corrupt;
   }
 }
 
@@ -440,7 +615,58 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     measuredCycleSeconds: treasuryNote.measuredCycleSeconds,
     budgetPerSecond: treasuryNote.budgetPerSecond,
     cursor: treasuryNote.cursor,
+    priceSnapshotAgeSeconds: treasuryNote.priceSnapshotAgeSeconds,
   };
+
+  const eventsRow = heartbeats.rows.find((row) => row.id === TREASURY_EVENTS_LANE_ID);
+  // `corrupt` stays internal: the report's treasuryEvents block keeps its shape.
+  const { corrupt: treasuryEventsCorrupt, ...treasuryEvents } = parseTreasuryEventFeed(
+    eventsRow?.note ?? null,
+    eventsRow === undefined ? null : Number(eventsRow.age_seconds),
+  );
+
+  const laneRows = new Map(heartbeats.rows.map((row) => [row.id, row]));
+  const lanes: LaneHealth[] = LANE_HEARTBEATS.map((spec) => {
+    const row = laneRows.get(spec.id);
+    const note = parseLaneNote(row?.note ?? null);
+    const intervalMs = note.intervalMs ?? spec.fallbackMs;
+    const ageSeconds = row === undefined ? null : Number(row.age_seconds);
+    // The generic lanes carry the last round's error in the heartbeat note;
+    // treasury's event feed contributes its own error (or a stale poll), and a
+    // partial reconcile round is a lane failure too. The next clean round clears
+    // each of them.
+    let lastError: string | null = null;
+    if (spec.lane === 'structure' || spec.lane === 'price' || spec.lane === 'rollup') {
+      // An unreadable note is a failed round, not a clean one.
+      lastError = note.corrupt ? 'lane heartbeat note is corrupt' : note.lastError;
+    } else if (spec.lane === 'treasury') {
+      const pollMs = treasuryNote.intervalMs ?? 20 * 60_000;
+      if (treasuryNote.corrupt) {
+        lastError = 'treasury summary note is corrupt';
+      } else if (treasuryEventsCorrupt) {
+        lastError = 'treasury event feed note is corrupt';
+      } else if (treasuryEvents.errorChains.length > 0) {
+        lastError = treasuryEventFeedError(treasuryEvents.errorChains);
+      } else if (
+        treasuryEvents.ageSeconds !== null &&
+        treasuryEvents.ageSeconds * 1000 > pollMs * 2
+      ) {
+        lastError = 'treasury event feed has not polled for over 2x its cadence';
+      }
+    } else if (spec.lane === 'reconcile' && reconcile.partial) {
+      lastError = `reconcile partial: ${reconcile.errors} error(s)`;
+    }
+    return {
+      lane: spec.lane,
+      beatAt: row === undefined ? null : row.beat_at.toISOString(),
+      ageSeconds,
+      intervalMs,
+      stale: ageSeconds !== null && ageSeconds * 1000 > intervalMs * 2,
+      lastError,
+      runs: note.runs,
+      skipped: note.skipped,
+    };
+  });
 
   const syncRows = await deps.pool.query<SyncStateRow>(
     `SELECT chain_id, backfill_done, last_activity_ts::text AS last_activity_ts,
@@ -533,13 +759,41 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     }
   }
 
+  const dirtyRows = await deps.pool.query<{
+    lane: DirtyLane;
+    pending: string;
+    exhausted: string;
+  }>(
+    `SELECT lane,
+            count(*) FILTER (WHERE attempts < $1)::text AS pending,
+            count(*) FILTER (WHERE attempts >= $1)::text AS exhausted
+     FROM dirty
+     GROUP BY lane
+     ORDER BY lane`,
+    [DIRTY_MAX_ATTEMPTS],
+  );
+  const dirty: DirtyRetryState[] = dirtyRows.rows.map((row) => ({
+    lane: row.lane,
+    pending: Number(row.pending),
+    exhausted: Number(row.exhausted),
+  }));
+
   return {
-    ok: indexer.ready === true && !heartbeat.stale && laggingChains.length === 0,
+    ok:
+      indexer.ready === true &&
+      !heartbeat.stale &&
+      laggingChains.length === 0 &&
+      // A lane that keeps failing or stops completing rounds is not "ok" even
+      // while the worker-level beat stays fresh (spec §8.1 lane heartbeats).
+      lanes.every((lane) => !lane.stale && lane.lastError === null),
     generatedAt: generatedAt.toISOString(),
     heartbeat,
     indexer,
+    lanes,
     reconcile,
+    dirty,
     treasury,
+    treasuryEvents,
     chains,
     laggingChains,
     sortKeyNullRatios,
