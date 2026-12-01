@@ -348,6 +348,22 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(done.rows[0]?.backfill_done).toBe(true);
   });
 
+  it('bills the shared pacer per payload row version, not per verse', async () => {
+    const rows = [1n, 2n, 3n].map((verseId) =>
+      verseRow(CHAIN_A, verseId, 1_000_000n + verseId * 1_000n),
+    );
+    const reader = new FakeReader(rows, 3);
+    const treasury = createFakeTreasury(new Set(rows.map((row) => row.verseId.toString())));
+    // 3 verses × (verse_metrics upsert + verse_totals upsert + the treasury snapshot row)
+    // = 9 row versions at 9 rows/s: the pacer must hold the run >= 1000ms. The old flat
+    // pace(1) per verse charged 3 rows and finished in ~330ms.
+    const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
+    const result = await backfill({ ...baseDeps(reader, treasury), rate: 9 });
+    const elapsed = performance.now() - startedAt;
+    expect(result.chains[0]).toMatchObject({ scanned: 3, written: 3, treasurySynced: 3 });
+    expect(elapsed).toBeGreaterThanOrEqual(900); // 9 rows / 9 rows per second = 1000ms
+  });
+
   it('starts from its own cursor (0) even when the live structure bookmark is at head', async () => {
     const rows = [
       verseRow(CHAIN_A, 1n, 1_000_000n),

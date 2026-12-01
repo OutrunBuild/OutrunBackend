@@ -411,6 +411,10 @@ async function backfillChain(
       const threshold = thresholds.get(raiseAsset);
       const progress = progressOf(legs, threshold === undefined ? null : threshold);
       const supply = supplies.get(verse.verseId.toString());
+      // Row versions this verse wrote. The shared pacer bills payload rows, not verses
+      // (spec §12): both upserts carry a version guard, so a replayed verse reports 0.
+      // Dirty bookkeeping below is not billed, same as in the worker lanes.
+      let billed = 0;
       try {
         const result = await query(deps.pool, UPSERT_GUARDED_SQL, [
           verse.verseId.toString(),
@@ -430,14 +434,16 @@ async function backfillChain(
         ]);
         if ((result.rowCount ?? 0) > 0) written += 1;
         else skipped += 1;
+        billed += result.rowCount ?? 0;
         // One row per verse: identity + the all-chain size, never fanned out.
-        await query(deps.pool, UPSERT_TOTALS_SQL, [
+        const totals = await query(deps.pool, UPSERT_TOTALS_SQL, [
           verse.verseId.toString(),
           raiseAsset,
           verse.flashGenesis,
           versionString,
           decimalsAssumptionOk,
         ]);
+        billed += totals.rowCount ?? 0;
       } catch (error) {
         log.error(
           { chainId, verseId: verse.verseId.toString(), error: errorMessage(error) },
@@ -453,6 +459,9 @@ async function backfillChain(
       try {
         const treasury = await treasuryLane.syncBalances(verse.verseId);
         if (treasury.written) {
+          // A landed snapshot (or the no-governor placeholder) is one verse_totals row
+          // version; `superseded` means a newer one was already stored and nothing was written.
+          if (!treasury.superseded) billed += 1;
           treasurySynced += 1;
           // A successful read settles the retries that predate this page's
           // snapshot; an invalidation stamped while the read was in flight is
@@ -487,7 +496,7 @@ async function backfillChain(
         maxTs = verse.lastActivityAt;
         maxVerse = verse.verseId;
       }
-      await pacer.pace(1);
+      await pacer.pace(billed);
       if (limit !== undefined && scanned >= limit) break;
     }
 

@@ -591,6 +591,10 @@ type WorldOptions = {
   logger?: Logger;
   /** Wraps the lane's pool (the assertion pool stays the real one). */
   wrapLanePool?: (pool: Pool) => Pool;
+  /** WRITE_RATE for the lane's shared write pacer (default: the config default). */
+  writeRate?: number;
+  /** Read pacer rate; 1_000_000 effectively disables read pacing. */
+  readRate?: number;
 };
 
 type World = {
@@ -625,6 +629,7 @@ async function setupWorld(
     SUBGRAPH_URL_421614: 'http://127.0.0.1:1/graphql',
     SUBGRAPH_URL_84532: 'http://127.0.0.1:2/graphql',
     SUBGRAPH_URL_11155111: 'http://127.0.0.1:3/graphql',
+    ...(options.writeRate === undefined ? {} : { WRITE_RATE: String(options.writeRate) }),
   });
   const deps: ReconcileDeps = {
     pool: options.wrapLanePool === undefined ? pool : options.wrapLanePool(pool),
@@ -637,6 +642,7 @@ async function setupWorld(
     ...(options.runIntervalMs === undefined ? {} : { runIntervalMs: options.runIntervalMs }),
     ...(options.sampleSize === undefined ? {} : { sampleSize: options.sampleSize }),
     ...(options.omniLimit === undefined ? {} : { omniLimit: options.omniLimit }),
+    ...(options.readRate === undefined ? {} : { readRate: options.readRate }),
   };
   return {
     pool,
@@ -721,6 +727,25 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       expect(note?.mismatched).toBe(0);
       expect(note?.partial).toBe(false);
       expect(note?.dormantCandidates).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('bills the shared pacer per payload row version for a missing-row repair, not per verse', async () => {
+    const graphRows = [1n, 2n, 3n, 4n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, landed: [CHAIN_A] }),
+    );
+    // 4 repairs × 2 payload inserts (verse_metrics + verse_totals) = 8 row versions at
+    // 8 rows/s: the pacer must hold the round >= 1000ms. The old per-verse charge billed
+    // 4 rows and finished in ~500ms. Read pacing is off so only the writes count.
+    const world = await setupWorld(graphRows, { omniLimit: 0, writeRate: 8, readRate: 1_000_000 });
+    try {
+      const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
+      const result = await world.run();
+      const elapsed = performance.now() - startedAt;
+      expect(result).toMatchObject({ fixed: 4, mismatched: 0, partial: false, errors: 0 });
+      expect(elapsed).toBeGreaterThanOrEqual(900); // 8 rows / 8 rows per second = 1000ms
     } finally {
       await world.pool.end();
     }

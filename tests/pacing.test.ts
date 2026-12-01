@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPacer, createSharedWritePacer } from '../src/pacing.ts';
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -44,5 +45,17 @@ describe('shared write pacer', () => {
     await vi.advanceTimersByTimeAsync(100);
     await pending;
     expect(done).toBe(true);
+  });
+
+  it('runs the budget on the monotonic clock: a wall-clock step grants no burst', async () => {
+    // 50 rows/s == 20ms per row, on real timers: two rows must take >= 40ms in total.
+    const pacer = createPacer(50);
+    const startedAt = performance.now();
+    await pacer.pace(1);
+    // An NTP correction or a VM resume between two writes: the wall clock jumps an hour.
+    const wallNow = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(wallNow + 60 * 60_000);
+    await pacer.pace(1);
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(35); // 2 rows = 40ms
   });
 });

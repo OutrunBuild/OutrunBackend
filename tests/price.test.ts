@@ -514,7 +514,9 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      // 4 rows total at 8 rows/s: the pacer must hold the round open >= 500ms.
+      // 6 row versions total at 6 rows/s: the pacer must hold the round open >= 1000ms.
+      // Verse 1 = 3 chain rows + 1 verse_totals upsert, verse 2 = 1 chain row + 1
+      // upsert; the old per-chain-row billing charged 4 and finished in ~670ms.
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_C, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
@@ -524,12 +526,12 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       }
       world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
 
-      const startedAt = Date.now();
-      world.deps.writeRate = 8;
+      const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
+      world.deps.writeRate = 6;
       const result = await world.run();
-      const elapsed = Date.now() - startedAt;
+      const elapsed = performance.now() - startedAt;
       expect(result).toEqual({ scanned: 2, written: 2, staleKept: 0 });
-      expect(elapsed).toBeGreaterThanOrEqual(450); // 4 rows / 8 rows per second = 500ms
+      expect(elapsed).toBeGreaterThanOrEqual(900); // 6 rows / 6 rows per second = 1000ms
     } finally {
       await world.pool.end();
     }

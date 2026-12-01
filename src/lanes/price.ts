@@ -599,9 +599,12 @@ async function runPriceBatch(
       }
       if (write.rows.length > 0) {
         const { sql, params, totals } = buildVerseUpdate(write);
-        await query(deps.pool, sql, params);
-        if (totals !== null) await query(deps.pool, totals.sql, totals.params);
-        await pacer.pace(write.rows.length);
+        const metrics = await query(deps.pool, sql, params);
+        const verseTotal =
+          totals === null ? null : await query(deps.pool, totals.sql, totals.params);
+        // The shared pacer bills row versions, not verses (spec §12 counts the totals
+        // row too): every chain row the UPDATE touched plus the verse-level upsert.
+        await pacer.pace((metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0));
         written += 1;
       }
       outcomes.set(verseIdStr, null);

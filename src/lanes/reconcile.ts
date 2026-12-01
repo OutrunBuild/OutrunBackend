@@ -593,6 +593,7 @@ async function insertMissingRow(
   graphRow: VerseRow,
   thresholds: ReadonlyMap<string, bigint | null>,
   raiseAssetOf: RaiseAssetResolver,
+  pacer: Pacer,
 ): Promise<InsertOutcome> {
   try {
     await requeueDirty(deps.dirty, graphRow.chainId, graphRow.verseId, 'structure');
@@ -666,15 +667,20 @@ async function insertMissingRow(
         graphRow.leveragedDebt.toString(),
       ],
     );
+    // Each payload insert bills the shared pacer its affected-row count (spec §12 counts
+    // row versions); the dirty enqueues above are bookkeeping and stay unbilled, as in
+    // the worker lanes. DO NOTHING reports 0 when a concurrent write got there first.
+    await pacer.pace(result.rowCount ?? 0);
     if ((result.rowCount ?? 0) > 0) {
       // Verse-level identity is written only when this round actually inserted
       // the chain row; DO NOTHING keeps a concurrent structure write's values.
-      await query(deps.pool, INSERT_MISSING_TOTALS_SQL, [
+      const totals = await query(deps.pool, INSERT_MISSING_TOTALS_SQL, [
         graphRow.verseId.toString(),
         raiseAsset,
         graphRow.flashGenesis,
         sizeOf(legs).toString(),
       ]);
+      await pacer.pace(totals.rowCount ?? 0);
     }
     return (result.rowCount ?? 0) === 0 ? 'present' : 'inserted';
   } catch (error) {
@@ -719,19 +725,24 @@ async function repairMissingRows(
         [chainId, ids],
       );
       const present = new Set(rows.map((row) => row.verse_id));
-      let insertedCount = 0;
       for (const graphRow of page.verses) {
         if (present.has(graphRow.verseId.toString())) continue;
-        const outcome = await insertMissingRow(deps, log, graphRow, thresholds, raiseAssetOf);
+        // The inserts bill the shared pacer themselves, one row version per statement.
+        const outcome = await insertMissingRow(
+          deps,
+          log,
+          graphRow,
+          thresholds,
+          raiseAssetOf,
+          pacer,
+        );
         if (outcome === 'inserted') {
           state.missing += 1;
           inserted.add(graphRow.verseId.toString());
-          insertedCount += 1;
         } else if (outcome === 'failed') {
           fail(state, log, 'reconcile missing-row repair failed');
         }
       }
-      await pacer.pace(insertedCount);
     }
   } catch (error) {
     if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
