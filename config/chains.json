@@ -1,5 +1,5 @@
 {
-  "$comment": "treasuryWhitelist 是按链取子集（spec §3.2）：只纳入该链真实存在且地址可核实的资产，缺失即该链没有该条目。本轮测试网三条链 = UUSD/UETH/UBNB（地址逐字抄自 OutrunDapp deployments/*.json，decimals 均为 18；priceFamily: UUSD 固定 1（uusd）、UETH 走 ETH feed（native）、UBNB 走 BNB feed（bnb））。当前三条测试网都没有 BNB feed，所以 UBNB 只保留余额、估值记为未定价，绝不用 ETH 价顶替。主网阶段即使 BSC 恢复并补上 feed 地址，UBNB 仍然无价（只改配置不够：UsdPriceTable.bnb 目前是字面量 null，需要新增 bnbUsdFeed 配置与第二个 aggregator reader）；USDC/USDT/WETH/WBNB 待部署地址核实后补条目。",
+  "$comment": "treasuryWhitelist 是按链取子集（spec §3.2）：只纳入该链真实存在且地址可核实的资产，缺失即该链没有该条目。本轮测试网三条链 = UUSD/UETH/UBNB（地址逐字抄自 OutrunDapp deployments/*.json，decimals 均为 18；priceFamily: UUSD 固定 1（uusd）、UETH 走 ETH feed（native）、UBNB 走 BNB feed（bnb））。当前三条测试网都没有 BNB feed，所以 UBNB 只保留余额、估值记为未定价，绝不用 ETH 价顶替。主网阶段即使 BSC 恢复并补上 feed 地址，UBNB 仍然无价（只改配置不够：UsdPriceTable.bnb 目前是字面量 null，需要新增 bnbUsdFeed 配置与第二个 aggregator reader）；USDC/USDT/WETH/WBNB 待部署地址核实后补条目。nativeUsdFeed 同样按 deployments 逐字携带：后端只读 NATIVE_FAMILY_CHAIN_ID=11155111 那一条（spec §10.3），421614 的地址不读取。",
   "chains": {
     "84532": {
       "chainId": 84532,

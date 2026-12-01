@@ -1,16 +1,20 @@
 -- Up migration
 -- omni_supply's first runtime writer lives in the structure lane (the F-008
 -- fix); this migration is its one-time catch-up over the verses whose inputs
--- were already complete while the column was still dead. Guards mirror the
--- runtime contract exactly, so only states OMNI_WRITE_SQL could have
--- produced are written — never a partial sum:
---   * omni_complete: the omni family is complete (the lane only writes
---     omni_supply alongside a complete raised/holders write);
+-- were already complete while the column was still dead. The guards below
+-- reproduce that era's contract (complete-only) and are therefore
+-- deliberately STRICTER than today's runtime: the lane later moved to the
+-- readable-chain sum, so this one-time catch-up still refuses to publish a
+-- partial sum and leaves those verses to the reconcile channel.
+--   * omni_complete: the omni family was complete when this ran (as of this
+--     migration the lane only wrote omni_supply alongside a complete
+--     raised/holders write);
 --   * landed set == stored-row set (post-006 invariant, checked in both
 --     directions via array equality), so SUM over the verse's rows equals
 --     the landed-domain sum the lane and the pending arm use;
 --   * every row past genesis with a known supply — SUM ignores NULLs, so
---     without this guard a missing input would publish as a partial sum.
+--     without this guard a missing input would publish a partial sum here
+--     (the runtime now does exactly that, on purpose).
 -- Verses failing any guard stay NULL for reconcile's OMNI_PENDING channel
 -- to heal as their inputs arrive. Idempotent: IS DISTINCT FROM makes
 -- re-runs no-ops.

@@ -120,9 +120,11 @@ Copied once from OutrunDapp (testnet deployments of 2026-11):
 **Known spec §10.3 deviation**: `NATIVE_FAMILY_CHAIN_ID = 11_155_111` in
 `src/prices/usd-snapshot.ts` is hardcoded. Spec §10.3 says the feed mapping must
 not hardcode chain ids (`PRICE_FEED_CHAIN_UETH=421614` style config). It is a
-single documented constant (the Ethereum Sepolia feed) used because the current
-chain set has exactly one native feed; it must move into config before a second
-native family is added.
+single documented constant: `config/chains.json` carries every chain's
+`nativeUsdFeed` verbatim from the deployments, but only the
+`NATIVE_FAMILY_CHAIN_ID` entry is read — UETH is priced on Ethereum Sepolia
+(11155111), not Arbitrum Sepolia (421614), whose feed address is carried and
+unused. It must move into config before a second native family is added.
 
 Re-copy from those sources when deployments change; never import OutrunDapp code here.
 
