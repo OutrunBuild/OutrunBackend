@@ -1,14 +1,11 @@
 -- Up migration
--- Verse-level scalars (identity + aggregated totals) moved off verse_metrics:
--- the same value was copied to every landed-chain row, so a verse-level write
--- cost N row versions and could not be ordered across chains. verse_totals
--- holds exactly one row per verse; verse_metrics keeps only values that are
--- genuinely per chain.
+-- Verse-level scalars (identity + aggregated totals) live in verse_totals:
+-- verse_totals holds exactly one row per verse; verse_metrics keeps only values
+-- that are genuinely per chain. A verse-level value copied to every landed-chain
+-- row would cost N row versions and could not be ordered across chains.
 --
--- size_uasset is the exception worth calling out: the old column was the
--- current chain's genesis+leverage (a per-chain value). Its verse-level
--- replacement here is the sum over every stored chain row, which is what the
--- site's cross-chain "size" ranking needs.
+-- size_uasset is verse-level: the sum over every stored chain row, which is what
+-- the site's cross-chain "size" ranking needs.
 CREATE TABLE verse_totals (
   verse_id           numeric(78,0) PRIMARY KEY,
   raise_asset        text          NOT NULL,

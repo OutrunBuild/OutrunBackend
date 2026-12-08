@@ -1,7 +1,7 @@
 -- Up migration
--- A pre-fix threshold refresh committed threshold_state before its unbounded
--- progress batch. At design scale that batch could time out, leaving a
--- zero/negative marker whose rows still carry a positive progress_sort. The
+-- A threshold refresh can commit threshold_state before its unbounded progress
+-- batch. If that batch times out, a zero/negative marker remains while its rows
+-- still carry a positive progress_sort. The
 -- reconcile lane cannot repair that shape: progressOf(threshold <= 0) is NULL,
 -- so diffStructure skips the comparison, and the structure/backfill upserts
 -- COALESCE a NULL progress back to the stored value. Drop only those

@@ -1,20 +1,16 @@
 -- Up migration
--- omni_supply's first runtime writer lives in the structure lane (the F-008
--- fix); this migration is its one-time catch-up over the verses whose inputs
--- were already complete while the column was still dead. The guards below
--- reproduce that era's contract (complete-only) and are therefore
--- deliberately STRICTER than today's runtime: the lane later moved to the
--- readable-chain sum, so this one-time catch-up still refuses to publish a
--- partial sum and leaves those verses to the reconcile channel.
---   * omni_complete: the omni family was complete when this ran (as of this
---     migration the lane only wrote omni_supply alongside a complete
---     raised/holders write);
---   * landed set == stored-row set (post-006 invariant, checked in both
---     directions via array equality), so SUM over the verse's rows equals
---     the landed-domain sum the lane and the pending arm use;
+-- This migration fills omni_supply for verses whose inputs are complete. The
+-- structure lane is the runtime writer; the guards below are deliberately
+-- STRICTER than the runtime's readable-chain sum: the catch-up refuses to
+-- publish a partial sum and leaves those verses to the reconcile channel.
+--   * omni_complete: the omni family must be complete; the migration never
+--     publishes a partial sum;
+--   * landed set == stored-row set (checked in both directions via array
+--     equality), so SUM over the verse's rows equals the landed-domain sum the
+--     lane and the pending arm use;
 --   * every row past genesis with a known supply — SUM ignores NULLs, so
 --     without this guard a missing input would publish a partial sum here
---     (the runtime now does exactly that, on purpose).
+--     (the runtime publishes partial sums on purpose; this catch-up does not).
 -- Verses failing any guard stay NULL for reconcile's OMNI_PENDING channel
 -- to heal as their inputs arrive. Idempotent: IS DISTINCT FROM makes
 -- re-runs no-ops.
@@ -39,6 +35,5 @@ WHERE t.verse_id = agg.verse_id
   );
 
 -- Down migration
--- Restores the pre-007 state: the column held no real values before this
--- migration ran (it has had no writer since 005 moved it).
+-- Clear omni_supply values; the column has no writer in the down state.
 UPDATE verse_totals SET omni_supply = NULL WHERE omni_supply IS NOT NULL;

@@ -9,13 +9,13 @@
   },
   "packageManager": "pnpm@11.24.0",
   "scripts": {
-    "dev": "node --watch src/worker.ts",
+    "dev": "node --env-file-if-exists=.env --watch src/worker.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "migrate": "node-pg-migrate up",
-    "backfill": "node src/backfill.ts",
-    "health": "node src/health.ts",
-    "seed": "node src/seed.ts"
+    "migrate": "node --env-file-if-exists=.env ./node_modules/node-pg-migrate/bin/node-pg-migrate.js up",
+    "backfill": "node --env-file-if-exists=.env src/backfill.ts",
+    "health": "node --env-file-if-exists=.env src/health.ts",
+    "seed": "node --env-file-if-exists=.env src/seed.ts"
   },
   "dependencies": {
     "node-pg-migrate": "9.0.0",

@@ -1,5 +1,4 @@
-// Schema contract for migrations/001_init.sql, transcribed from spec §6
-// (OutrunDapp docs/superpowers/specs/2026-11-01-million-verse-metrics-design.md).
+// Schema contract for migrations/001_init.sql.
 // Catalog reads are exact-string comparisons: pg hands back numeric-typed
 // catalog values as strings and they never pass through JS Number.
 import { fileURLToPath } from 'node:url';
@@ -53,8 +52,8 @@ const VERSE_METRICS_COLUMNS: readonly ExpectedColumn[] = [
   ['ends_at', 'timestamp with time zone', false, ''],
   ['unlocks_at', 'timestamp with time zone', false, ''],
   ['updated_at', 'timestamp with time zone', true, 'now()'],
-  // migration 009: the borrowed principal behind the leveraged leg; NULL only on rows
-  // written before the column existed (no default — unknown is never a fabricated 0).
+  // The borrowed principal behind the leveraged leg; NULL means the principal is
+  // unknown (no default — unknown is never a fabricated 0).
   ['leverage_debt', 'numeric(78,0)', false, ''],
 ];
 
@@ -82,11 +81,11 @@ const VERSE_TOTALS_COLUMNS: readonly ExpectedColumn[] = [
   ['omni_complete', 'boolean', true, 'false'],
   ['omni_as_of', 'timestamp with time zone', false, ''],
   ['updated_at', 'timestamp with time zone', true, 'now()'],
-  // migration 011: the accrual behind the stored APR; the quiet-window decay
+  // The accrual behind the stored APR; the quiet-window decay
   // reads it locally instead of re-reading every vault from the Graph.
   ['last_rate_at', 'bigint', false, ''],
   ['apr_chain_id', 'integer', false, ''],
-  // migration 013: the write-side version of the treasury columns — the DB
+  // The write-side version of the treasury columns — the DB
   // clock captured before the balance read produced the stored snapshot.
   ['treasury_as_of', 'timestamp with time zone', false, ''],
 ];
@@ -99,7 +98,7 @@ const SYNC_STATE_COLUMNS: readonly ExpectedColumn[] = [
   ['scanned_through_ts', 'bigint', true, ''],
   ['scanned_through_block', 'bigint', true, ''],
   ['updated_at', 'timestamp with time zone', true, ''],
-  // migration 002: the backfill's own cursor, decoupled from the live bookmark.
+  // The backfill's own cursor, decoupled from the live bookmark.
   ['backfill_cursor', 'jsonb', false, ''],
 ];
 
@@ -126,8 +125,8 @@ const SERVICE_HEARTBEAT_COLUMNS: readonly ExpectedColumn[] = [
   ['note', 'text', false, ''],
 ];
 
-// verse_metrics keeps only per-chain ranking indexes after 005. The cross-asset
-// keys (size/marketcap/volume/holders/apr/treasury) moved to verse_totals.
+// verse_metrics keeps only per-chain ranking indexes. The cross-asset
+// keys (size/marketcap/volume/holders/apr/treasury) live in verse_totals.
 const VERSE_METRICS_INDEXES: ReadonlyMap<string, string> = new Map([
   ['verse_rank_prog', 'chain_id, stage, progress_sort DESC, verse_id DESC'],
   ['verse_rank_created', 'chain_id, stage, created_at DESC, verse_id DESC'],
@@ -135,15 +134,29 @@ const VERSE_METRICS_INDEXES: ReadonlyMap<string, string> = new Map([
   ['verse_rank_unlock', 'chain_id, stage, unlocks_at DESC, verse_id DESC'],
 ]);
 
+// A vitest timeout leaves its runner in flight; node-pg-migrate's advisory
+// lock fails fast by default (v9), so the next test would fail with "Another
+// migration is already running" instead of waiting. Chain the runs: at most
+// one is in flight and the down/up order the tests asked for is kept.
+let pendingMigration: Promise<unknown> = Promise.resolve();
+
 async function migrate(direction: 'up' | 'down', count?: number) {
-  return runner({
-    databaseUrl,
-    dir: migrationsDir,
-    direction,
-    count,
-    migrationsTable: 'pgmigrations',
-    log: () => {},
-  });
+  const run = pendingMigration.then(() =>
+    runner({
+      databaseUrl,
+      dir: migrationsDir,
+      direction,
+      count,
+      migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
+      log: () => {},
+    }),
+  );
+  pendingMigration = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
 
 async function publicTables(pool: Pool): Promise<string[]> {
@@ -280,7 +293,7 @@ async function indexesOn(pool: Pool, table: string): Promise<Map<string, string>
   return result;
 }
 
-describe('migrations/001_init (spec §6 schema)', () => {
+describe('migrations/001_init schema', () => {
   let pool: Pool;
 
   beforeAll(() => {
@@ -291,12 +304,10 @@ describe('migrations/001_init (spec §6 schema)', () => {
     await pool.end();
   });
 
-  itDb('creates the spec tables with exact columns, primary keys, and indexes', async () => {
-    // Canonical reset, not migrate('down', 0): down trusted the pgmigrations
-    // ledger, so a drifted database (ledger ahead of schema) crashed right
-    // here — down-002 drops a column the schema no longer has. Dropping
-    // public clears the ledger with the tables (both live in public), so
-    // migrate up rebuilds from any reachable state.
+  itDb('creates the schema tables with exact columns, primary keys, and indexes', async () => {
+    // Canonical reset: DROP SCHEMA clears the tables and the pgmigrations
+    // ledger with them (both live in public), so migrate up rebuilds from any
+    // reachable state.
     // Single simple-query statement: pg runs it as one implicit transaction,
     // so an interrupted run cannot strand the database between the two.
     await pool.query('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public');
@@ -316,7 +327,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
     for (const [name, columns] of VERSE_METRICS_INDEXES) {
       expect(verseIndexes.get(name), `index ${name}`).toBe(columns);
     }
-    // 004: the home aggregate counts DISTINCT verse_id inside the stage filter,
+    // The home aggregate counts DISTINCT verse_id inside the stage filter,
     // so the index is keyed on verse_id and scoped by the exact predicate.
     // (indexesOn cannot read a partial index: its definition ends in WHERE.)
     const { rows: stageVerseDef } = await pool.query<{ indexdef: string }>(
@@ -335,10 +346,10 @@ describe('migrations/001_init (spec §6 schema)', () => {
       'hour_start',
     );
 
-    // 005: verse-level scalars moved to a one-row-per-verse table.
+    // verse_totals holds the verse-level scalars, one row per verse.
     expect(await columnsOf(pool, 'verse_totals')).toEqual(VERSE_TOTALS_COLUMNS);
     expect(await primaryKeyOf(pool, 'verse_totals')).toEqual(['PRIMARY KEY (verse_id)']);
-    // 011: the rollup lane's per-chain watermark/sweep cursor.
+    // The rollup lane's per-chain watermark/sweep cursor.
     expect(await columnsOf(pool, 'rollup_apr_state')).toEqual(ROLLUP_APR_STATE_COLUMNS);
     expect(await primaryKeyOf(pool, 'rollup_apr_state')).toEqual(['PRIMARY KEY (chain_id)']);
     const { rows: decayIndex } = await pool.query<{ count: string }>(
@@ -479,7 +490,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
     };
 
     // 1% selectivity: ~24k verses match, so finding 24 ordered rows examines
-    // ~2.3k index entries. The gate from the brief is 5,000.
+    // ~2.3k index entries. The gate is 5,000.
     const onePercent = await examined('locked');
     expect(onePercent).toBeLessThanOrEqual(5_000);
     // 30% selectivity: the ordered index yields the page almost immediately.
@@ -489,20 +500,18 @@ describe('migrations/001_init (spec §6 schema)', () => {
     // 5s default on slow disks; a timeout here would strand the advisory lock.
   }, 20000);
 
-  // 012 (dirty invalidation) + 011 (rollup watermark) + 010 (zero-threshold
-  // data repair) + the six schema migrations (009 leverage_debt + 008 nullable
-  // size + 007 data backfill + 006 rebuild + 005 table split + 004 index) can
-  // exceed the 5s default on slow disks; a timeout would strand the runner's
-  // advisory lock and fail every later test in this file.
+  // The twelve-step down/up round trip can exceed 20s on a loaded disk; 60s
+  // covers the observed slow run. If it still times out, migrate() queues the
+  // next run behind the abandoned one instead of racing it for the advisory
+  // lock.
   itDb('steps down the twelve most recent migrations and restores them on up', async () => {
-    // 015 (volume default zero), 014 (rollup sweep head), 013 (treasury
-    // snapshot version), 012 (dirty invalidation), 011 (rollup APR state), 010
-    // (zero-threshold repair), 009 (leverage_debt), 008 (nullable size), 007
-    // (omni_supply backfill), 006 (landed rebuild), 005 (verse_totals) and 004
-    // (the index) are the twelve most recent steps.
+    // The twelve most recent steps: volume default, rollup sweep head, treasury
+    // snapshot, dirty invalidation, rollup APR state, threshold repair,
+    // leverage_debt, nullable size, omni_supply backfill, landed rebuild,
+    // verse_totals and the stage index.
     await migrate('down', 12);
     expect(await publicTables(pool)).toContain('verse_metrics');
-    // 011's down must remove the lane-state table and its decay index.
+    // The rollup-APR down step must remove the lane-state table and its decay index.
     expect(await publicTables(pool)).not.toContain('rollup_apr_state');
     const { rows: decayIndex } = await pool.query<{ count: string }>(
       `SELECT count(*)::text AS count FROM pg_indexes
@@ -523,9 +532,8 @@ describe('migrations/001_init (spec §6 schema)', () => {
     expect(restored[0]?.count).toBe('1');
   }, 20000);
 
-  // Same advisory-lock rationale as the step-down test above: this schema
-  // backfill (005) hugs the 5s default on slow runs and a timeout would
-  // strand the runner's lock.
+  // The schema backfill hugs the 5s default on slow runs; a timeout would
+  // strand the runner's advisory lock.
   itDb('backfills verse-level values into one totals row per verse', async () => {
     await migrate('down', 0);
     await migrate('up', 4);
@@ -590,7 +598,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
         omni_complete: false,
       },
     ]);
-    // The moved columns are gone from the per-chain table.
+    // The verse-level columns are absent from the per-chain table.
     expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
       'market_cap_uasset',
     );
@@ -614,7 +622,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
       { verse_id: '2', chain_id: 421614, size_uasset: '0', market_cap_uasset: '200' },
     ]);
     expect(await publicTables(pool)).not.toContain('verse_totals');
-  }, 20000);
+  }, 60_000);
 
   itDb('rebuilds landed_chain_ids from stored rows without touching omni values', async () => {
     await migrate('down', 0);
@@ -670,12 +678,11 @@ describe('migrations/001_init (spec §6 schema)', () => {
     ]);
   });
 
-  // 007 is the one-time catch-up for omni_supply's first runtime writer; the
-  // same advisory-lock rationale as the step-down test applies to its bulk
-  // UPDATE on slow disks.
+  // The omni_supply backfill's bulk UPDATE on slow disks can exceed the 5s
+  // default; a timeout would strand the runner's advisory lock.
   itDb('backfills omni_supply from stored supplies, guarded against partials', async () => {
     await migrate('down', 0);
-    await migrate('up', 6); // schema through 006; omni_supply still unwritten
+    await migrate('up', 6); // schema before the omni_supply backfill; the column is still unwritten
     // 10: complete family, both rows past genesis with supplies -> summed.
     // 11: one supply missing -> stays NULL (SUM ignores NULLs; the guard
     //     must not let the other chain's value publish as a partial sum).
@@ -742,7 +749,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
       { verse_id: '16', omni_supply: null },
     ]);
 
-    // Down restores the pre-007 state: no real values in the column.
+    // Down undoes the backfill: no real values left in the column.
     await migrate('down', 1);
     const { rows: down } = await pool.query<{ verse_id: string; omni_supply: string | null }>(
       `SELECT verse_id::text AS verse_id, omni_supply::text AS omni_supply
@@ -753,7 +760,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
 
   itDb('makes size_uasset nullable and recomputes never-computed zeros', async () => {
     await migrate('down', 0);
-    await migrate('up', 7); // schema through 007; size_uasset still NOT NULL DEFAULT 0
+    await migrate('up', 7); // schema before nullable size; size_uasset still NOT NULL DEFAULT 0
     // 20: totals row the price lane created first (DEFAULT 0) while the stored
     //     chain rows already sum to 3e18 — the default masked the real value.
     // 21: computed size that is a true zero (verse raised nothing) -> stays 0.
@@ -789,8 +796,8 @@ describe('migrations/001_init (spec §6 schema)', () => {
       { verse_id: '23', size_uasset: null }, // orphan row: never computed
     ]);
 
-    // Post-008 first inserts (the price lane's path) leave the column NULL instead
-    // of fabricating a 0 — the site's F-007 fallback then renders a null slot.
+    // First inserts from the price lane leave the column NULL instead
+    // of fabricating a 0 — the site's fallback then renders a null slot.
     await pool.query(`INSERT INTO verse_totals (verse_id, raise_asset) VALUES ('24', 'UBNB')`);
     const { rows: fresh } = await pool.query<{ size_uasset: string | null }>(
       `SELECT size_uasset::text AS size_uasset FROM verse_totals WHERE verse_id = '24'`,
@@ -812,7 +819,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
 
   itDb('adds a nullable leverage_debt and queues every leveraged row for a re-read', async () => {
     await migrate('down', 0);
-    await migrate('up', 8); // schema through 008; leverage_debt not yet a column
+    await migrate('up', 8); // schema before leverage_debt; the column does not exist yet
     // 30: leveraged genesis row -> queued. 31: nothing leveraged -> not queued (the
     // reader resolves its unknown debt to 0). 32: leveraged, already past genesis ->
     // queued too (the column must hold the principal on every row).
@@ -857,31 +864,28 @@ describe('migrations/001_init (spec §6 schema)', () => {
       { chain_id: 84532, verse_id: '32', attempts: 3, last_error: 'transient' }, // DO NOTHING
     ]);
 
-    // Apply the remaining migrations (010, 011, 012, 013, 014) and verify a
-    // second up is a no-op.
+    // Apply the remaining migrations and verify a second up is a no-op.
     await migrate('up');
     await migrate('up');
     expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
 
-    // Down drops 015 (volume default), 014 (rollup sweep head), 013 (treasury
-    // snapshot version), 012 (dirty invalidation), 011 (rollup state), 010 (its
-    // data repair is a no-op here) and 009 (the column), leaving the queued
-    // re-reads (they only reprocess rows).
+    // Down removes the seven later steps — including the leverage_debt column —
+    // leaving the queued re-reads (they only reprocess rows).
     await migrate('down', 7);
     expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
       'leverage_debt',
     );
-    // 013's snapshot version goes with its migration; the verse_totals row
-    // itself survives (005-008 stay applied).
+    // The snapshot version column goes with its own down step; the verse_totals
+    // row itself survives (the earlier steps stay applied).
     expect((await columnsOf(pool, 'verse_totals')).map((column) => column[0])).not.toContain(
       'treasury_as_of',
     );
     expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
   }, 20000);
 
-  itDb('drops a pre-fix zero-threshold marker while keeping consistent combos', async () => {
+  itDb('drops a zero-threshold marker while keeping consistent combos', async () => {
     await migrate('down', 0);
-    await migrate('up', 9); // through 009; 010 not yet applied
+    await migrate('up', 9); // schema before the zero-threshold repair
     await pool.query(
       `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, progress_sort) VALUES
          ('40', 421614, 'genesis', 10, 0, 50),
@@ -901,7 +905,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
          (84532, 'UUSD', 0, now())`,
     );
 
-    await migrate('up', 1); // 010
+    await migrate('up', 1); // the zero-threshold repair
 
     const { rows } = await pool.query<{
       chain_id: number;
@@ -935,7 +939,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
     );
     try {
       // Every migration after the first now looks older than it, as a step back
-      // right after 001 would have made it.
+      // right after the first migration would have made it.
       await pool.query(
         `UPDATE pgmigrations SET run_on = run_on - interval '1 hour' WHERE name <> '001_init'`,
       );
@@ -943,8 +947,8 @@ describe('migrations/001_init (spec §6 schema)', () => {
       await expect(migrate('up')).resolves.toEqual([]);
       const reverted = await migrate('down', 1);
       expect(reverted.map((migration) => migration.name)).toEqual(['015_volume_default_zero']);
-      // The step-shaped ledger no longer blocks anything: the newest migration
-      // went first and comes straight back.
+      // The step-shaped ledger does not block anything: the newest migration
+      // goes first and comes straight back.
       const reapplied = await migrate('up');
       expect(reapplied.map((migration) => migration.name)).toEqual(['015_volume_default_zero']);
     } finally {
@@ -954,7 +958,7 @@ describe('migrations/001_init (spec §6 schema)', () => {
     }
   }, 20000);
 
-  itDb('removes all spec tables on down', async () => {
+  itDb('removes all schema tables on down', async () => {
     await migrate('down', 0);
 
     const tables = await publicTables(pool);

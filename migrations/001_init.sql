@@ -1,6 +1,6 @@
 -- Up migration
--- Transcribed verbatim from spec §6 (OutrunDapp
--- docs/superpowers/specs/2026-11-01-million-verse-metrics-design.md).
+-- Initial verse-metrics schema: per-chain metrics, hourly volume buckets, sync
+-- state, threshold state, dirty queue, and service heartbeat.
 CREATE TABLE verse_metrics (
   verse_id            numeric(78,0) NOT NULL,
   chain_id            integer       NOT NULL,
@@ -66,7 +66,7 @@ CREATE INDEX verse_volume_hour_ts ON verse_volume_hour (hour_start);
 
 CREATE TABLE sync_state (
   chain_id              integer PRIMARY KEY,
-  backfill_done         boolean NOT NULL DEFAULT false, -- 该链历史是否灌完；auto 模式的闸门
+  backfill_done         boolean NOT NULL DEFAULT false, -- 该链回填是否完成；auto 模式的闸门
   last_activity_ts      bigint NOT NULL,
   last_activity_verse   numeric(78,0),
   scanned_through_ts    bigint NOT NULL,
