@@ -1,9 +1,8 @@
-// USD price snapshot for treasury valuation. The 口径 is the site's, not an
-// invention: OutrunDapp lib/data/onchain-source.ts getAssetUsdPrice fixes UUSD
-// at par (PSM face value), prices UETH off the Ethereum Sepolia native/USD
-// Chainlink feed (NATIVE_USD_FEED_CHAIN = { UETH: 11155111 }), and leaves
-// UBNB unpriced because this chain set has no BNB feed. Stablecoins are par
-// by the same priceFamily ruling.
+// USD price snapshot for treasury valuation. UUSD is fixed at par (PSM face
+// value), UETH is priced off the Ethereum Sepolia native/USD Chainlink feed,
+// and UBNB is unpriced: this chain set has no BNB feed, and the BNB family is
+// fixed at null (the reader has one native/ETH feed path).
+// Stablecoins are par by the same priceFamily ruling.
 //
 // Prices are 8-decimal fixed-point BigInt so they plug straight into
 // treasury-assets' `balance × price8 ÷ (10^decimals × 100)` path; no monetary
@@ -26,17 +25,14 @@ import {
 } from '../metrics/treasury-assets.ts';
 
 /**
- * The site prices UETH from the Ethereum Sepolia feed regardless of which
- * chain holds the asset (lib/data/onchain-source.ts `NATIVE_USD_FEED_CHAIN`).
- * This is the only feed chain the native family consumes on the current
- * deployment set.
+ * UETH is priced from the Ethereum Sepolia feed regardless of which chain
+ * holds the asset. This is the only feed chain the native family consumes on
+ * the current deployment set.
  */
 export const NATIVE_FAMILY_CHAIN_ID = 11_155_111;
 
 /**
- * Testnet heartbeats vary; the site treats anything older than a day as "no
- * price" (OutrunDapp lib/web3/native-price.ts:14). Matching that bound keeps
- * the backend's stale-row behavior identical to the site's.
+ * Testnet heartbeats vary; a round older than a day reads as "no price".
  */
 export const MAX_PRICE_AGE_SEC = 24 * 60 * 60;
 
@@ -45,7 +41,7 @@ export const USD_SNAPSHOT_TTL_MS = DEFAULT_PRICE_SNAPSHOT_TTL_MS;
 
 /** Chainlink USD aggregators quote 8 decimals; other scales are normalized. */
 const FEED_PRICE_DECIMALS = 8;
-/** uint8 decimals beyond this are not a Chainlink USD feed (site caps at 18). */
+/** uint8 decimals beyond this are not a Chainlink USD feed. */
 const MAX_FEED_DECIMALS = 18;
 
 const aggregatorAbi = parseAbi([
@@ -61,7 +57,7 @@ export type UsdPriceTable = {
   native: bigint | null;
   /** Stablecoins (USDC/USDT) at par. */
   stable: bigint;
-  /** No BNB feed exists on this chain set, so this family is always null. */
+  /** No BNB feed exists on this chain set; this family is always null. */
   bnb: null;
 };
 
@@ -231,8 +227,8 @@ export function createUsdSnapshotReader(deps: UsdSnapshotDeps): UsdSnapshotReade
     async read() {
       const at = now();
       // A clock that stepped back past the last read is not a cache hit: the
-      // old deadline would otherwise keep this cache alive for the size of the
-      // step on top of the TTL.
+      // deadline from before the step would otherwise keep this cache alive for
+      // the size of the step on top of the TTL.
       if (fetchedAtMs !== null && at >= fetchedAtMs && at - fetchedAtMs < ttlMs) return serve(at);
       try {
         const round = await readNative(Math.floor(at / 1_000));

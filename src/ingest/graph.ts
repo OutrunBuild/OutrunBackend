@@ -133,9 +133,9 @@ export type GraphReader = {
     signal?: AbortSignal,
   ): Promise<VersePage>;
   /**
-   * Optional so test doubles built before the treasury event feed still
-   * type-check. Production readers always implement them. Declared through
-   * TreasuryEventReader so the two views of the feed cannot drift apart.
+   * Optional so test doubles that omit the feed still type-check. Production
+   * readers always implement them. Declared through TreasuryEventReader so
+   * the two views of the feed cannot drift apart.
    */
   fetchTreasuryHead?: TreasuryEventReader['fetchTreasuryHead'];
   fetchTreasuryEvents?: TreasuryEventReader['fetchTreasuryEvents'];
@@ -168,13 +168,28 @@ const CHANGED_VERSES_START_QUERY = `query ChangedVersesStart($since: BigInt!, $f
   _meta { block { number } }
 }`;
 
-// Drain the rest of one timestamp group. `id_gt` only ever compares ids WITHIN
-// this group, so a global lexicographic ordering cannot hide a row.
+// Drain one timestamp group in id order. graph-node does not promise an order
+// between rows that share the ordered field, so this query must order by `id`
+// explicitly: `id_gt` is a safe cursor only when the page is id-ordered. An
+// empty `afterId` starts at the group's beginning, which the walk uses after
+// holding back the last group of an activity-ordered page.
 const CHANGED_VERSES_TIE_QUERY = `query ChangedVersesTie($ts: BigInt!, $afterId: ID!, $first: Int!) {
   verses(
     where: { lastActivityAt_gte: $ts, lastActivityAt_lte: $ts, id_gt: $afterId }
     first: $first
-    orderBy: lastActivityAt
+    orderBy: id
+    orderDirection: asc
+  ) {${VERSE_FIELDS}}
+  _meta { block { number } }
+}`;
+
+// The first page of a held-back group has no id cursor yet. A dedicated
+// document avoids relying on how the endpoint treats an empty `ID` filter.
+const CHANGED_VERSES_TIE_OPEN_QUERY = `query ChangedVersesTieOpen($ts: BigInt!, $first: Int!) {
+  verses(
+    where: { lastActivityAt_gte: $ts, lastActivityAt_lte: $ts }
+    first: $first
+    orderBy: id
     orderDirection: asc
   ) {${VERSE_FIELDS}}
   _meta { block { number } }
@@ -203,12 +218,11 @@ const VERSES_BY_IDS_QUERY = `query VersesByIds($ids: [BigInt!]!, $first: Int!) {
 }`;
 
 // Balance-changing governance events, one independent keyset per root.
-// GovernorDeployment is the settlement first-read trigger (spec §16 "该 verse
-// 结算、governor 部署"). `kind_in` keeps only the three balance movements the
-// Incentivizer records (income | spend | sync). RewardClaimed is a payout out
-// of the Governor (it emits no TreasuryActivity), so it is a separate root.
-// Activity/claim `verseId` is the subgraph's incentivizer -> verse reverse map;
-// a null row is skipped.
+// GovernorDeployment is the settlement first-read trigger. `kind_in` keeps only
+// the three balance movements the Incentivizer records (income | spend | sync).
+// RewardClaimed is a payout out of the Governor (it emits no TreasuryActivity),
+// so it is a separate root. Activity/claim `verseId` is the subgraph's
+// incentivizer -> verse reverse map; a null row is skipped.
 type TreasuryFeed = 'deployments' | 'activities' | 'claims';
 
 const TREASURY_FEED_ROOT: Record<TreasuryFeed, string> = {
@@ -358,6 +372,14 @@ export async function executeRaw(
     });
   } catch (cause) {
     if (signal?.aborted) throw cause;
+    if (isAbortError(cause)) {
+      throw makeError({
+        kind: 'timeout',
+        chainId,
+        status: 0,
+        timeoutMs: config.graphRequestTimeoutMs,
+      });
+    }
     throw makeError({ kind: 'transport', chainId, cause });
   }
   let body: GraphResponseBody;
@@ -384,6 +406,19 @@ export async function executeRaw(
   return body.data;
 }
 
+/**
+ * `_meta.block.number` is an `Int` on the wire (JSON number) but some gateways
+ * serialize scalars as strings; accept both and reject anything that is not a
+ * non-negative integer. A block number never exceeds 2^53.
+ */
+function metaBlockNumber(value: string | number | undefined): bigint | null {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value)) return BigInt(value);
+  return null;
+}
+
 async function execute(
   config: Config,
   chainId: number,
@@ -392,10 +427,20 @@ async function execute(
   signal?: AbortSignal,
 ): Promise<{ verses: GraphVersePayload[]; headBlock: bigint }> {
   const data = await executeRaw(config, chainId, query, variables, graphErrorOf, signal);
-  const meta = data?._meta as { block?: { number?: string } } | undefined;
+  const meta = data?._meta as { block?: { number?: string | number } } | undefined;
+  const head = metaBlockNumber(meta?.block?.number);
+  if (head === null) {
+    // Every reader document selects `_meta { block { number } }`; a response
+    // without it cannot prove how far it scanned, so it must not become a
+    // silent `0` that the monotonic scanned watermark then discards.
+    throw new GraphError(
+      `subgraph for chain ${chainId} answered without _meta.block.number`,
+      chainId,
+    );
+  }
   return {
     verses: (data?.verses ?? []) as GraphVersePayload[],
-    headBlock: BigInt(meta?.block?.number ?? '0'),
+    headBlock: head,
   };
 }
 
@@ -463,11 +508,11 @@ async function fetchTreasuryHeadPage(
 ): Promise<TreasuryFeedHead> {
   const data = await executeRaw(config, chainId, TREASURY_HEAD_QUERY, {}, graphErrorOf, signal);
   const meta = data?._meta as
-    | { block?: { number?: string }; deployment?: string }
+    | { block?: { number?: string | number }; deployment?: string }
     | undefined;
-  const block = meta?.block?.number;
+  const block = metaBlockNumber(meta?.block?.number);
   const deployment = meta?.deployment;
-  if (typeof block !== 'string' || typeof deployment !== 'string') {
+  if (block === null || typeof deployment !== 'string') {
     // The head seeds a fresh cursor and the deployment id detects a reindex;
     // without them the feed must fail visibly, never run with the guard off.
     throw new GraphError(
@@ -475,7 +520,7 @@ async function fetchTreasuryHeadPage(
       chainId,
     );
   }
-  return { block: BigInt(block), deployment };
+  return { block, deployment };
 }
 
 export function createGraphReader(config: Config): GraphReader & TreasuryEventReader {
@@ -497,8 +542,13 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
           query = CHANGED_VERSES_START_QUERY;
           variables = { since: since.toString(), first };
         } else if (mode === 'tie') {
-          query = CHANGED_VERSES_TIE_QUERY;
-          variables = { ts: tieTs.toString(), afterId: tieId, first };
+          if (tieId === '') {
+            query = CHANGED_VERSES_TIE_OPEN_QUERY;
+            variables = { ts: tieTs.toString(), first };
+          } else {
+            query = CHANGED_VERSES_TIE_QUERY;
+            variables = { ts: tieTs.toString(), afterId: tieId, first };
+          }
         } else {
           query = CHANGED_VERSES_AFTER_QUERY;
           variables = { afterTs: afterTs.toString(), first };
@@ -507,8 +557,16 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
 
         if (verses.length === 0) {
           // An exhausted tie group is not the end of the walk: rows with a
-          // later timestamp still follow.
+          // later timestamp still follow. An empty open-tie page is different:
+          // the activity page held that group back, so losing it would drop
+          // rows; fail loudly instead.
           if (mode === 'tie') {
+            if (tieId === '') {
+              throw new GraphError(
+                `subgraph for chain ${chainId} returned an empty tie-open page for a held timestamp group`,
+                chainId,
+              );
+            }
             afterTs = tieTs;
             mode = 'after';
             continue;
@@ -518,7 +576,7 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
 
         const last = verses[verses.length - 1]!;
         const lastTs = BigInt(last.lastActivityAt);
-        if (mode === 'tie' && (lastTs !== tieTs || last.id <= tieId)) {
+        if (mode === 'tie' && (lastTs !== tieTs || (tieId !== '' && last.id <= tieId))) {
           throw new GraphError(
             `subgraph for chain ${chainId} returned a tie page that does not advance the id cursor`,
             chainId,
@@ -531,20 +589,55 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
           );
         }
 
-        yield { verses: verses.map((payload) => decodeVerse(payload, chainId)), headBlock };
-
-        if (verses.length < first) {
-          if (mode === 'tie') {
-            // The group is fully drained; later timestamps may still exist.
+        // The tie query is id-ordered, so its cursor is safe. A tie page is
+        // yielded as-is: a short page drains the group, a full one advances by
+        // the last id.
+        if (mode === 'tie') {
+          // `id_gt` is only a safe cursor when the whole page is id-ordered.
+          // Validate every row, not just the last one: an endpoint that ignored
+          // orderBy would otherwise let the next cursor skip a smaller id.
+          let previousId = tieId;
+          for (const payload of verses) {
+            if (BigInt(payload.lastActivityAt) !== tieTs) {
+              throw new GraphError(
+                `subgraph for chain ${chainId} returned a tie page outside the cursor's timestamp group`,
+                chainId,
+              );
+            }
+            if (payload.id <= previousId) {
+              throw new GraphError(
+                `subgraph for chain ${chainId} returned a tie page that is not id-ordered`,
+                chainId,
+              );
+            }
+            previousId = payload.id;
+          }
+          yield { verses: verses.map((payload) => decodeVerse(payload, chainId)), headBlock };
+          if (verses.length < first) {
             afterTs = tieTs;
             mode = 'after';
             continue;
           }
+          tieId = last.id;
+          continue;
+        }
+
+        if (verses.length < first) {
+          yield { verses: verses.map((payload) => decodeVerse(payload, chainId)), headBlock };
           return;
         }
-        // Full page: continue inside the last row's timestamp group by id.
+
+        // A full activity-ordered page can end inside a timestamp group, and
+        // graph-node does not guarantee an order between equal timestamps.
+        // Hold the last group back and re-read it from the beginning in id
+        // order, so no row can be hidden behind an id cursor that the page's
+        // arbitrary tie order did not reach.
+        const before = verses.filter((payload) => BigInt(payload.lastActivityAt) < lastTs);
+        if (before.length > 0) {
+          yield { verses: before.map((payload) => decodeVerse(payload, chainId)), headBlock };
+        }
         tieTs = lastTs;
-        tieId = last.id;
+        tieId = '';
         mode = 'tie';
       }
     },
@@ -584,8 +677,8 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
       const verseIds: bigint[] = [];
       const seen = new Set<string>();
       for (const row of rows) {
-        // A row written before the reverse map landed has no verse id; it
-        // cannot enqueue anything and reconcile remains its backstop.
+        // A row with no verse id cannot enqueue anything; reconcile remains
+        // its backstop.
         if (row.verseId === null) continue;
         const verseId = BigInt(row.verseId);
         const key = verseId.toString();

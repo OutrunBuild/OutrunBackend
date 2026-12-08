@@ -1,4 +1,4 @@
-// Database pool construction (spec §3.5): every pool pins a 5 s server-side
+// Database pool construction: every pool pins a 5 s server-side
 // statement timeout and a 1 s connection deadline, so a stuck scan cannot hold
 // a worker lane (or a health probe) open indefinitely. The known long scans —
 // reconcile's four (row count, supply page, omni-incomplete scan, landed-set
@@ -13,11 +13,11 @@ import {
   type QueryResultRow,
 } from 'pg';
 
-/** Spec §3.5: statement_timeout = 5s. */
+/** statement_timeout = 5s. */
 export const DB_STATEMENT_TIMEOUT_MS = 5_000;
-/** Spec §3.5: connectionTimeoutMillis = 1000. */
+/** connectionTimeoutMillis = 1000. */
 export const DB_CONNECTION_TIMEOUT_MS = 1_000;
-/** The elevated timeout the documented long scans may use. */
+/** The elevated timeout the known long scans may use. */
 export const DB_LONG_STATEMENT_TIMEOUT_MS = 120_000;
 
 /**
@@ -29,7 +29,7 @@ export const DB_LONG_STATEMENT_TIMEOUT_MS = 120_000;
 const answerConnectionError = (): void => {};
 
 /**
- * Build a pool with the spec timeouts; `max` follows the caller's role budget.
+ * Build a pool with the default timeouts; `max` follows the caller's role budget.
  *
  * A pool must carry an `error` listener: pg-pool re-emits a dead idle
  * connection's error on the pool. The dead client is already evicted by the
@@ -60,13 +60,16 @@ export function createDatabasePool(
 }
 
 /**
- * The database clock. Consumers that settle a read capture this before the
- * read and pass it to `clearDirty`, so an invalidation that landed while the
- * read was in flight keeps a newer stamp and survives the clear. The app clock
- * is deliberately not used: it can drift from the database that stamps rows.
+ * The same DB clock at the precision the column stores. `Date` carries only
+ * milliseconds, while `timestamptz` and `invalidated_at` carry microseconds; a
+ * settle stamp truncated to ms can look older than a row stamped later in the
+ * same millisecond and leave it uncleared. Version predicates that compare
+ * database rows must use this string, not a JS Date.
  */
-export async function readDatabaseNow(pool: Pool): Promise<Date> {
-  const { rows } = await pool.query<{ now: Date }>('SELECT now() AS now');
+export async function readDatabaseNowPrecise(pool: Pool): Promise<string> {
+  const { rows } = await pool.query<{ now: string }>(
+    `SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now`,
+  );
   const value = rows[0]?.now;
   if (value === undefined) throw new Error('database did not report now()');
   return value;
@@ -108,7 +111,7 @@ export async function queryLong<Row extends QueryResultRow>(
 }
 
 /**
- * Spec §8.3: retry a deadlock (40P01) exactly once. The operation is re-run
+ * Retry a deadlock (40P01) exactly once. The operation is re-run
  * only for a deadlock; every other failure propagates unchanged.
  */
 export async function withDeadlockRetry<T>(run: () => Promise<T>): Promise<T> {
@@ -122,7 +125,7 @@ export async function withDeadlockRetry<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/** `pool.query` with the spec §8.3 deadlock retry. */
+/** `pool.query` with the deadlock retry. */
 export function queryWithRetry<Row extends QueryResultRow>(
   pool: Pool,
   sql: string,
@@ -131,7 +134,7 @@ export function queryWithRetry<Row extends QueryResultRow>(
   return withDeadlockRetry(() => pool.query<Row>(sql, params as unknown[]));
 }
 
-/** `queryLong` with the spec §8.3 deadlock retry. */
+/** `queryLong` with the deadlock retry. */
 export function queryLongWithRetry<Row extends QueryResultRow>(
   pool: Pool,
   sql: string,

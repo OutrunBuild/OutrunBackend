@@ -1,16 +1,15 @@
-// Backfill CLI (spec §8.1 backfill row, §8.3, §15): the historical load that
-// makes the first build, or a rebuilt database, hold every verse the indexer
-// knows. It walks one chain's verses by (lastActivityAt, verseId) from its OWN
+// Backfill CLI: the load that makes the first build, or a rebuilt database, hold
+// every verse the indexer knows. It walks one chain's verses by (lastActivityAt, verseId) from its OWN
 // resumable cursor in sync_state (`backfill_cursor`), deliberately decoupled
-// from the structure lane's live bookmark: spec §16 starts the worker before
-// the backfill, so the live bookmark is already at head and reusing it would
+// from the structure lane's live bookmark: the worker starts before the
+// backfill, so the live bookmark is already at head and reusing it would
 // make this load scan ten minutes and still declare the chain complete.
 // Rows are upserted with a `updated_at` version guard where the version is the
 // DATABASE clock read BEFORE the page arrived (the same clock live lanes write
 // with), so a page fetched before a live write can never overwrite it.
 // Identity and structural columns are filled once per verse, dirty(price) is
 // queued for the price lane, and treasury balances are read here too — without
-// them "sort by treasury" cannot work on historical data (one-off cost,
+// them "sort by treasury" cannot work on rows outside the live window (one-off cost,
 // governance chain only, paced by --rate). A treasury failure queues a
 // dirty(treasury) retry and keeps `backfill_done` closed; the worker's drain
 // re-derives the flag (ingest/gate.ts) once the last retry clears.
@@ -22,7 +21,7 @@ import type { Address } from 'viem';
 
 import type { Config } from './config.ts';
 import { chunked } from './chunk.ts';
-import { queryWithRetry as query, readDatabaseNow } from './db.ts';
+import { queryWithRetry as query, readDatabaseNowPrecise } from './db.ts';
 import { requeueDirty, type DirtyStore } from './ingest/dirty.ts';
 import { countPendingTreasuryRetries, openBackfillGateIfReady } from './ingest/gate.ts';
 import { GRAPH_PAGE_MAX, type GraphReader, type VerseRow } from './ingest/graph.ts';
@@ -68,7 +67,7 @@ export type BackfillDeps = {
    * the cursor, so a smaller limit would re-read the same rows forever.
    */
   limit?: number;
-  /** Rows per second (spec §13 backfill default --rate); defaults to config.writeRate. */
+  /** Rows per second (backfill default --rate); defaults to config.writeRate. */
   rate?: number;
   logger?: Logger;
 };
@@ -106,16 +105,40 @@ function byVerseId(a: VerseRow, b: VerseRow): number {
  * The backfill cursor lives in sync_state but is a separate jsonb value; the
  * structure lane's last_activity_ts / scanned_through_* are never read or
  * written here. NULL/garbage means "never run" and the walk starts at 0.
+ *
+ * `lastId` is the Graph entity id of the last fully consumed page row. It is
+ * the resumable position *inside* a timestamp group, but only for cursors
+ * written by the id-ordered tie walk (`idOrdered`). A cursor without that flag
+ * cannot prove every row before `lastId` in its group was visited, so it
+ * re-reads the group from its beginning; an id cursor from a page not ordered
+ * by id could otherwise skip a smaller id.
  */
-async function readBackfillCursor(pool: Pool, chainId: number): Promise<bigint> {
+async function readBackfillCursor(
+  pool: Pool,
+  chainId: number,
+): Promise<{ lastActivityTs: bigint; afterId: string }> {
   const { rows } = await pool.query<{ backfill_cursor: unknown }>(
     'SELECT backfill_cursor FROM sync_state WHERE chain_id = $1',
     [chainId],
   );
   const raw = rows[0]?.backfill_cursor;
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return 0n;
-  const ts = (raw as Record<string, unknown>).lastActivityTs;
-  return typeof ts === 'string' && /^\d+$/.test(ts) ? BigInt(ts) : 0n;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { lastActivityTs: 0n, afterId: '' };
+  }
+  const record = raw as Record<string, unknown>;
+  const ts = record.lastActivityTs;
+  const lastActivityTs =
+    typeof ts === 'string' && /^\d+$/.test(ts) ? BigInt(ts) : 0n;
+  // The Graph id is `{chainId}-{verseId}`. Anything else is treated as absent:
+  // an unrelated id filter could hide rows in the cursor's timestamp group.
+  const lastId = record.lastId;
+  const afterId =
+    record.idOrdered === true &&
+    typeof lastId === 'string' &&
+    lastId.startsWith(`${chainId}-`)
+      ? lastId
+      : '';
+  return { lastActivityTs, afterId };
 }
 
 async function writeBackfillCursor(
@@ -123,6 +146,7 @@ async function writeBackfillCursor(
   chainId: number,
   lastActivityTs: bigint,
   verseId: bigint,
+  afterId: string,
 ): Promise<void> {
   // The insert arm seeds a row only where none exists (live bookmark zero, as
   // the structure lane would seed it); the update arm replaces the whole cursor,
@@ -140,6 +164,8 @@ async function writeBackfillCursor(
       JSON.stringify({
         lastActivityTs: lastActivityTs.toString(),
         verseId: verseId.toString(),
+        lastId: afterId,
+        idOrdered: true,
         finished: false,
       }),
     ],
@@ -188,7 +214,7 @@ async function setBackfillWalkFinished(
  * update arm refreshes only the columns this loader owns and only when the
  * stored row is older than THIS snapshot's database timestamp. `updated_at`
  * carries the version, not the wall clock — that is what makes the guard mean
- * "an old snapshot never overwrites a newer row".
+ * "a snapshot never overwrites a newer row".
  */
 const UPSERT_GUARDED_SQL = `
   INSERT INTO verse_metrics (
@@ -246,7 +272,7 @@ const UPSERT_TOTALS_SQL = `
   WHERE verse_totals.updated_at < EXCLUDED.updated_at`;
 
 /**
- * Spec §3.2's one-off `decimals() == 18` sample: the fundraising legs of every
+ * The one-off `decimals() == 18` sample: the fundraising legs of every
  * chain are summed as if all uAssets share one scale. A mismatch marks the
  * chain's verses omni-incomplete instead of publishing a cross-scale sum; a
  * failed read is unknown (not a mismatch) and only logged.
@@ -268,7 +294,7 @@ async function sampleUAssetDecimals(
     if (mismatched.length > 0) {
       log.warn(
         { chainId, mismatched },
-        'uAsset decimals() != 18: omni_complete stays false for this chain (spec §3.2 assumption)',
+        'uAsset decimals() != 18: omni_complete stays false for this chain',
       );
       return false;
     }
@@ -345,11 +371,11 @@ async function backfillChain(
     );
   }
 
-  // Spec §3.2: the cross-chain leg sum assumes every uAsset is 18 decimals;
+  // The cross-chain leg sum assumes every uAsset is 18 decimals;
   // sample it once per chain and refuse to mark omni complete on a mismatch.
   const decimalsAssumptionOk = await sampleUAssetDecimals(deps, log, chainId);
 
-  const startTs = await readBackfillCursor(deps.pool, chainId);
+  const start = await readBackfillCursor(deps.pool, chainId);
   // A resumed walk is not finished until its iterator says so: clear any marker
   // a previous run left, then let the walk set it again at its end.
   await setBackfillWalkFinished(deps.pool, chainId, false);
@@ -362,12 +388,16 @@ async function backfillChain(
   let treasuryFailed = 0;
   let walkFinished = false;
 
-  const iterator = deps.structure.reader.fetchChangedVerses(chainId, startTs, '');
+  const iterator = deps.structure.reader.fetchChangedVerses(
+    chainId,
+    start.lastActivityTs,
+    start.afterId,
+  );
   while (true) {
     // Capture the snapshot version BEFORE the page read: a live lane writing
     // while the page is in flight stamps a strictly newer updated_at.
-    const version = await readDatabaseNow(deps.pool);
-    const versionString = version.toISOString();
+    const version = await readDatabaseNowPrecise(deps.pool);
+    const versionString = version;
     const next = await iterator.next();
     if (next.done === true) {
       walkFinished = true;
@@ -379,20 +409,21 @@ async function backfillChain(
     const page = next.value;
     if (page.verses.length === 0) continue;
 
-    const sorted = [...page.verses].sort(byVerseId);
-    const remaining = limit === undefined ? sorted.length : Math.max(0, limit - scanned);
-    if (remaining === 0) break;
-    const batch = sorted.slice(0, remaining);
-    const pageConsumed = batch.length === sorted.length;
+    // Process whole pages. The reader yields activity-ordered pages whose
+    // trailing timestamp group is complete, and id-ordered tie pages, so the
+    // page's last row is a safe (lastActivityAt, id) cursor even when --limit
+    // stops after it. A soft cap at page granularity is deliberate: stopping
+    // inside a page would need a row cursor the reader cannot reconstruct
+    // without risking a skipped row.
+    const batch = [...page.verses].sort(byVerseId);
+    const last = page.verses[page.verses.length - 1]!;
 
     // Every row: the memecoin exists from registration, so totalSupply is
-    // readable at any stage (0 until the chain locks). A historical row first
-    // seen at `unlocked` needs it for the market cap, a genesis row for the
-    // verse-level supply sum.
+    // readable at any stage (0 until the chain locks). A row first seen at
+    // `unlocked` needs it for the market cap, a genesis row for the verse-level
+    // supply sum.
     const supplies = await readSupplies(deps, log, chainId, batch);
 
-    let maxTs: bigint | null = null;
-    let maxVerse: bigint | null = null;
     for (const verse of batch) {
       const legs: FundraisingLegs = {
         normal: verse.genesisRaised,
@@ -411,8 +442,8 @@ async function backfillChain(
       const threshold = thresholds.get(raiseAsset);
       const progress = progressOf(legs, threshold === undefined ? null : threshold);
       const supply = supplies.get(verse.verseId.toString());
-      // Row versions this verse wrote. The shared pacer bills payload rows, not verses
-      // (spec §12): both upserts carry a version guard, so a replayed verse reports 0.
+      // The shared pacer bills payload rows, not verses: both upserts carry a
+      // version guard, so a replayed verse reports 0.
       // Dirty bookkeeping below is not billed, same as in the worker lanes.
       let billed = 0;
       try {
@@ -426,7 +457,7 @@ async function backfillChain(
           verse.preorderRaised.toString(),
           verse.participantCount,
           supply === undefined ? null : supply.toString(),
-          progress === null ? null : progress.toFixed(6),
+          progress,
           verse.endTime.toString(),
           verse.unlockTime.toString(),
           versionString,
@@ -453,7 +484,8 @@ async function backfillChain(
       }
 
       // The price lane only looks at the last hour of buckets plus dirty
-      // entries; without this nudge historical rows would never get a market cap.
+      // entries; without this nudge rows outside the live window would never get
+      // a market cap.
       await requeueDirty(deps.structure.dirty, chainId, verse.verseId, 'price');
 
       try {
@@ -472,7 +504,10 @@ async function backfillChain(
           );
         } else {
           treasuryFailed += 1;
-          await deps.structure.dirty.enqueueDirty(chainId, verse.verseId, 'treasury');
+          // A fresh backfill attempt is new evidence: revive a row parked at
+          // the retry cap so the gate stays closed until this attempt's own
+          // retries are settled.
+          await requeueDirty(deps.structure.dirty, chainId, verse.verseId, 'treasury');
           log.warn(
             { chainId, verseId: verse.verseId.toString(), failedTokens: treasury.failedTokens },
             'backfill treasury read incomplete; queued dirty(treasury) for the worker drain',
@@ -480,7 +515,7 @@ async function backfillChain(
         }
       } catch (error) {
         treasuryFailed += 1;
-        await deps.structure.dirty.enqueueDirty(chainId, verse.verseId, 'treasury');
+        await requeueDirty(deps.structure.dirty, chainId, verse.verseId, 'treasury');
         log.warn(
           { chainId, verseId: verse.verseId.toString(), error: errorMessage(error) },
           'backfill treasury sync failed; queued dirty(treasury) for the worker drain',
@@ -488,25 +523,12 @@ async function backfillChain(
       }
 
       scanned += 1;
-      if (
-        maxTs === null ||
-        verse.lastActivityAt > maxTs ||
-        (verse.lastActivityAt === maxTs && verse.verseId > (maxVerse ?? 0n))
-      ) {
-        maxTs = verse.lastActivityAt;
-        maxVerse = verse.verseId;
-      }
       await pacer.pace(billed);
-      if (limit !== undefined && scanned >= limit) break;
     }
 
-    // A partially consumed page must NOT move the cursor: rows later in the
-    // page can carry a SMALLER lastActivityAt (pages are ordered by activity,
-    // we write in verse-id order), and resuming at the last written row's
-    // timestamp would skip them forever.
-    if (pageConsumed && maxTs !== null && maxVerse !== null) {
-      await writeBackfillCursor(deps.pool, chainId, maxTs, maxVerse);
-    }
+    // The whole page is committed; the last row in reader order is the safe
+    // resumable position. A limit hit stops here, never mid-page.
+    await writeBackfillCursor(deps.pool, chainId, last.lastActivityAt, last.verseId, last.id);
     if (limit !== undefined && scanned >= limit) break;
   }
 
@@ -519,7 +541,8 @@ async function backfillChain(
     walkFinished && (await openBackfillGateIfReady(deps.pool, chainId)) !== 'blocked';
   if (walkFinished && !done) {
     // The walk is over but treasury retries are outstanding: opening the auto
-    // gate now would freeze every historical treasury at its empty snapshot.
+    // gate now would freeze every treasury for a row outside the live window at
+    // its empty snapshot.
     log.warn(
       {
         chainId,
@@ -570,13 +593,12 @@ export function parseBackfillArgs(argv: readonly string[]): BackfillArgs {
     }
     const value = Number(raw);
     if (!Number.isSafeInteger(value)) throw new Error(`--${name} is too large: ${raw}`);
-    // The walk advances its cursor only after a FULLY consumed page. With
-    // limit < page size every run consumes a strict prefix of the same page,
-    // never advances, and re-processes those rows forever. Page size is
-    // GRAPH_PAGE_MAX, so smaller limits are rejected instead of looping.
+    // --limit is a soft cap at page granularity: a run always commits the page
+    // it starts, so a cap below one Graph page would be meaningless. Page size
+    // is GRAPH_PAGE_MAX.
     if (name === 'limit' && value < GRAPH_PAGE_MAX) {
       throw new Error(
-        `--limit must be at least ${String(GRAPH_PAGE_MAX)} (one Graph page); a smaller limit cannot advance the cursor`,
+        `--limit must be at least ${String(GRAPH_PAGE_MAX)} (one Graph page)`,
       );
     }
     out[name] = value;
@@ -589,7 +611,7 @@ async function main(): Promise<void> {
   const runtime = createRuntime();
   try {
     // Backfill's balance sync writes treasury_usd; refresh the cached feed once
-    // so historical rows are valued at a real price instead of "unpriced".
+    // so rows outside the live window are valued at a real price instead of "unpriced".
     await runtime.usdSnapshot.read();
     const result = await backfill({
       pool: runtime.pool,

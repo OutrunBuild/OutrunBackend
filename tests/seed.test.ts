@@ -4,19 +4,46 @@
 // a seed inserts nothing (ON CONFLICT DO NOTHING).
 // Numeric sort keys derive from the row index so index-only plans are
 // predictable; a small null share (every 20th verse) keeps null filtering
-// exercised without tripping health's 5% null-ratio alarm (spec §14).
+// exercised without tripping health's 5% null-ratio alarm.
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { parseSeedArgs, seed } from '../src/seed.ts';
+import { assertLocalDatabaseTarget, parseSeedArgs, seed } from '../src/seed.ts';
 
 const CHAIN_A = 421614;
 const CHAIN_B = 84532;
 const CHAIN_C = 11155111;
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
+
+const seedCliPath = fileURLToPath(new URL('../src/seed.ts', import.meta.url));
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+const runSeedCli = promisify(execFile);
+
+async function runCliWith(
+  env: Record<string, string>,
+  args: readonly string[] = [],
+): Promise<{ code: number | undefined; stdout: string; stderr: string }> {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv.SEED_ALLOW_REMOTE;
+  delete childEnv.PGHOST;
+  Object.assign(childEnv, env);
+  try {
+    const { stdout, stderr } = await runSeedCli(
+      process.execPath,
+      [seedCliPath, '--synthetic=1', ...args],
+      { cwd: repoRoot, env: childEnv, encoding: 'utf8', timeout: 10_000 },
+    );
+    return { code: 0, stdout, stderr };
+  } catch (error) {
+    const failure = error as { code?: number; stdout?: string; stderr?: string };
+    return { code: failure.code, stdout: failure.stdout ?? '', stderr: failure.stderr ?? '' };
+  }
+}
 
 describe.skipIf(!databaseUrl)('synthetic seed', () => {
   let pool: Pool;
@@ -28,6 +55,7 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -105,7 +133,7 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
     expect(rows.rowCount).toBe(60);
 
     for (const row of rows.rows) {
-      // raise_asset is the symbol contract (spec §6/§7), never an address.
+      // raise_asset is the symbol contract, never an address.
       expect(['UUSD', 'UETH', 'UBNB']).toContain(row.raise_asset);
       expect(BigInt(row.size)).toBe(BigInt(row.genesis) + BigInt(row.leverage));
       // The synthetic principal is the interest at a 10% rate; never NULL (no pending re-read).
@@ -143,8 +171,7 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
     expect(byStage).toEqual({ genesis: 210, locked: 60, refund: 6, unlocked: 24 });
 
     // The scatter is coprime to the mod 3 raise_asset rotation, so the two
-    // dimensions are independent and all twelve combinations occur (the old
-    // aligned rotations produced only three, refund never at all).
+    // dimensions are independent and all twelve combinations occur.
     const combos = await pool.query<{ combos: string }>(
       `SELECT count(DISTINCT (v.stage, t.raise_asset))::text AS combos
        FROM (SELECT DISTINCT verse_id, stage FROM verse_metrics) v
@@ -157,10 +184,106 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
 // Argument parsing needs no database, so it stays outside the database-gated suite.
 describe('seed CLI arguments', () => {
   it('parses the CLI argument', () => {
-    expect(parseSeedArgs(['--synthetic=100000'])).toEqual({ synthetic: 100000 });
+    expect(parseSeedArgs(['--synthetic=100000'])).toEqual({ synthetic: 100000, allowRemote: false });
+    expect(parseSeedArgs(['--synthetic=100000', '--allow-remote'])).toEqual({
+      synthetic: 100000,
+      allowRemote: true,
+    });
     expect(() => parseSeedArgs([])).toThrow(/--synthetic/);
     expect(() => parseSeedArgs(['--synthetic=0'])).toThrow(/--synthetic/);
     expect(() => parseSeedArgs(['--synthetic=abc'])).toThrow(/--synthetic/);
     expect(() => parseSeedArgs(['--bogus=1'])).toThrow(/unknown argument/);
+  });
+});
+
+describe('seed CLI target guard', () => {
+  const originalPghost = process.env.PGHOST;
+
+  afterEach(() => {
+    if (originalPghost === undefined) delete process.env.PGHOST;
+    else process.env.PGHOST = originalPghost;
+  });
+
+  it('accepts local targets', () => {
+    for (const url of [
+      'postgres://outrun:outrun@localhost:5433/outrun',
+      'postgres://127.0.0.1:5433/outrun',
+      'postgres://127.0.0.2/outrun',
+      'postgres://[::1]:5432/outrun',
+      'postgres:///outrun_test?host=/var/run/postgresql',
+      '/var/run/postgresql outrun',
+      'socket:/var/run/postgresql?db=outrun',
+    ]) {
+      expect(() => assertLocalDatabaseTarget(url, false)).not.toThrow();
+    }
+  });
+
+  it('rejects a remote target unless explicitly allowed', () => {
+    expect(() => assertLocalDatabaseTarget('postgres://db.example.com/outrun', false)).toThrow(
+      /not a local database/,
+    );
+    expect(() =>
+      assertLocalDatabaseTarget('postgres:///outrun?host=db.example.com', false),
+    ).toThrow(/not a local database/);
+    // pg's duplicate-host semantics: the last value wins, and an empty last
+    // value falls back to the authority hostname; the guard must follow both.
+    expect(() =>
+      assertLocalDatabaseTarget('postgres:///outrun?host=localhost&host=db.example.com', false),
+    ).toThrow(/targets db\.example\.com, not a local database/);
+    expect(() =>
+      assertLocalDatabaseTarget('postgres://db.example.com/outrun?host=localhost&host=', false),
+    ).toThrow(/targets db\.example\.com, not a local database/);
+    expect(() => assertLocalDatabaseTarget('postgres://db.example.com/outrun', true)).not.toThrow();
+  });
+
+  it('follows PGHOST when the URL does not name a host', () => {
+    delete process.env.PGHOST;
+    expect(() => assertLocalDatabaseTarget('postgres:///outrun', false)).not.toThrow();
+    expect(() => assertLocalDatabaseTarget('postgres://user@/outrun', false)).not.toThrow();
+
+    process.env.PGHOST = 'db.example.com';
+    expect(() => assertLocalDatabaseTarget('postgres:///outrun', false)).toThrow(
+      /not a local database/,
+    );
+    expect(() => assertLocalDatabaseTarget('postgres://user@/outrun', false)).toThrow(
+      /not a local database/,
+    );
+    expect(() => assertLocalDatabaseTarget('postgres:///outrun', true)).not.toThrow();
+  });
+
+  it('rejects a connection string that resolves to a non-local host, unless explicitly allowed', () => {
+    expect(() => assertLocalDatabaseTarget('not a connection url', false)).toThrow(
+      /not a local database/,
+    );
+    expect(() => assertLocalDatabaseTarget('not a connection url', true)).not.toThrow();
+  });
+});
+
+describe('seed CLI wiring', () => {
+  it('refuses a remote target through the real CLI entry', async () => {
+    const result = await runCliWith({ DATABASE_URL: 'postgres://db.example.com/outrun' });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('not a local database');
+    expect(result.stdout).not.toContain('ENOTFOUND');
+  });
+
+  it('lets --allow-remote reach the connection layer', async () => {
+    const result = await runCliWith(
+      { DATABASE_URL: 'postgres://seed-test.invalid/outrun' },
+      ['--allow-remote'],
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('ENOTFOUND');
+    expect(result.stdout).not.toContain('not a local database');
+  });
+
+  it('lets SEED_ALLOW_REMOTE=1 reach the connection layer', async () => {
+    const result = await runCliWith({
+      DATABASE_URL: 'postgres://seed-test.invalid/outrun',
+      SEED_ALLOW_REMOTE: '1',
+    });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('ENOTFOUND');
+    expect(result.stdout).not.toContain('not a local database');
   });
 });

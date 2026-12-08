@@ -3,8 +3,8 @@
 // failure via markDirtyFailed (with backoff pushing next_attempt_at out);
 // clearDirty drops rows once processed. Each row also carries an
 // `invalidated_at` stamp: a consumer that settles a snapshot clears only rows
-// whose invalidation predates what it read, so an event that arrives while the
-// read is in flight is never swallowed. After DIRTY_MAX_ATTEMPTS failures a row
+// invalidated at or before the snapshot it read, so an event that arrives
+// while the read is in flight is never swallowed. After DIRTY_MAX_ATTEMPTS failures a row
 // is never taken again — it stays for health reporting and manual or reconcile
 // handling. verse_id stays a string on the wire and bigint in code.
 import type { Pool } from 'pg';
@@ -25,7 +25,7 @@ export type DirtyRow = DirtyRef & {
   lastError: string | null;
 };
 
-/** A row is no longer taken once its attempt counter reaches this cap. */
+/** A row is not taken once its attempt counter reaches this cap. */
 export const DIRTY_MAX_ATTEMPTS = 5;
 
 /**
@@ -64,7 +64,7 @@ export type DirtyStore = {
    * invalidation is newer is kept: it describes a change the read could not
    * have seen. Omit it only where the settled state has no such window.
    */
-  clearDirty(rows: readonly DirtyRef[], settledAt?: Date): Promise<void>;
+  clearDirty(rows: readonly DirtyRef[], settledAt?: Date | string): Promise<void>;
   /**
    * Stamp a NEW invalidation on every named row (`invalidated_at = now()`), so
    * an in-flight settle cannot clear it. Attempts/backoff reset only for rows

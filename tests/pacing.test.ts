@@ -1,4 +1,4 @@
-// Pacing contract (spec §12): all lanes in one process share ONE row-write
+// Pacing contract: all lanes in one process share ONE row-write
 // budget, and the budget clock starts at the first write — not at round start —
 // so minutes of Graph reading cannot accrue into an unbounded write burst.
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -57,5 +57,13 @@ describe('shared write pacer', () => {
     vi.spyOn(Date, 'now').mockReturnValue(wallNow + 60 * 60_000);
     await pacer.pace(1);
     expect(performance.now() - startedAt).toBeGreaterThanOrEqual(35); // 2 rows = 40ms
+  });
+
+  it('aborts a pacing wait with the lane shutdown signal', async () => {
+    const pacer = createPacer(1); // 10 rows = a 10s wait
+    const controller = new AbortController();
+    const pending = pacer.pace(10, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toBeDefined();
   });
 });

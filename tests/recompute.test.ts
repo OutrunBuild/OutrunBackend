@@ -6,6 +6,7 @@
 // here is the same one the timed lanes use. Money values round-trip as strings
 // until asserted.
 import { createServer, type Server } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { pino } from 'pino';
@@ -17,14 +18,25 @@ import { loadConfig } from '../src/config.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
 import { createGraphReader, type GraphReader } from '../src/ingest/graph.ts';
 import { createWatermarkStore } from '../src/ingest/watermark.ts';
-import { createRecomputeServer, type RecomputeDeps } from '../src/recompute.ts';
+import { createRecomputeServer, RECOMPUTE_PORT, type RecomputeDeps } from '../src/recompute.ts';
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 const CHAIN_A = 421614;
-const UUSD = '0x2f5aeebad7a7273d48fc1418bfdf61a3b0966d44';
+// Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
+const UUSD = (
+  JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
+    chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
+  }
+).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address.toLowerCase();
 const RECOMPUTE_TOKEN = 'test-recompute-token';
 const E18 = 10n ** 18n;
 const silentLogger = pino({ enabled: false });
+
+describe('RECOMPUTE_PORT', () => {
+  it('pins the loopback endpoint port at 4176', () => {
+    expect(RECOMPUTE_PORT).toBe(4176);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Fake Graph port: readiness probe + by-id read, nothing else
@@ -324,6 +336,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -372,7 +385,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     });
     expect(row?.created_at?.getTime()).toBe(1_700_000_100 * 1000 - 1_000_000);
     // Genesis market cap = 0.7 × (normal + leveraged principal), non-null on the first call:
-    // the 4 of interest borrows 40, so (10 + 40) × 7/10 — the interest-based 9.8e18 is gone.
+    // the 4 of interest borrows 40, so (10 + 40) × 7/10 = 35e18 — not the interest-based 9.8e18.
     expect(row?.market_cap_uasset).toBe((35_000_000_000_000_000_000n).toString());
 
     // Targeted: the recompute path never walks the chain's change stream —
@@ -575,7 +588,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
   it('names the expected verseId wire type in the 400 issues', async () => {
     const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
 
-    // A JSON number is rejected before it can be rounded (see the wire contract).
+    // A JSON number is rejected before it can be rounded.
     const numeric = await world.post({ chainId: CHAIN_A, verseId: 7 });
     expect(numeric.status).toBe(400);
     const numericBody = (await numeric.json()) as { ok: boolean; issues: string[] };

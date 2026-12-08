@@ -1,4 +1,4 @@
-// Reconcile lane (spec §8.1: "对账 | 1 d | 抽样 + 漏行检查 | 修正 + 报告").
+// Reconcile lane: the daily sampling and missing-row check.
 // It is the daily safety net, not a second writer: the structure lane remains
 // the only writer of the structural columns, so a sampled mismatch is turned
 // into a dirty(structure) row and repaired by that lane's own compute path.
@@ -37,12 +37,17 @@ import type { Address } from 'viem';
 import type { Config } from '../config.ts';
 import { queryLong, queryWithRetry as query } from '../db.ts';
 import { RECONCILE_LANE_ID } from '../health.ts';
-import { DIRTY_MAX_ATTEMPTS, requeueDirty, type DirtyStore } from '../ingest/dirty.ts';
+import {
+  DIRTY_MAX_ATTEMPTS,
+  requeueDirty,
+  type DirtyRef,
+  type DirtyStore,
+} from '../ingest/dirty.ts';
 import { GRAPH_PAGE_MAX, type GraphReader, type VerseRow } from '../ingest/graph.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
-import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
+import { progressOf, type FundraisingLegs } from '../metrics/derive.ts';
 import { createRaiseAssetResolver, type RaiseAssetResolver } from '../metrics/treasury-assets.ts';
 import { createPacer, createSharedWritePacer, type Pacer } from '../pacing.ts';
 import type { StructureLanePorts } from './structure.ts';
@@ -50,7 +55,7 @@ import type { TreasuryGovernorReader } from './treasury.ts';
 
 export { RECONCILE_LANE_ID };
 
-/** Spec §8.1: the daily lane samples at least 100 rows per chain. */
+/** The daily lane samples at least 100 rows per chain. */
 export const DEFAULT_RECONCILE_SAMPLE_SIZE = 100;
 /** Target whole-table verification period, in rounds/days. */
 export const DEFAULT_RECONCILE_COVERAGE_DAYS = 30;
@@ -58,9 +63,9 @@ export const DEFAULT_RECONCILE_COVERAGE_DAYS = 30;
 export const RECONCILE_LANE_MS = 24 * 60 * 60_000;
 /** The self-gate's start stamp; the report row keeps the completion + cursors. */
 export const RECONCILE_START_ID = 'reconcile-start';
-/** The old stale cutoff, now only used to label examined rows in the report. */
+/** Stale cutoff used only to label examined rows in the report. */
 export const RECONCILE_STALE_MS = 7 * 24 * 60 * 60_000;
-/** How many omni-incomplete rows are queued per chain per round. */
+/** Floor for omni-incomplete rows queued per chain per round; grows to rows / coverageDays. */
 export const DEFAULT_RECONCILE_OMNI_LIMIT = 1_000;
 
 /**
@@ -97,7 +102,7 @@ export type ReconcileDeps = {
   sampleSize?: number;
   /** Label threshold for the informational `dormantCandidates` count (default 7 days). */
   staleAfterMs?: number;
-  /** Omni-incomplete rows queued per chain per round (default 1000). */
+  /** Floor for omni-incomplete rows queued per chain per round (default 1000). */
   omniLimit?: number;
   /** Minimum age of the previous round before this one runs (default 1 day). */
   runIntervalMs?: number;
@@ -210,10 +215,11 @@ type CandidateRow = {
   chain_id: number;
   stage: string;
   /** Verse-level identity from verse_totals; null when the row is missing. */
+  raise_asset: string | null;
   landed_chain_ids: number[] | null;
   genesis_raised: string;
   leverage_interest: string;
-  /** NULL only on a row that predates migration 009: a diff against the Graph value re-queues it. */
+  /** NULL means the value is unknown; a diff against the Graph value re-queues the row. */
   leverage_debt: string | null;
   preorder_raised: string;
   local_holders: number | null;
@@ -255,6 +261,7 @@ const CANDIDATE_COLUMNS = `
   m.verse_id::text AS verse_id,
   m.chain_id,
   m.stage,
+  t.raise_asset,
   t.landed_chain_ids,
   m.genesis_raised::text AS genesis_raised,
   m.leverage_interest::text AS leverage_interest,
@@ -319,12 +326,10 @@ const OMNI_PENDING_SQL = `
 
 // Landed-set integrity probe: the stored landed set must equal, in both
 // directions, the chain ids that actually hold rows. A request-only id that
-// never landed (pre-repair seeding, or a wrong-order deploy re-poisoning
-// after migration 006) permanently nulls omni and market cap; a chain the
-// set lost to a migration/write race under-counts both forever. The omni
-// queue above cannot see either shape, so detection lives here. Read-only by
-// charter: a non-zero count is a runbook alarm (re-run the 006 UPDATE with
-// the lanes paused), never a lane write.
+// never landed permanently nulls omni and market cap; a chain the set lost
+// under-counts both forever. The omni queue above cannot see either shape, so
+// detection lives here. Read-only by design: a non-zero count is an operator
+// alarm, never a lane write.
 const LANDED_DIVERGENT_SQL = `
   SELECT count(*)::int AS divergent
   FROM verse_totals t
@@ -335,8 +340,7 @@ const LANDED_DIVERGENT_SQL = `
 // Exported for the plan-regression test: the cursor always exists (-1 starts
 // before every non-negative verse id), so the PK range is usable on page one.
 // ORDER BY is qualified for the same reason as ROTATION_SQL. Scope: sealed rows
-// only — their share moves with OFT transfers. A row without any supply (a
-// failed read, or one written before supplies were read at every stage) is
+// only — their share moves with OFT transfers. A row without any supply is
 // caught by the comparison rotation (`diffStructure`) and repaired by the
 // structure lane, whatever its stage.
 export const SUPPLY_PAGE_SQL = `
@@ -388,7 +392,8 @@ const INSERT_MISSING_TOTALS_SQL = `
     $1::numeric, $2, $3,
     (SELECT COALESCE(ARRAY(SELECT chain_id FROM verse_metrics
                            WHERE verse_id = $1::numeric ORDER BY chain_id), '{}'::int[])),
-    $4::numeric, now())
+    (SELECT COALESCE(SUM(genesis_raised + leverage_interest), 0)
+     FROM verse_metrics WHERE verse_id = $1::numeric), now())
   ON CONFLICT (verse_id) DO NOTHING`;
 
 function treasuryMissing(row: CandidateRow): boolean {
@@ -404,7 +409,7 @@ function treasuryMissing(row: CandidateRow): boolean {
  * Structural diff between the stored row and the Graph row. Only fields the
  * structure lane owns are compared; progress is skipped when no threshold is
  * known (a failed read must not manufacture a mismatch) and when the computed
- * value is null — the structure lane's COALESCE keeps the old value then.
+ * value is null — the structure lane's COALESCE keeps the stored value then.
  */
 function diffStructure(
   row: CandidateRow,
@@ -417,25 +422,27 @@ function diffStructure(
 
   const raiseAsset =
     raiseAssetOf(graphRow.chainId, graphRow.uAsset) ?? graphRow.uAsset.toLowerCase();
-  // created_at / raise_asset / flash_genesis are first-sight inserts (spec
-  // §8.1); landed_chain_ids is refreshed as a monotonic union on every
-  // structure/backfill write. The lane's update arms never remove a chain, so a
-  // stored extra chain cannot converge by re-running the lane this diff
-  // enqueues — the Graph's omnichainIds is the registration request set, not
-  // landing evidence. A missing verse_totals row is still repaired: the omni
-  // queue enqueues structure and its insert arm writes the identity columns.
+  // raise_asset is normally first-seen; an address-shaped value (or NULL) is
+  // resolved through the whitelist instead of being treated as a symbol. A
+  // stored symbol is never treated as drift.
+  if (
+    (row.raise_asset === null || /^0x[0-9a-fA-F]{40}$/.test(row.raise_asset)) &&
+    row.raise_asset !== raiseAsset
+  ) {
+    fields.push('raise_asset');
+  }
   if (row.genesis_raised !== graphRow.genesisRaised.toString()) fields.push('genesis_raised');
   if (row.leverage_interest !== graphRow.leverageInterest.toString()) {
     fields.push('leverage_interest');
   }
-  // A stored NULL (row predating migration 009, or a re-read the queue gave up on)
-  // differs from every Graph value, so the daily rotation keeps re-queueing it.
+  // A stored NULL (unknown value, or a re-read the queue gave up on) differs
+  // from every Graph value, so the daily rotation keeps re-queueing it.
   if (row.leverage_debt !== graphRow.leveragedDebt.toString()) fields.push('leverage_debt');
   if (row.preorder_raised !== graphRow.preorderRaised.toString()) fields.push('preorder_raised');
   if (row.local_holders !== graphRow.participantCount) fields.push('local_holders');
   // The supply is not a Graph field, but a row without one is the same kind of
   // drift: the structure lane reads it at any stage (the memecoin exists from
-  // registration), so a missing value is a failed or pre-dating read.
+  // registration), so a missing value is a failed or not-yet-landed read.
   if (row.local_supply === null) fields.push('local_supply');
 
   const legs: FundraisingLegs = {
@@ -448,7 +455,7 @@ function diffStructure(
   const threshold = thresholds.get(raiseAsset);
   if (threshold !== undefined && threshold !== null) {
     const progress = progressOf(legs, threshold);
-    if (progress !== null && row.progress_sort !== progress.toFixed(6)) {
+    if (progress !== null && row.progress_sort !== progress) {
       fields.push('progress_sort');
     }
   }
@@ -502,7 +509,7 @@ function decimalCursor(value: unknown): bigint | null {
 
 /**
  * Parse the previous round's note: the cursors are the only part reused. A
- * note from another lane/version is ignored (fresh cursor), never an error.
+ * note whose shape does not match is ignored (fresh cursor), never an error.
  */
 function parseCursors(
   note: string | null,
@@ -521,7 +528,7 @@ function parseCursors(
     if (!Number.isSafeInteger(chainId) || !isRecord(value)) continue;
     const sample = decimalCursor(value.sampleVerseId) ?? 0n;
     const omni = decimalCursor(value.omniVerseId) ?? 0n;
-    // Old notes predate the hold counter; a missing/invalid value is "no holds".
+    // A missing or invalid hold counter means "no holds".
     const sampleHoldRounds =
       typeof value.sampleHoldRounds === 'number' &&
       Number.isSafeInteger(value.sampleHoldRounds) &&
@@ -609,7 +616,7 @@ async function insertMissingRow(
     return 'failed';
   }
 
-  // First build is a spec read trigger too (spec §8.1/§16). A row reconcile
+  // First build is a treasury read trigger too. A row reconcile
   // inserts directly at locked never passes the structure lane's first-sight
   // (`prior` already exists when structure drains) or its stage diff, so queue
   // the treasury read here. A failure only loses the fast path — the reconcile
@@ -661,16 +668,17 @@ async function insertMissingRow(
         graphRow.leverageInterest.toString(),
         graphRow.preorderRaised.toString(),
         graphRow.participantCount,
-        progress === null ? null : progress.toFixed(6),
+        progress,
         graphRow.endTime.toString(),
         graphRow.unlockTime.toString(),
         graphRow.leveragedDebt.toString(),
       ],
     );
-    // Each payload insert bills the shared pacer its affected-row count (spec §12 counts
-    // row versions); the dirty enqueues above are bookkeeping and stay unbilled, as in
-    // the worker lanes. DO NOTHING reports 0 when a concurrent write got there first.
-    await pacer.pace(result.rowCount ?? 0);
+    // Each payload insert bills the shared pacer its affected-row count (the
+    // budget counts row versions); the dirty enqueues above are bookkeeping and
+    // stay unbilled, as in the worker lanes. DO NOTHING reports 0 when a
+    // concurrent write got there first.
+    await pacer.pace(result.rowCount ?? 0, deps.signal);
     if ((result.rowCount ?? 0) > 0) {
       // Verse-level identity is written only when this round actually inserted
       // the chain row; DO NOTHING keeps a concurrent structure write's values.
@@ -678,9 +686,8 @@ async function insertMissingRow(
         graphRow.verseId.toString(),
         raiseAsset,
         graphRow.flashGenesis,
-        sizeOf(legs).toString(),
       ]);
-      await pacer.pace(totals.rowCount ?? 0);
+      await pacer.pace(totals.rowCount ?? 0, deps.signal);
     }
     return (result.rowCount ?? 0) === 0 ? 'present' : 'inserted';
   } catch (error) {
@@ -953,8 +960,8 @@ async function refreshSupplies(
  * the actual balance read; this lane only detects the gap.
  *
  * Governor probes are grouped per chain and resolved in pages: an unsettled
- * verse has no governor on any landed chain, so the per-verse loop this lane
- * used to run spent one subgraph POST per verse per chain just to confirm null.
+ * verse has no governor on any landed chain, so a per-verse loop would spend
+ * one subgraph POST per verse per chain just to confirm null.
  * A failed page is counted once and leaves only that page's ids unresolved;
  * the pages that already resolved still feed the enqueue pass, so a transient
  * page failure cannot drop the whole chain's repairs for a rotation cycle.
@@ -1032,7 +1039,7 @@ async function queueMissingTreasury(
 }
 
 /**
- * Historical-backfill channel: queue structure repairs for rows whose
+ * Omni-backfill channel: queue structure repairs for rows whose
  * verse-level omni sum was never written while all landed sibling rows exist.
  * The scan is a keyset window like the comparison rotation; a failed enqueue
  * keeps the cursor so the same rows are retried next round.
@@ -1062,10 +1069,25 @@ async function queueOmniPending(
     fail(state, log, 'reconcile omni-incomplete scan failed; cursor not advanced', error);
     return cursor;
   }
-  for (const row of rows) {
+  // The window can hold tens of thousands of rows; the store's batch upsert
+  // chunks at 1000, so one call replaces one round trip per row. A store that
+  // only exposes the primitive calls keeps the per-row path.
+  if (rows.length > 0) {
     try {
-      await requeueDirty(deps.dirty, chainId, BigInt(row.verse_id), 'structure');
-      state.omniQueued += 1;
+      if (deps.dirty.enqueueOrReviveDirty !== undefined) {
+        const refs: DirtyRef[] = rows.map((row) => ({
+          chainId,
+          verseId: BigInt(row.verse_id),
+          lane: 'structure',
+        }));
+        await deps.dirty.enqueueOrReviveDirty(refs);
+        state.omniQueued += refs.length;
+      } else {
+        for (const row of rows) {
+          await requeueDirty(deps.dirty, chainId, BigInt(row.verse_id), 'structure');
+          state.omniQueued += 1;
+        }
+      }
     } catch (error) {
       fail(state, log, 'reconcile omni enqueue failed; cursor not advanced', error);
       return cursor;
@@ -1090,8 +1112,8 @@ async function countChainRows(
   state: ChainReportState,
 ): Promise<number | null> {
   try {
-    // A full-table count is one of the two documented long scans: it runs
-    // under the elevated statement timeout instead of the 5 s pool default.
+    // A full-table count is a known long scan: it runs under the elevated
+    // statement timeout instead of the 5 s pool default.
     const { rows } = await queryLong<{ count: string }>(
       deps.pool,
       'SELECT count(*)::text AS count FROM verse_metrics WHERE chain_id = $1',
@@ -1161,6 +1183,12 @@ async function reconcileChain(
     effectiveSampleSize = reconcileSampleSize(rows, sampleSize, coverageDays);
     state.coverageDays = Math.ceil(rows / effectiveSampleSize);
   }
+  // The omni queue heals the backlog the structure scan never revisits (rows
+  // written by backfill behind a live bookmark). A fixed per-round cap would
+  // let a large backlog drain for years, so size the batch to the same
+  // coverage window as the sample rotation; `omniLimit` stays the floor and
+  // the 0 = disabled switch.
+  const effectiveOmniLimit = reconcileSampleSize(rows ?? 0, omniLimit, coverageDays);
   const thresholdRead = await readThresholds(deps, log, chainId, raiseAssetOf, state);
   // Writes share the process-wide budget; reads are a separate row count and
   // must not consume the write allowance.
@@ -1256,7 +1284,14 @@ async function reconcileChain(
 
   let omniCursor = cursor.omni;
   try {
-    omniCursor = await queueOmniPending(deps, log, chainId, omniCursor, omniLimit, state);
+    omniCursor = await queueOmniPending(
+      deps,
+      log,
+      chainId,
+      omniCursor,
+      effectiveOmniLimit,
+      state,
+    );
   } catch (error) {
     fail(state, log, 'reconcile omni scan failed; chain report is partial', error);
   }

@@ -16,6 +16,7 @@ import { loadConfig } from '../src/config.ts';
 import {
   createRollupGraphReader,
   runRollupLane,
+  type RollupGraphReader,
   type RollupLaneDeps,
   type RollupLaneResult,
 } from '../src/lanes/rollup.ts';
@@ -346,6 +347,7 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -564,8 +566,8 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
         }),
       );
       // 1,500 settled vaults that did not accrue recently: they belong to the
-      // first sweep (two Graph pages), not to the hourly change set. A regression
-      // back to a full walk would need two pages here and fail the count below.
+      // first sweep (two Graph pages), not to the hourly change set. A full
+      // walk would need two pages here and fail the count below.
       for (let i = 0; i < 1_500; i += 1) {
         const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
         world.graphA.vaults.push(
@@ -609,6 +611,59 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       expect(result.scanned).toBe(1);
       // +10% over the 7d window -> 0.10 x 365 / 7 = 5.214285 (truncated, 6dp).
       expect((await metricRow(pool, 31n, CHAIN_A))?.staking_apr).toBe('5.214285');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('caps the changed-vault walk at 50 pages and resumes from the last processed rate', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 81n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      const pageSize = 1000;
+      const rateBase = NOW - 1_000n;
+      const changedRequests: Array<{ chainId: number; afterId: string }> = [];
+      const fakeReader: RollupGraphReader = {
+        async fetchHourBuckets() {
+          return [];
+        },
+        async fetchVaultsChangedPage(chainId, _sinceSec, afterId) {
+          if (chainId !== CHAIN_A) {
+            return { rows: [], headTimestamp: NOW, hasIndexingErrors: false };
+          }
+          const pageIndex = changedRequests.length;
+          changedRequests.push({ chainId, afterId });
+          const lastRateAt = rateBase + BigInt(pageIndex);
+          const rows = Array.from({ length: pageSize }, (_, index) => ({
+            id: `421614-81-${String(pageIndex).padStart(3, '0')}-${String(index).padStart(4, '0')}`,
+            vault: VAULT_1,
+            deployedAt: NOW - 30n * DAY,
+            lastRate: 2n * E18,
+            lastRateAt,
+            startRate7d: E18,
+          }));
+          return { rows, headTimestamp: NOW, hasIndexingErrors: false };
+        },
+        async fetchVaultsPage() {
+          return { rows: [], headTimestamp: NOW, hasIndexingErrors: false };
+        },
+        async fetchVerseIdsByVault(_chainId, vaults) {
+          return new Map(vaults.map((vault) => [vault.toLowerCase(), 81n]));
+        },
+      };
+      world.deps.reader = fakeReader;
+
+      await world.run();
+
+      // The 51st page is not requested: the round stops at the page budget.
+      expect(changedRequests).toHaveLength(50);
+      const { rows } = await pool.query<{ changed_through: string | null }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      // The watermark is the last processed rate, not the first page's head;
+      // the next round re-reads from there with overlap.
+      expect(rows[0]?.changed_through).toBe((rateBase + 49n).toString());
     } finally {
       await world.pool.end();
     }
@@ -891,8 +946,8 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       );
 
       // Two hours later the head is fresh again while the weekly sweep is not
-      // due. The completed-sweep proof is historical; the current freshness
-      // comes from this incremental round, so the quiet row must still decay.
+      // due. The completed-sweep proof comes from an earlier round; the current
+      // freshness comes from this incremental round, so the quiet row must still decay.
       world.clock.now = NOW + 2n * HOUR;
       world.graphA.headTimestamp = NOW + 2n * HOUR;
       const result = await world.run();
@@ -933,7 +988,7 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
     }
   });
 
-  it('forces a fresh sweep when a pre-migration state has no sweep head', async () => {
+  it('forces a fresh sweep when the stored state has no sweep head', async () => {
     const world = await setupWorld();
     try {
       world.graphA.headTimestamp = NOW;
@@ -1028,7 +1083,7 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
         [(NOW - 10n * DAY).toString()],
       );
 
-      world.graphA.failVaultReads = true; // chain A's anchors are no longer proved fresh
+      world.graphA.failVaultReads = true; // chain A's anchors are not proved fresh
       const degraded = await world.run();
       expect(degraded.written).toBe(1); // chain B's row decays, chain A's does not
       expect((await metricRow(pool, 92n, CHAIN_B))?.staking_apr).toBe('0.000000');
@@ -1382,7 +1437,7 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
     const world = await setupWorld();
     try {
       // The structure/reconcile/backfill inserts omit volume_uasset_24h, so
-      // the column default publishes the real zero (spec §7) before the verse
+      // the column default publishes the real zero before the verse
       // ever trades — no stale-bucket candidate arm is needed for it.
       await pool.query(
         `INSERT INTO verse_metrics (verse_id, chain_id, stage)

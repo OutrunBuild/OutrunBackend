@@ -1,4 +1,5 @@
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
+import { afterAll, beforeAll } from 'vitest';
 
 // Local default for DATABASE_URL_TEST: PostgreSQL 16 peer auth over the unix
 // socket, no credentials involved. Other environments set DATABASE_URL_TEST to
@@ -8,6 +9,43 @@ import { Pool } from 'pg';
 // migrations.test resets it with DROP SCHEMA public CASCADE (wiping every
 // object in public), and the connecting role must own that schema.
 process.env.DATABASE_URL_TEST ??= 'postgres:///outrun_test?host=/var/run/postgresql';
+
+// Cross-process test-run mutex. fileParallelism: false serializes files inside
+// one process; this session-level advisory lock extends that to a second vitest
+// process (another checkout, a parallel agent) on the same test database. Each
+// file holds it for its whole run, so schema drops and TRUNCATEs never
+// interleave. A killed process releases it when its connection closes.
+const TEST_RUN_LOCK_KEY = 742_119_022;
+let testLock: Client | null = null;
+
+beforeAll(async () => {
+  if (!process.env.DATABASE_URL_TEST) return;
+  const client = new Client({
+    connectionString: process.env.DATABASE_URL_TEST,
+    // The wait is deliberate: another run may hold the lock for minutes.
+    statement_timeout: 0,
+  });
+  client.on('error', () => {});
+  try {
+    await client.connect();
+    await client.query('SELECT pg_advisory_lock($1)', [TEST_RUN_LOCK_KEY]);
+  } catch (error) {
+    await client.end().catch(() => {});
+    throw error;
+  }
+  testLock = client;
+}, 600_000);
+
+afterAll(async () => {
+  const client = testLock;
+  testLock = null;
+  if (client === null) return;
+  try {
+    await client.query('SELECT pg_advisory_unlock($1)', [TEST_RUN_LOCK_KEY]);
+  } finally {
+    await client.end().catch(() => {});
+  }
+});
 
 // Best-effort drift probe: suites self-heal with migrate('up'), but up trusts
 // the pgmigrations ledger, so a ledger-ahead-of-schema database (sync_state
@@ -26,10 +64,10 @@ async function probeDrift(): Promise<void> {
                            AND NOT attisdropped) AS drifted`,
     );
     if (!rows[0]?.drifted) return;
-    // A ledger stopped at 001 legally lacks the column too (down-002 removed
-    // it) and plain `up` heals that state — only warn when the ledger itself
-    // says 002 was applied. No ledger table at all: nothing applied 002, stay
-    // quiet (the suites surface any reverse drift on their own).
+    // A ledger missing the backfill_cursor migration also lacks the column and
+    // plain `up` heals that state — only warn when the ledger records that
+    // migration. No ledger table at all: nothing was applied, stay quiet (the
+    // suites surface any reverse drift on their own).
     const ledger = await pool
       .query<{ ok: boolean }>(
         `SELECT EXISTS (SELECT 1 FROM pgmigrations WHERE name = '002_backfill_cursor') AS ok`,

@@ -19,8 +19,7 @@ export type FundraisingLegs = {
   leverage: bigint;
   /** Leveraged principal (leverage_debt = POLend `getTotalLeveragedDebt`): what the
    *  launcher actually borrows into genesis. Only the genesis market cap reads it — raised
-   *  size and progress stay on the interest the user committed. null = unknown (a row
-   *  written before the column existed; migration 009 queued it for a re-read): a genesis
+   *  size and progress stay on the interest the user committed. null = unknown: a genesis
    *  chain then has no computable contribution, never an interest-based stand-in. */
   leverageDebt: bigint | null;
   /** Preorder leg (preorder_raised) — its own display slot, never in size/progress;
@@ -47,8 +46,14 @@ const Q96 = 1n << 96n;
 const Q192 = Q96 * Q96; // 2^192, the fixed-point denominator of sqrtPriceX96²
 
 // progress_sort persists as numeric(18,6): compute the percentage in integer space
-// scaled by 10^6, convert to Number exactly once at the end.
+// scaled by 10^6 and format the decimal text directly — never through Number, whose
+// 53-bit mantissa cannot hold the 6th decimal above 2^33.
 const PROGRESS_SCALE = 1_000_000n;
+
+// numeric(18,6) tops out at 999999999999.999999. A larger value aborts the whole
+// verse_metrics write (PostgreSQL 22003) and, in the threshold batch, the whole
+// page — so progress saturates at the column bound instead of overflowing.
+const PROGRESS_MAX_SCALED = 999_999_999_999_999_999n;
 
 /** Raised (cumulative funding) = normal + leverage. Preorder is its own slot and
  *  never enters size or progress. */
@@ -58,41 +63,47 @@ export function sizeOf(legs: FundraisingLegs): bigint {
 
 /** Genesis progress = max(normal, leverage) / threshold × 100, unclamped (>100 stays).
  *  Threshold missing or ≤ 0 → null; a real zero (no raised funds) is 0, not null.
- *  Truncates at 6 decimals via the single integer division. */
-export function progressOf(legs: FundraisingLegs, threshold: bigint | null): number | null {
+ *  Truncates at 6 decimals via the single integer division, saturates at numeric(18,6)'s
+ *  maximum, and returns the exact decimal text the column expects (six fractional digits). */
+export function progressOf(legs: FundraisingLegs, threshold: bigint | null): string | null {
   if (threshold === null || threshold <= 0n) return null;
   const peak = legs.normal >= legs.leverage ? legs.normal : legs.leverage;
   const scaled = (peak * 100n * PROGRESS_SCALE) / threshold;
-  return Number(scaled) / 1_000_000;
+  const bounded = scaled > PROGRESS_MAX_SCALED ? PROGRESS_MAX_SCALED : scaled;
+  const whole = bounded / PROGRESS_SCALE;
+  const fraction = (bounded % PROGRESS_SCALE).toString().padStart(6, '0');
+  return `${whole}.${fraction}`;
 }
 
-/** The leverageDebt leg of a stored verse_metrics row. `leverage_debt` is NULL only on a
- *  row written before the column existed (migration 009 queued every leveraged row for a
- *  re-read): a row without leveraged interest borrowed nothing, so its debt is exactly 0;
- *  a row with interest is unknown until the re-read lands and yields null — the genesis
- *  chain then has no computable contribution, never an interest-based stand-in. */
+/** The leverageDebt leg of a stored verse_metrics row. `leverage_debt` is NULL when the
+ *  debt has not been read: a row without leveraged interest borrowed nothing, so its debt
+ *  is exactly 0; a row with interest is unknown and yields null — the genesis chain then
+ *  has no computable contribution, never an interest-based stand-in. */
 export function storedLeverageDebt(stored: bigint | null, leverageInterest: bigint): bigint | null {
   if (stored !== null) return stored;
   return leverageInterest === 0n ? 0n : null;
 }
 
-/** Value in uAsset base units of `supplyBase` memecoin base units at a v4 pool price.
- *  Raw price (token1 per token0) = (sqrtPriceX96 / 2^96)², so with the memecoin on
- *  currency0: supply × sqrtPrice² × 10^decU ÷ (2^192 × 10^decM). With the memecoin on
- *  currency1 the sqrtPrice quotes the memecoin side, so take the reciprocal — same
- *  shape, still exactly one final integer division. */
+/** Value in E18 base units of `supplyBase` memecoin base units at a v4 pool price.
+ *  Raw price (token1 per token0) = (sqrtPriceX96 / 2^96)². Multiplying memecoin
+ *  base units by that raw price already yields uAsset base units, independent of
+ *  either token's decimals; only the uAsset base is then normalized to the E18
+ *  column contract (`10^(18-decU)`, or divided when a token reports >18). With
+ *  the memecoin on currency1 the sqrtPrice quotes the memecoin side, so take the
+ *  reciprocal — same shape, still exactly one final integer division. */
 export function marketValueUasset(
   supplyBase: bigint,
   sqrtPriceX96: bigint,
   tokenOrder: MemecoinTokenOrder,
   decimals: PoolTokenDecimals,
 ): bigint {
-  const uAssetPow = 10n ** BigInt(decimals.uAssetDecimals);
-  const memecoinPow = 10n ** BigInt(decimals.memecoinDecimals);
+  const uAssetDecimals = decimals.uAssetDecimals;
+  const scaleNum = uAssetDecimals <= 18 ? 10n ** BigInt(18 - uAssetDecimals) : 1n;
+  const scaleDen = uAssetDecimals > 18 ? 10n ** BigInt(uAssetDecimals - 18) : 1n;
   if (tokenOrder === 'currency0') {
-    return (supplyBase * sqrtPriceX96 * sqrtPriceX96 * uAssetPow) / (Q192 * memecoinPow);
+    return (supplyBase * sqrtPriceX96 * sqrtPriceX96 * scaleNum) / (Q192 * scaleDen);
   }
-  return (supplyBase * Q192 * uAssetPow) / (sqrtPriceX96 * sqrtPriceX96 * memecoinPow);
+  return (supplyBase * Q192 * scaleNum) / (sqrtPriceX96 * sqrtPriceX96 * scaleDen);
 }
 
 /** One chain's contribution to the verse-wide market cap, by that chain's own stage:
@@ -134,10 +145,10 @@ export function chainMarketCap(
 
 /** Σ per-chain contributions over the readable chains. A chain whose own
  *  inputs are unreadable (missing row, pool/supply/stage) contributes
- *  nothing instead of nulling the aggregate — 口径裁定 F-007: a missing chain
- *  must never null the whole value; publish the readable chains' sum. An
- *  empty readable set yields 0n; the caller skips the write in that case so
- *  a locked verse is never mistaken for a refund verse at 0. */
+ *  nothing instead of nulling the aggregate: a missing chain must never null
+ *  the whole value; publish the readable chains' sum. An empty readable set
+ *  yields 0n; the caller skips the write in that case so a locked verse is
+ *  never mistaken for a refund verse at 0. */
 export function sumMarketCap(rows: readonly ChainContributionRow[]): bigint {
   let sum = 0n;
   for (const row of rows) {

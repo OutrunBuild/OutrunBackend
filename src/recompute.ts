@@ -1,5 +1,5 @@
 // Local recompute endpoint: POST /recompute { chainId, verseId } with a shared
-// token header. It exists for write-after-write visibility (spec §7): a verse
+// token header. It exists for write-after-write visibility: a verse
 // the site just registered must land a row — and a market cap — before the
 // 5-minute structure lane reaches it, so the endpoint first drains a forced
 // dirty(structure) entry through the REAL structure lane (its upsert arm is the
@@ -8,7 +8,7 @@
 // The listener is loopback-only by design; the token never reaches the logs.
 //
 // WIRE CONTRACT (site -> worker), pinned here because it is the only source:
-//   POST /recompute
+//   POST http://127.0.0.1:4176/recompute
 //   headers: { 'x-recompute-token': <shared secret>, 'content-type': 'application/json' }
 //   body:    { chainId: number, verseId: string /* decimal, no prefix */ }
 //   success: 200 { ok: true }
@@ -35,7 +35,10 @@ import { errorMessageOf } from './redact.ts';
 /** The only route this server answers. */
 export const RECOMPUTE_PATH = '/recompute';
 
-/** Loopback only — the endpoint is an internal same-host trigger (spec §13). */
+/** The site pins this exact URL; it is a fixed wire-contract value, not config. */
+export const RECOMPUTE_PORT = 4176;
+
+/** Loopback only — the endpoint is an internal same-host trigger. */
 const LOOPBACK_HOST = '127.0.0.1';
 
 /** A recompute body is two short fields; anything larger is not our client. */
@@ -63,7 +66,7 @@ export type RecomputeDeps = {
 };
 
 export type RecomputeServer = {
-  /** Listen on 127.0.0.1. Defaults to config.recomputePort; resolves the bound port. */
+  /** Listen on 127.0.0.1. Defaults to RECOMPUTE_PORT; resolves the bound port. */
   start(port?: number): Promise<number>;
   /** Stop accepting work and drop open connections. */
   close(): Promise<void>;
@@ -197,17 +200,16 @@ function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): D
 async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: bigint): Promise<void> {
   const log = deps.logger ?? defaultLogger;
   const dirty = scopedDirtyStore(deps.structure.dirty, chainId, verseId);
-  // Narrow the structure lane to the requested chain: readiness/threshold work
+  // Scope the structure lane to the requested chain: readiness/threshold work
   // for other chains would only add latency and failure modes. Threshold sync is
   // disabled entirely: the request recomputes the structural columns but must
   // not publish threshold-derived progress, so no marker/batch snapshot can race
   // the timed lane's batch. That lane is the sole progress publisher.
-  const scopedConfig: Config = { ...deps.config, chains: [chainId] };
-
   await dirty.enqueueDirty(chainId, verseId, 'structure');
   const structure = await runStructureLane({
     pool: deps.pool,
-    config: scopedConfig,
+    config: deps.config,
+    chains: [chainId],
     reader: singleVerseReader(deps.structure.reader),
     watermark: deps.structure.watermark,
     dirty,
@@ -375,8 +377,8 @@ async function handle(
 }
 
 /**
- * Build the endpoint without binding it. The worker mounts it on
- * config.recomputePort; tests start it on an ephemeral port.
+ * Build the endpoint without binding it. The worker mounts it on the fixed
+ * RECOMPUTE_PORT; tests start it on an ephemeral port.
  */
 export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {
   const log = deps.logger ?? defaultLogger;
@@ -389,7 +391,7 @@ export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {
   });
 
   return {
-    async start(port = deps.config.recomputePort) {
+    async start(port = RECOMPUTE_PORT) {
       if (server.listening) {
         const current = server.address();
         if (current !== null && typeof current !== 'string') return current.port;

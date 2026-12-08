@@ -1,4 +1,4 @@
-// Backfill gate contract (spec §8.1 / §16): `backfill_done` is derived from two
+// Backfill gate contract: `backfill_done` is derived from two
 // persisted facts — the walk's completion marker and the retryable dirty(treasury)
 // depth — and opening it is a one-way transition. Postgres is real.
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   countPendingTreasuryRetries,
-  isBackfillWalkFinished,
   openBackfillGateIfReady,
 } from '../src/ingest/gate.ts';
 
@@ -26,6 +25,7 @@ describe.skipIf(!databaseUrl)('backfill gate', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -90,7 +90,6 @@ describe.skipIf(!databaseUrl)('backfill gate', () => {
   it('stays blocked without the walk-completion marker', async () => {
     await seedCursor(null);
 
-    await expect(isBackfillWalkFinished(pool, CHAIN_A)).resolves.toBe(false);
     await expect(openBackfillGateIfReady(pool, CHAIN_A)).resolves.toBe('blocked');
     expect(await gateOpen()).toBe(false);
   });

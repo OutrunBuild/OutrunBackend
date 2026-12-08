@@ -1,14 +1,14 @@
 // Reconcile lane contract: real Postgres rows behind fake Graph/RPC/governor
-// ports. The lane is the daily safety net (spec §8.1): it verifies a rotating
-// PK window of stored rows, checks for Graph rows the DB never received,
-// re-reads every sealed row's on-chain totalSupply, and reports the diff.
-// Structural mismatches are never written here — they become dirty(structure)
-// rows so the structure lane stays the only writer of those columns.
+// ports. The lane is the daily safety net: it verifies a rotating PK window of
+// stored rows, checks for Graph rows the DB never received, re-reads every
+// sealed row's on-chain totalSupply, and reports the diff. Structural
+// mismatches are never written here — they become dirty(structure) rows so the
+// structure lane stays the only writer of those columns.
 //
-// The rotation is the fix for the old `updated_at` sort: updated_at is a
-// fleet-wide marker (treasury/price touch it), so the same oldest rows were
-// re-selected forever. The persisted cursor advances every round and wraps,
-// which the rotation test pins down on a small table.
+// Rotation uses a persisted cursor rather than an updated_at sort: updated_at
+// is a fleet-wide marker (treasury/price touch it), so sorting on it would
+// re-select the same oldest rows forever. The persisted cursor advances every
+// round and wraps, which the rotation test pins down on a small table.
 import { createServer, type Server } from 'node:http';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +21,7 @@ import type { Address } from 'viem';
 
 import { loadConfig } from '../src/config.ts';
 import { health, renderHealthReport } from '../src/health.ts';
-import { createDirtyStore } from '../src/ingest/dirty.ts';
+import { createDirtyStore, type DirtyRef } from '../src/ingest/dirty.ts';
 import type { GraphReader, VersePage, VerseRow } from '../src/ingest/graph.ts';
 import { beatHeartbeat, createWatermarkStore } from '../src/ingest/watermark.ts';
 import type { PriceGraphReader } from '../src/lanes/price.ts';
@@ -43,11 +43,17 @@ import {
   type ReconcileResult,
 } from '../src/lanes/reconcile.ts';
 import { startWorker } from '../src/worker.ts';
+import { readFileSync } from 'node:fs';
 
 const CHAIN_A = 421614;
 const CHAIN_B = 84532;
 const CHAIN_C = 11155111;
-const UUSD = '0x2f5aEebaD7A7273d48fC1418bFDf61a3B0966D44';
+// Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
+const UUSD = (
+  JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
+    chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
+  }
+).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address;
 const GOVERNOR = '0x00000000000000000000000000000000000000e0' as Address;
 const E18 = 10n ** 18n;
 const DAY_MS = 24 * 60 * 60_000;
@@ -368,7 +374,7 @@ type InsertOverrides = {
   createdAt?: number;
   normal?: bigint;
   leverage?: bigint;
-  /** Stored leverage_debt; defaults to ten times the leverage, null = a pre-009 row. */
+  /** Stored leverage_debt; defaults to ten times the leverage, null = unknown. */
   debt?: bigint | null;
   preorder?: bigint;
   holders?: number;
@@ -584,6 +590,10 @@ type WorldOptions = {
   runIntervalMs?: number;
   sampleSize?: number;
   omniLimit?: number;
+  /** RECONCILE_COVERAGE_DAYS; defaults to the lane's 30. */
+  coverageDays?: number;
+  /** Wraps the lane's dirty store (e.g. to count batch enqueues). */
+  wrapDirty?: (dirty: ReconcileDeps['dirty']) => ReconcileDeps['dirty'];
   failChains?: ReadonlySet<number>;
   /** Chains whose governor batch reports a failed page (partial result path). */
   failGovernorChains?: ReadonlySet<number>;
@@ -630,13 +640,19 @@ async function setupWorld(
     SUBGRAPH_URL_84532: 'http://127.0.0.1:2/graphql',
     SUBGRAPH_URL_11155111: 'http://127.0.0.1:3/graphql',
     ...(options.writeRate === undefined ? {} : { WRITE_RATE: String(options.writeRate) }),
+    ...(options.coverageDays === undefined
+      ? {}
+      : { RECONCILE_COVERAGE_DAYS: String(options.coverageDays) }),
   });
   const deps: ReconcileDeps = {
     pool: options.wrapLanePool === undefined ? pool : options.wrapLanePool(pool),
     config,
     reader: fake.reader,
     ports: ports.ports,
-    dirty: createDirtyStore(pool),
+    dirty:
+      options.wrapDirty === undefined
+        ? createDirtyStore(pool)
+        : options.wrapDirty(createDirtyStore(pool)),
     governors,
     logger: options.logger ?? silentLogger,
     ...(options.runIntervalMs === undefined ? {} : { runIntervalMs: options.runIntervalMs }),
@@ -668,6 +684,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -737,8 +754,8 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       verse({ chainId: CHAIN_A, verseId, landed: [CHAIN_A] }),
     );
     // 4 repairs × 2 payload inserts (verse_metrics + verse_totals) = 8 row versions at
-    // 8 rows/s: the pacer must hold the round >= 1000ms. The old per-verse charge billed
-    // 4 rows and finished in ~500ms. Read pacing is off so only the writes count.
+    // 8 rows/s: the pacer must hold the round >= 1000ms. Read pacing is off so only
+    // the writes count.
     const world = await setupWorld(graphRows, { omniLimit: 0, writeRate: 8, readRate: 1_000_000 });
     try {
       const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
@@ -828,7 +845,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
     }
   });
 
-  it('flags a stored NULL leveraged principal (a row predating migration 009) and queues it', async () => {
+  it('flags a stored NULL leveraged principal and queues it', async () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 10n, normal: 10n * E18, leverage: 4n * E18 });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
@@ -851,7 +868,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
     }
   });
 
-  it('flags a stored stage that no longer matches the Graph, and only that field', async () => {
+  it('flags a stored stage that does not match the Graph, and only that field', async () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 12n, normal: 10n * E18, stage: 'locked' });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
@@ -878,7 +895,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
     const graphRow = verse({ chainId: CHAIN_A, verseId: 11n, normal: 10n * E18 });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
-      // A genesis row written before supplies were read at every stage.
+      // A genesis row whose supply read never landed.
       await insertFromVerse(pool, graphRow, { localSupply: null });
 
       const result = await world.run();
@@ -898,9 +915,9 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
   });
 
   it('does not diff landed_chain_ids, which is insert-only identity', async () => {
-    // The structure lane writes landed_chain_ids once at first sight and the
-    // spec gives no lane ownership for refreshing it. Diffing it would queue
-    // the same verse every rotation without any writer able to converge.
+    // The structure lane writes landed_chain_ids once at first sight, and no
+    // lane owns refreshing it. Diffing it would queue the same verse every
+    // rotation without any writer able to converge.
     const graphRow = verse({
       chainId: CHAIN_A,
       verseId: 42n,
@@ -922,11 +939,12 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
     }
   });
 
-  it('does not diff first-sight identity columns no lane refreshes', async () => {
-    // The structure lane writes created_at/raise_asset/flash_genesis once at
-    // first sight (spec §8.1) and its update arms never refresh them, so a
-    // non-null divergence can never converge through the lane this diff
-    // enqueues. Identity drift is a rebuild (backfill) / migration concern.
+  it('heals an address-shaped raise_asset but not other first-sight identity columns', async () => {
+    // created_at/flash_genesis are written once at first sight and
+    // their differences are rebuild concerns. raise_asset is the one
+    // exception: a stored row can still hold the raw
+    // address, so the structure lane's conflict arm is allowed to restore the
+    // symbol and the diff queues exactly that field.
     const graphRow = verse({
       chainId: CHAIN_A,
       verseId: 43n,
@@ -936,16 +954,19 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
       await insertFromVerse(pool, graphRow, {
-        raiseAsset: UUSD.toLowerCase(), // config-gap / legacy address form
+        raiseAsset: UUSD.toLowerCase(), // config-gap address form
         flashGenesis: !graphRow.flashGenesis,
         createdAt: Number(graphRow.registeredAtTimestamp) - 86_400,
       });
 
       const result = await world.run();
-      expect(result).toMatchObject({ fixed: 0, mismatched: 0 });
-      expect(await dirtyRows(pool)).toEqual([]);
+      expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
+      const dirty = await dirtyRows(pool);
+      expect(dirty).toEqual([{ chain_id: CHAIN_A, verse_id: '43', lane: 'structure' }]);
       const note = await reconcileNote(pool);
-      expect(note?.mismatches).toEqual([]);
+      expect(note?.mismatches).toEqual([
+        { chainId: CHAIN_A, verseId: '43', fields: ['raise_asset'], dormant: false },
+      ]);
     } finally {
       await world.pool.end();
     }
@@ -1092,7 +1113,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       expect(result).toMatchObject({ fixed: 1, mismatched: 0 });
       expect((await storedRow(pool, CHAIN_A, 10n))?.local_supply).toBe('900');
       // The price lane owns the market-value columns: the corrected supply must
-      // nudge it, or this dormant verse keeps the old market cap.
+      // nudge it, or this dormant verse keeps its stale market cap.
       expect(await dirtyRows(pool)).toContainEqual({
         chain_id: CHAIN_A,
         verse_id: '10',
@@ -1400,7 +1421,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       expect(first.skipped).not.toBe(true);
 
       // A round can start 24h+ ago and finish only minutes ago. The gate must
-      // read the start stamp; the old report-beat read would skip this tick.
+      // read the start stamp; reading the report beat instead would skip this tick.
       await pool.query(
         `UPDATE service_heartbeat SET beat_at = now() - interval '24 hours 5 minutes' WHERE id = $1`,
         [RECONCILE_START_ID],
@@ -1780,9 +1801,59 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
     }
   });
 
+  it('scales the omni batch with the chain row count instead of the fixed floor', async () => {
+    // Two pending rows on one chain, a floor of 1 and a one-day coverage
+    // target: the effective batch is ceil(rows / coverageDays) = 2, not the
+    // fixed floor of 1.
+    const batches: DirtyRef[][] = [];
+    const world = await setupWorld([], {
+      sampleSize: 0,
+      omniLimit: 1,
+      coverageDays: 1,
+      wrapDirty: (dirty) => ({
+        ...dirty,
+        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
+          batches.push([...refs]);
+          await dirty.enqueueOrReviveDirty?.(refs);
+        },
+      }),
+    });
+    try {
+      await insertRow(pool, CHAIN_A, 50n, {
+        landed: [CHAIN_A],
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+      await insertRow(pool, CHAIN_A, 51n, {
+        landed: [CHAIN_A],
+        normal: 5n * E18,
+        size: 5n * E18,
+      });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0, partial: false });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '50', lane: 'structure' },
+        { chain_id: CHAIN_A, verse_id: '51', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.omniQueued).toBe(2);
+      // The whole page goes through the store's batch upsert: one call, not
+      // one round trip per row.
+      expect(batches).toEqual([
+        [
+          { chainId: CHAIN_A, verseId: 50n, lane: 'structure' },
+          { chainId: CHAIN_A, verseId: 51n, lane: 'structure' },
+        ],
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('queues omni_supply repair whenever the stored sum differs from the readable-chain sum', async () => {
     const world = await setupWorld([], { sampleSize: 0, omniLimit: 10 });
-    // Complete omni family on every fixture so the older omni_pending arms
+    // Complete omni family on every fixture so the other omni_pending arms
     // stay silent and only the omni_supply arm decides.
     const complete = async (verseId: string, supply: string | null): Promise<void> => {
       await pool.query(
@@ -1827,8 +1898,8 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       });
       await complete('43', (9n * E18).toString());
       // 46: mixed stages across two chains — A locked with a supply, B still in
-      // genesis with 0 — and the stored sum was never written. The arm no longer
-      // waits for every landed row to be past genesis: the readable sum is 5.
+      // genesis with 0 — and the stored sum was never written. The arm does not
+      // wait for every landed row to be past genesis: the readable sum is 5.
       await insertRow(pool, CHAIN_A, 46n, {
         landed: [CHAIN_A, CHAIN_B],
         stage: 'locked',
@@ -2112,7 +2183,7 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       ['supply', supply],
     ] as const) {
       const nodes = flattenPlan(plan);
-      // 004's stage-scoped verse_id index is a valid (and smaller) path for the
+      // The stage-scoped verse_id index is a valid (and smaller) path for the
       // supply page, whose predicate matches that index exactly.
       const allowedIndexes =
         name === 'rotation'
@@ -2144,7 +2215,7 @@ describe('reconcile sampling parameters', () => {
     expect(reconcileSampleSize(300_000, 0, 30)).toBe(0);
   });
 
-  it('keeps the defaults the brief pins', () => {
+  it('keeps the pinned defaults', () => {
     expect(DEFAULT_RECONCILE_SAMPLE_SIZE).toBe(100);
     expect(DEFAULT_RECONCILE_COVERAGE_DAYS).toBe(30);
     expect(RECONCILE_STALE_MS).toBe(7 * DAY_MS);

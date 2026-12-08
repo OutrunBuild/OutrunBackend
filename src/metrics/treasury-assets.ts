@@ -1,10 +1,10 @@
-// Treasury whitelist + USD valuation (spec §3.2 "国库 = Σ 白名单 7 种资产余额 ×
-// 美元价；白名单：UUSD、UETH、UBNB、USDC、USDT、WETH、WBNB（按链取子集）；
-// 白名单外不计入"). The whitelist is the fixed 7-asset universe; a chain's
-// subset is "only the assets that actually exist there and whose address is
-// verifiable" (config/chains.json). Balances are base-unit integer strings in
-// verse_totals.treasury_assets; the USD total is exact BigInt
-// (balance × price ÷ 10^decimals), never Number.
+// Treasury whitelist + USD valuation: the treasury is the sum of whitelisted
+// asset balances × USD price. The whitelist is the fixed 7-asset universe
+// (UUSD, UETH, UBNB, USDC, USDT, WETH, WBNB); a chain's subset is "only the
+// assets that actually exist there and whose address is verifiable"
+// (config/chains.json), and an asset outside the whitelist never counts.
+// Balances are base-unit integer strings in verse_totals.treasury_assets; the
+// USD total is exact BigInt (balance × price ÷ 10^decimals), never Number.
 //
 // Price families: uusd/stable are fixed at par; native is the ETH-family feed
 // (UETH/WETH); bnb is the BNB-family feed (UBNB/WBNB). A native/bnb asset is
@@ -17,7 +17,7 @@ import { isAddress, type Address } from 'viem';
 
 import type { Config } from '../config.ts';
 
-/** Spec §3.2 whitelist universe, in display order. The per-chain subset is smaller. */
+/** The fixed 7-asset whitelist universe, in display order. The per-chain subset is smaller. */
 export const WHITELIST = ['UUSD', 'UETH', 'UBNB', 'USDC', 'USDT', 'WETH', 'WBNB'] as const;
 
 export type TreasurySymbol = (typeof WHITELIST)[number];
@@ -32,6 +32,21 @@ const PRICE_FAMILIES: ReadonlySet<string> = new Set<TreasuryPriceFamily>([
   'bnb',
 ]);
 const KNOWN_SYMBOLS: ReadonlySet<string> = new Set<string>(WHITELIST);
+
+/**
+ * The family each symbol must declare. A UBNB entry mislabelled `native` would
+ * silently borrow the ETH feed — precisely the substitution the treasury
+ * contract forbids — so the mapping is validated with the rest of the entry.
+ */
+export const REQUIRED_FAMILY: Readonly<Record<TreasurySymbol, TreasuryPriceFamily>> = {
+  UUSD: 'uusd',
+  UETH: 'native',
+  UBNB: 'bnb',
+  USDC: 'stable',
+  USDT: 'stable',
+  WETH: 'native',
+  WBNB: 'bnb',
+};
 
 /** One raw whitelist entry as it arrives from config/chains.json. */
 export type TreasuryAssetEntry = {
@@ -88,6 +103,11 @@ export function buildWhitelist(
         `treasury whitelist priceFamily for ${entry.symbol} must be uusd|native|stable|bnb: ${entry.priceFamily}`,
       );
     }
+    if (REQUIRED_FAMILY[entry.symbol] !== entry.priceFamily) {
+      throw new Error(
+        `treasury whitelist priceFamily for ${entry.symbol} must be ${REQUIRED_FAMILY[entry.symbol]}: ${entry.priceFamily}`,
+      );
+    }
     if (!Number.isInteger(entry.decimals) || entry.decimals < 0 || entry.decimals > 36) {
       throw new Error(`treasury whitelist decimals for ${entry.symbol} is not an integer 0..36`);
     }
@@ -115,8 +135,7 @@ export type RaiseAssetEntry = { symbol: string; address: string };
 export type RaiseAssetResolver = (chainId: number, uAsset: string) => string | null;
 
 /**
- * `verse_totals.raise_asset` is the whitelist symbol (`UUSD|UETH|UBNB`, spec
- * §6 column comment and §7's `WHERE raise_asset = 'UUSD'` query contract),
+ * `verse_totals.raise_asset` is the whitelist symbol (`UUSD|UETH|UBNB`),
  * while the Graph and the pool reads return the uAsset address. This is the
  * single address -> symbol table, built from config/chains.json's treasury
  * whitelist — never a second hard-coded address list.
@@ -135,8 +154,8 @@ export function createRaiseAssetResolver(
 
 /**
  * Reverse direction for the price lane, which compares the stored
- * `raise_asset` against the pool's currency addresses. Rows written before the
- * symbol ruling may still hold an address; that legacy form resolves to itself.
+ * `raise_asset` against the pool's currency addresses. A stored value that is
+ * already an address resolves to itself.
  */
 export function raiseAssetAddress(
   whitelist: Readonly<Record<number, readonly RaiseAssetEntry[] | undefined>>,

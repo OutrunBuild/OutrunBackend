@@ -1,9 +1,10 @@
 // Structure lane contract: real Postgres rows behind fake Graph HTTP ports
 // (node:http on 127.0.0.1) and a fake JSON-RPC port behind the REAL viem
 // multicall client — no outbound network. Money-path numerics round-trip as
-// strings -> BigInt; only progress_sort (numeric(18,6)) and integer counters
-// pass through Number, matching the derive-layer contract.
+// strings -> BigInt; only integer counters pass through Number, matching the
+// derive-layer contract.
 import { createServer, type Server } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { pino } from 'pino';
@@ -16,6 +17,7 @@ import {
   erc20Abi,
   multicall3Abi,
   type Abi,
+  type Address,
 } from 'viem';
 
 import { loadConfig } from '../src/config.ts';
@@ -36,8 +38,20 @@ import {
 const CHAIN_A = 421614;
 const CHAIN_B = 84532;
 const CHAIN_C = 11155111;
-const UUSD = '0x2f5aeebad7a7273d48fc1418bfdf61a3b0966d44';
-const UETH = '0x111644088892a3475920f34197413df4e5330571';
+// Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
+const chainsJson = JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
+  chains: Record<string, {
+    treasuryWhitelist: { symbol: string; address: string }[];
+    contracts: Record<string, string>;
+  }>;
+};
+const whitelistAddr = (chainId: number, symbol: string): string =>
+  chainsJson.chains[String(chainId)].treasuryWhitelist.find((t) => t.symbol === symbol)!.address.toLowerCase();
+const UUSD = whitelistAddr(CHAIN_A, 'UUSD') as Address;
+const UETH = whitelistAddr(CHAIN_A, 'UETH') as Address;
+// Synthetic per-chain launcher keys for the fake RPC stubs. NOT config values: the real
+// launcher is CREATE3-identical on all chains, which would collapse the per-chain stub
+// discrimination these tests rely on.
 const LAUNCHER_A = '0xa496ee49885648ac2b42162a37f3df002be41702';
 const LAUNCHER_B = '0x965a10b7b6e937921a4f0e2acda4c56ab30f3086';
 const MEMECOIN_V7 = '0x0000000000000000000000000000000000000007';
@@ -211,7 +225,7 @@ class FakeGraph {
         return { errors: [{ message: 'Cannot query field `lastActivityAt` on type `Verse`' }] };
       }
       if (this.mode === 'probe-no-debt') {
-        // An indexer deployed before Verse.totalLeveragedDebt existed.
+        // An indexer that does not expose Verse.totalLeveragedDebt.
         return { errors: [{ message: 'Cannot query field `totalLeveragedDebt` on type `Verse`' }] };
       }
       if (this.mode === 'probe-zeros' && this.rows.length > 0) {
@@ -595,6 +609,7 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -666,7 +681,7 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
       await world.pool.end();
     }
   });
-  it('writes nothing when the indexer lacks totalLeveragedDebt (a pre-fix subgraph)', async () => {
+  it('writes nothing when the indexer lacks totalLeveragedDebt', async () => {
     const world = await setupWorld(
       [fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 })],
     );
@@ -807,6 +822,7 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -907,7 +923,6 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     try {
       // 4 verses × 3 payload statements (verse_metrics upsert + two verse_totals upserts)
       // = 12 row versions at 12 rows/s: the pacer must hold the round open >= 1000ms.
-      // The old per-verse billing charged 4 rows and finished in ~330ms.
       world.deps.writeRate = 12;
       const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
       const result = await world.run();
@@ -1478,10 +1493,9 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         omni_complete: true,
       });
 
-      // The legs grow and the stored set names B, whose row never arrived —
-      // the pre-repair state (request-set seeding) until the rebuild
-      // migration runs. 口径裁定 F-007: B contributes nothing; the readable
-      // chains' sum is published, never a null and never a kept stale value.
+      // The legs grow and the stored set names B, whose row never arrived:
+      // B contributes nothing; the readable chains' sum is published, never a
+      // null and never a kept stale value.
       verse.totalGenesisFunds = (30n * E18).toString();
       verse.lastActivityAt = '1700000300';
       await pool.query(
@@ -1594,9 +1608,8 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
   });
 
   it('publishes the readable-chain omni when the stored set names a chain with no row', async () => {
-    // Deploy-window shape: the stored set still names a request-only chain
-    // (pre-repair row, rebuild migration not run yet) — 口径裁定 F-007: the
-    // readable chains' sum is published, never a null whole value.
+    // The stored set names a chain with no row: the readable chains' sum is
+    // published, never a null whole value.
     const world = await setupWorld([
       fakeVerse({
         chainId: CHAIN_A,
@@ -1608,7 +1621,7 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       }),
     ]);
     try {
-      // A pre-existing sibling row on B imports the poisoned stored set
+      // An existing sibling row on B imports the poisoned stored set
       // {B, C}; C holds no row and never lands.
       await pool.query(
         `INSERT INTO verse_metrics (
@@ -1952,10 +1965,9 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     }
   }, 30_000);
 
-  it('a queued re-read fills the leveraged principal of a row that predates the column', async () => {
-    // Migration 009's shape: the row was written before leverage_debt existed and
-    // the migration queued it in dirty(structure); the indexer now reports the
-    // principal (10x the interest at a 10% rate).
+  it('a queued re-read fills the leveraged principal of a row without leverage_debt', async () => {
+    // The row carries no leverage_debt and is queued in dirty(structure); the
+    // indexer reports the principal (10x the interest at a 10% rate).
     const world = await setupWorld([
       fakeVerse({
         chainId: CHAIN_A,
@@ -2071,6 +2083,38 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       await world.run();
       expect(await progressOf1('1')).toBe('333.333333'); // 10 / 3 × 100 truncated
       expect(await progressOf1('2')).toBe('33.333333');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('a threshold batch saturates progress at numeric(18,6) max instead of failing', async () => {
+    const world = await setupWorld();
+    try {
+      // threshold 1 raw unit: 1e10 raised is 1e12% — one past the column max.
+      await pool.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, preorder_raised, progress_sort)
+         VALUES (7, $1::int, 'genesis', 10000000000, 0, 0, NULL)`,
+        [CHAIN_A],
+      );
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+         VALUES (7, 'UUSD', false, ARRAY[$1::int], 10000000000)`,
+        [CHAIN_A],
+      );
+      setThreshold(world.rpc, LAUNCHER_A, UUSD, 1n);
+      await world.run();
+      const { rows } = await pool.query<{ progress_sort: string | null }>(
+        'SELECT progress_sort::text FROM verse_metrics WHERE verse_id = 7 AND chain_id = $1',
+        [CHAIN_A],
+      );
+      expect(rows[0]?.progress_sort).toBe('999999999999.999999');
+      // The page succeeded, so the marker is synced and the next round does not retry it.
+      const markers = await pool.query(
+        "SELECT 1 FROM threshold_state WHERE chain_id = $1 AND u_asset = 'UUSD'",
+        [CHAIN_A],
+      );
+      expect(markers.rowCount).toBe(1);
     } finally {
       await world.pool.end();
     }

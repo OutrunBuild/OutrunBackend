@@ -1,4 +1,4 @@
-// Spec §13: RPC URLs carry API keys in the path or query, so every logged
+// RPC URLs carry API keys in the path or query, so every logged
 // error message passes through redactUrl before it leaves the process.
 import { describe, expect, it } from 'vitest';
 

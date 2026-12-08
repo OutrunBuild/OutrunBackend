@@ -1,4 +1,4 @@
-// Worker main loop (spec §8): one process owns the timed lanes, the startup
+// Worker main loop: one process owns the timed lanes, the startup
 // self-check, the heartbeat and the local recompute endpoint.
 //
 // Discipline encoded here:
@@ -11,7 +11,7 @@
 //     (it is rejected immediately, never allowed to write concurrently);
 //   - the worker heartbeat runs on its own timer, so a long lane round can never
 //     make the service look dead; each lane also writes a per-round heartbeat
-//     row that health uses for lane-level liveness (spec §8.1);
+//     row that health uses for lane-level liveness;
 //   - the startup self-check applies the structure lane's own readiness probe;
 //     when it fails the worker writes NO metric rows and records the
 //     "indexer not ready" state that health reports, retrying with backoff;
@@ -25,7 +25,7 @@ import { Client, type Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import type { Config } from './config.ts';
-import { DB_CONNECTION_TIMEOUT_MS, readDatabaseNow } from './db.ts';
+import { DB_CONNECTION_TIMEOUT_MS, readDatabaseNowPrecise } from './db.ts';
 import {
   PRICE_LANE_ID,
   ROLLUP_LANE_ID,
@@ -33,8 +33,10 @@ import {
   recordIndexerReadiness,
   treasuryEventFeedError,
   WORKER_HEARTBEAT_ID,
+  WORKER_START_ID,
 } from './health.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from './ingest/dirty.ts';
+import { createSharedWritePacer } from './pacing.ts';
 import { openBackfillGateIfReady } from './ingest/gate.ts';
 import type { GraphReader, TreasuryEventReader } from './ingest/graph.ts';
 import type { WatermarkStore } from './ingest/watermark.ts';
@@ -54,10 +56,10 @@ import { logger as defaultLogger } from './logger.ts';
 import { errorMessageOf } from './redact.ts';
 import { buildWhitelistByChain as treasuryWhitelist, type TreasuryAsset, type TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
 import type { UsdSnapshotReader } from './prices/usd-snapshot.ts';
-import { createRecomputeServer, type RecomputeServer } from './recompute.ts';
+import { createRecomputeServer, RECOMPUTE_PORT, type RecomputeServer } from './recompute.ts';
 import { createRuntime } from './runtime.ts';
 
-/** Spec §8.1 cadences: structure 5 min, price 10 min, rollup 1 h, treasury 20 min. */
+/** Lane cadences: structure 5 min, price 10 min, rollup 1 h, treasury 20 min. */
 export const STRUCTURE_LANE_MS = 5 * 60_000;
 export const ROLLUP_LANE_MS = 60 * 60_000;
 export const TREASURY_LANE_MS = 20 * 60_000;
@@ -78,14 +80,14 @@ export const LOCK_HEARTBEAT_MS = 30_000;
 export const LOCK_PROBE_TIMEOUT_MS = 30_000;
 /** TCP keepalive delay for the lock session: a second, slower line of defence. */
 const LOCK_KEEPALIVE_DELAY_MS = 10_000;
-/** Spec §8.3: cross-instance mutex, one fixed key for the service. */
+/** Cross-instance mutex: one fixed key for the service. */
 export const ADVISORY_LOCK_KEY = 742_119_021;
 export const READINESS_RETRY_MS = 5_000;
 export const READINESS_RETRY_MAX_MS = 5 * 60_000;
 /**
  * dirty(treasury) rows per take. A batch size, not the round's work cap: the
  * drain keeps taking batches until the queue empties or the round's drain
- * budget is spent (spec §8.2 rate-limit semantics).
+ * budget is spent (rate-limit semantics).
  */
 const TREASURY_DIRTY_BATCH = 500;
 
@@ -134,7 +136,7 @@ export async function stopWithinGrace(stopping: Promise<void>, graceMs: number):
 
 export type LaneName = 'structure' | 'price' | 'rollup' | 'treasury' | 'reconcile';
 
-/** Lanes that persist the generic per-round heartbeat (spec §8.1). Treasury and
+/** Lanes that persist the generic per-round heartbeat. Treasury and
  *  reconcile write their own richer notes from their lane implementations. */
 const LANE_HEARTBEAT_IDS: Partial<Record<LaneName, string>> = {
   structure: STRUCTURE_LANE_ID,
@@ -180,13 +182,13 @@ export type WorkerDeps = {
     governors: TreasuryGovernorReader;
     prices: () => TreasuryPriceSnapshot;
     /**
-     * Governance-event feed (spec §8.1/§16). Optional so worker tests that
-     * only exercise the rotation keep their old dependency shape.
+     * Governance-event feed. Optional so worker tests that
+     * only exercise the rotation can omit it.
      */
     events?: TreasuryEventReader;
   };
   logger?: Logger;
-  /** Lane cadence overrides; production uses the spec cadences. */
+  /** Lane cadence overrides; production uses the default cadences. */
   intervals?: Partial<Record<LaneName, number>>;
   heartbeatMs?: number;
   /** Interval between lock-session probes; defaults to LOCK_HEARTBEAT_MS. */
@@ -204,7 +206,10 @@ export type WorkerDeps = {
   reconcile?: (signal: AbortSignal) => Promise<unknown>;
   /** Recompute endpoint port; 0 = ephemeral (tests), false = do not mount. */
   recomputePort?: number | false;
-  /** main() passes true; tests own their pool and pass false/omit. */
+  /**
+   * When true, stop() ends the pool. main() passes true; a test passes true
+   * only when it owns the pool and expects the worker to close it.
+   */
   closePool?: boolean;
   /**
    * Test seam: builds the advisory-lock session. Production omits it and gets a
@@ -214,7 +219,7 @@ export type WorkerDeps = {
   createLockClient?: () => Client;
   /**
    * Called the moment a fatal condition leaves the worker unable to keep its
-   * contract (today: the advisory lock session was lost), before any in-flight
+   * contract (the advisory lock session was lost), before any in-flight
    * round has unwound — with the lock gone, waiting is a write without it. The
    * worker never exits the process itself: a process owner ends it here and
    * leaves the restart to the supervisor. Without `onFatal` the worker only
@@ -229,6 +234,16 @@ export class WorkerBusyError extends Error {
     super('another worker holds the advisory lock');
     this.name = 'WorkerBusyError';
   }
+}
+
+/**
+ * EX_CONFIG: a duplicate instance is a deployment/configuration error, not a
+ * crash. The supervisor must not auto-restart it; a real crash stays exit 1.
+ */
+export const WORKER_BUSY_EXIT_CODE = 78;
+
+export function startupExitCode(error: unknown): number {
+  return error instanceof WorkerBusyError ? WORKER_BUSY_EXIT_CODE : 1;
 }
 
 export type Worker = {
@@ -251,6 +266,53 @@ type LaneSpec = {
    */
   managesOwnError?: boolean;
 };
+
+export type WorkerFreshness = { ok: boolean; reason: string | null };
+
+/**
+ * The worker's single "derived data is being maintained" signal, written into
+ * the worker heartbeat note. A fresh worker beat alone only proves the process
+ * is alive; the site must also know that every lane is still completing rounds.
+ * A lane is unhealthy when it carries a last error, is stuck in a round past
+ * 2x its cadence, never completed a first round past that grace, or has not
+ * completed a round past 2x its cadence.
+ */
+export function workerFreshness(
+  lanes: Record<LaneName, LaneStatus>,
+  specs: readonly LaneSpec[],
+  processStartedAtMs: number | null,
+  now = Date.now(),
+): WorkerFreshness {
+  if (specs.length === 0) return { ok: false, reason: 'lanes not started' };
+  for (const spec of specs) {
+    const lane = lanes[spec.name];
+    if (lane === undefined) {
+      return { ok: false, reason: `${spec.name}: missing lane status` };
+    }
+    if (lane.lastError !== null) {
+      return { ok: false, reason: `${spec.name}: ${lane.lastError}` };
+    }
+    const started = lane.lastStartedAt === null ? null : Date.parse(lane.lastStartedAt);
+    const finished = lane.lastFinishedAt === null ? null : Date.parse(lane.lastFinishedAt);
+    if (lane.running) {
+      if (started === null || !Number.isFinite(started) || now - started > spec.intervalMs * 2) {
+        return { ok: false, reason: `${spec.name}: round running past 2x cadence` };
+      }
+      continue;
+    }
+    if (finished === null) {
+      const graceFrom = processStartedAtMs;
+      if (graceFrom === null || now - graceFrom > spec.intervalMs * 2) {
+        return { ok: false, reason: `${spec.name}: no completed round` };
+      }
+      continue;
+    }
+    if (!Number.isFinite(finished) || now - finished > spec.intervalMs * 2) {
+      return { ok: false, reason: `${spec.name}: last round older than 2x cadence` };
+    }
+  }
+  return { ok: true, reason: null };
+}
 
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);
@@ -312,7 +374,7 @@ function emptyLaneStatuses(): Record<LaneName, LaneStatus> {
 }
 
 /**
- * dirty(treasury) drain (spec §8.1): first-sight, settlement, governance-event
+ * dirty(treasury) drain: first-sight, settlement, governance-event
  * and backfill-failure rows all land here. Only those verses are re-read — the
  * 20-minute pass itself stays RPC-free — clearing on success and backing off
  * on failure. Batches repeat until the queue empties or the drain budget is
@@ -340,7 +402,7 @@ async function drainTreasuryDirty(
     if (rows.length > 0) {
       // The read that settles this batch starts after this stamp: anything
       // enqueued later is newer than the snapshot and must survive the clear.
-      const settledAt = await readDatabaseNow(pool);
+      const settledAt = await readDatabaseNowPrecise(pool);
       // One governor query per chain for the whole batch (the lane batches),
       // then one balance multicall per affected verse. A batch-level failure
       // (subgraph/transport) backs every row off once; it never writes a
@@ -418,6 +480,9 @@ export function startWorker(deps: WorkerDeps): Worker {
   let readinessAttempt = 0;
   let lockLost = false;
   let stopPromise: Promise<void> | null = null;
+  let processStartedAtMs: number | null = null;
+  /** Populated before the first beat so the note carries lane freshness. */
+  let laneSpecs: LaneSpec[] = [];
 
   function status(): WorkerStatus {
     return {
@@ -474,7 +539,7 @@ export function startWorker(deps: WorkerDeps): Worker {
   }
 
   /**
-   * Persist the generic lanes' per-round heartbeat (spec §8.1). The worker
+   * Persist the generic lanes' per-round heartbeat. The worker
    * beat proves the process is alive; this row is what health uses to tell a
    * failed or skipped lane from a healthy one. A heartbeat failure must not
    * fail the round (the data write already happened), so it is logged only.
@@ -574,11 +639,12 @@ export function startWorker(deps: WorkerDeps): Worker {
       // The adaptive interval is reported against the interval this worker
       // actually schedules, not the lane's built-in 20-minute fallback.
       intervalMs: treasuryIntervalMs,
-      // Health reports how old the price snapshot each pass valued with is.
+      // Health reports the age of the price snapshot each pass valued with.
       priceSnapshotAgeSeconds: () => deps.usdSnapshot?.ageSeconds() ?? null,
       // The lane outlives one round, and the shutdown signal lives as long as
       // the worker, so both of its passes can leave at their next boundary.
       signal: shutdown.signal,
+      pacer: createSharedWritePacer(deps.config.writeRate),
       logger: log,
     });
 
@@ -590,6 +656,7 @@ export function startWorker(deps: WorkerDeps): Worker {
           runStructureLane({
             pool: deps.pool,
             config: deps.config,
+            chains: deps.config.chains,
             reader: deps.structure.reader,
             watermark: deps.structure.watermark,
             dirty: deps.structure.dirty,
@@ -713,7 +780,14 @@ export function startWorker(deps: WorkerDeps): Worker {
   }
 
   function beat(): void {
-    beatHeartbeat(deps.pool, { id: WORKER_HEARTBEAT_ID }).catch((error: unknown) => {
+    const freshness = workerFreshness(lanes, laneSpecs, processStartedAtMs);
+    const laneErrors = Object.fromEntries(
+      laneSpecs.map((spec) => [spec.name, lanes[spec.name]?.lastError ?? null]),
+    );
+    beatHeartbeat(deps.pool, {
+      id: WORKER_HEARTBEAT_ID,
+      note: JSON.stringify({ ...freshness, lanes: laneErrors }),
+    }).catch((error: unknown) => {
       log.error({ error: errorMessage(error) }, 'heartbeat write failed');
     });
   }
@@ -728,7 +802,7 @@ export function startWorker(deps: WorkerDeps): Worker {
         priceReader: deps.priceReader,
         logger: log,
       });
-      recomputePort = await server.start(deps.recomputePort ?? deps.config.recomputePort);
+      recomputePort = await server.start(deps.recomputePort ?? RECOMPUTE_PORT);
       recomputeServer = server;
       log.info({ port: recomputePort }, 'recompute endpoint listening');
     }
@@ -750,6 +824,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     }
 
     const specs = buildLaneSpecs(treasuryWhitelist(deps.config));
+    laneSpecs = specs;
     lanesRunning = true;
     beat();
     timers.add(setInterval(beat, deps.heartbeatMs ?? HEARTBEAT_MS));
@@ -898,6 +973,12 @@ export function startWorker(deps: WorkerDeps): Worker {
     }
     lockClient = client;
     started = true;
+    processStartedAtMs = Date.now();
+    // Process-age anchor for health: a lane that never wrote a heartbeat while
+    // this process has been up past 2x its cadence is not "not yet run".
+    await beatHeartbeat(deps.pool, { id: WORKER_START_ID }).catch((error: unknown) => {
+      log.warn({ error: errorMessage(error) }, 'worker start marker write failed');
+    });
     // Probed from the moment the lock is held, not from the first lane tick:
     // a worker that never becomes ready still must notice losing the lock.
     timers.add(setInterval(probeLock, deps.lockHeartbeatMs ?? LOCK_HEARTBEAT_MS));
@@ -953,8 +1034,14 @@ export function startWorker(deps: WorkerDeps): Worker {
         }
         recomputePort = null;
       }
-      await releaseLock();
+      // End the pool before releasing the lock: the advisory lock keeps a
+      // second process from writing concurrently, and pg-pool's end() is the
+      // write barrier — it rejects statements issued after it and resolves
+      // only once already-dispatched ones settle. A /recompute run abandoned
+      // by its timeout is not waited for by stop(), so without this order its
+      // last in-flight statements could commit after the lock is gone.
       if (deps.closePool === true) await deps.pool.end();
+      await releaseLock();
     })();
     return stopPromise;
   }
@@ -1032,5 +1119,16 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  void main();
+  // createRuntime/startWorker throw before main's own try: without this catch a
+  // startup failure is only an unhandled rejection — no structured log, and
+  // exit code 0 under --unhandled-rejections=warn.
+  main().catch((error: unknown) => {
+    defaultLogger.error(
+      { error: errorMessage(error) },
+      error instanceof WorkerBusyError
+        ? 'worker not started: another instance holds the advisory lock'
+        : 'worker failed to start',
+    );
+    process.exitCode = startupExitCode(error);
+  });
 }

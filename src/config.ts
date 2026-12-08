@@ -6,18 +6,15 @@ import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 
 import { DEFAULT_PRICE_SNAPSHOT_TTL_MS } from './constants.ts';
-import { WHITELIST } from './metrics/treasury-assets.ts';
+import { REQUIRED_FAMILY, WHITELIST } from './metrics/treasury-assets.ts';
 
 export type Env = Record<string, string | undefined>;
 
 /** Raised when ENV or config/chains.json fails validation at startup. */
 export class ConfigError extends Error {
-  readonly issues: readonly string[];
-
   constructor(message: string, issues: readonly string[] = []) {
     super(issues.length > 0 ? `${message}: ${issues.join('; ')}` : message);
     this.name = 'ConfigError';
-    this.issues = issues;
   }
 }
 
@@ -30,8 +27,6 @@ export type Config = {
   treasuryWhitelist: Readonly<Record<number, readonly TreasuryWhitelistEntry[]>>;
   priceLaneMs: number;
   writeRate: number;
-  searchMaxPages: number;
-  recomputePort: number;
   /** Per-request deadline for POST /recompute; the site awaits it after a write. */
   recomputeTimeoutMs: number;
   /** Per-request deadline for every subgraph fetch; a hung endpoint fails the round instead of pinning a lane. */
@@ -47,19 +42,38 @@ export type Config = {
   reconcileCoverageDays: number;
 };
 
-const hexAddress = z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'not a hex address');
+// Zero is never a valid target here: absent assets/feeds are a missing entry or
+// null, never a placeholder address. Rejecting it at the parse boundary keeps a
+// half-copied deployment manifest from starting lanes that silently read nothing.
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+const hexAddress = z
+  .string()
+  .regex(/^0x[0-9a-fA-F]{40}$/, 'not a hex address')
+  .refine((value) => value.toLowerCase() !== ZERO_ADDRESS, 'zero address is not a valid target');
 
 /**
- * Spec §3.2 whitelist entry: the universe is fixed (7 symbols); a chain lists
+ * Whitelist entry: the universe is fixed (7 symbols); a chain lists
  * only the entries it actually has. Decimals are part of the config because
  * the USD math divides by them (stablecoins are 6, uAssets 18).
  */
-const treasuryAssetSchema = z.object({
-  symbol: z.enum(WHITELIST),
-  address: hexAddress,
-  decimals: z.number().int().min(0).max(36),
-  priceFamily: z.enum(['uusd', 'native', 'stable', 'bnb']),
-});
+const treasuryAssetSchema = z
+  .object({
+    symbol: z.enum(WHITELIST),
+    address: hexAddress,
+    decimals: z.number().int().min(0).max(36),
+    priceFamily: z.enum(['uusd', 'native', 'stable', 'bnb']),
+  })
+  .superRefine((entry, ctx) => {
+    // A UBNB entry tagged `native` would borrow the ETH feed; the mapping is
+    // part of the whitelist contract, not a free-form choice.
+    if (REQUIRED_FAMILY[entry.symbol] !== entry.priceFamily) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['priceFamily'],
+        message: `${entry.symbol} must use priceFamily ${REQUIRED_FAMILY[entry.symbol]}`,
+      });
+    }
+  });
 
 /** One symbol may appear at most once per chain. */
 const treasuryWhitelistSchema = z.array(treasuryAssetSchema).superRefine((entries, ctx) => {
@@ -79,7 +93,7 @@ const treasuryWhitelistSchema = z.array(treasuryAssetSchema).superRefine((entrie
 export type TreasuryWhitelistEntry = z.infer<typeof treasuryAssetSchema>;
 
 // chains.json entries: subgraphUrl is an empty-string placeholder by design — the real
-// endpoint is supplied at runtime via SUBGRAPH_URL_<CHAINID> (see .env.example / README).
+// endpoint is supplied at runtime via SUBGRAPH_URL_<CHAINID>.
 const chainEntrySchema = z.object({
   chainId: z.number().int().positive(),
   name: z.string().min(1),
@@ -94,15 +108,20 @@ const chainEntrySchema = z.object({
 
 export type ChainConfigEntry = z.infer<typeof chainEntrySchema>;
 
-const chainsFileSchema = z.object({ chains: z.record(z.string(), chainEntrySchema) });
+// An empty manifest starts every lane with no chain to maintain, while readiness
+// and health stay green; require at least one chain at the parse boundary.
+const chainsFileSchema = z
+  .object({ chains: z.record(z.string(), chainEntrySchema) })
+  .refine((document) => Object.keys(document.chains).length > 0, {
+    message: 'chains must not be empty',
+    path: ['chains'],
+  });
 
 const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
   RECOMPUTE_TOKEN: z.string().min(1),
   PRICE_LANE_MS: z.coerce.number().int().positive().default(600000),
   WRITE_RATE: z.coerce.number().int().positive().default(500),
-  SEARCH_MAX_PAGES: z.coerce.number().int().positive().default(20),
-  RECOMPUTE_PORT: z.coerce.number().int().positive().default(4176),
   // A site write awaits the recompute call; cap the request well below the
   // structure lane's 5-minute round so a slow batch can never pin the caller.
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
@@ -126,8 +145,8 @@ function issueLines(error: z.ZodError): string[] {
 
 /**
  * Validate a parsed config/chains.json document. Exported so tests can feed
- * malformed documents without touching the real file; `loadChainsFile` is the
- * production caller.
+ * malformed documents without touching the real file; `loadChainsFile` and
+ * `readChainEntries` are the production callers.
  */
 export function parseChainsConfig(raw: unknown): ChainConfigEntry[] {
   const parsed = chainsFileSchema.safeParse(raw);
@@ -135,7 +154,10 @@ export function parseChainsConfig(raw: unknown): ChainConfigEntry[] {
     throw new ConfigError('config/chains.json failed validation', issueLines(parsed.error));
   }
   const entries = Object.entries(parsed.data.chains);
-  const mismatched = entries.filter(([key, entry]) => Number(key) !== entry.chainId);
+  // The key is the manifest's chain id, not a number-like alias: `0421614` or
+  // `421614.0` would otherwise pass a numeric comparison and later index as the
+  // canonical key, silently collapsing two entries into one.
+  const mismatched = entries.filter(([key, entry]) => String(entry.chainId) !== key);
   if (mismatched.length > 0) {
     throw new ConfigError(
       'config/chains.json key/chainId mismatch',
@@ -145,10 +167,24 @@ export function parseChainsConfig(raw: unknown): ChainConfigEntry[] {
   return entries.map(([, entry]) => entry);
 }
 
+/** Index a parsed manifest by chain id (the shape `loadConfig` resolves over). */
+function indexEntries(entries: readonly ChainConfigEntry[]): {
+  [chainId: string]: ChainConfigEntry;
+} {
+  const indexed: { [chainId: string]: ChainConfigEntry } = {};
+  for (const entry of entries) {
+    const key = String(entry.chainId);
+    if (indexed[key] !== undefined) {
+      throw new ConfigError('config/chains.json has a duplicate chainId', [`chainId ${key}`]);
+    }
+    indexed[key] = entry;
+  }
+  return indexed;
+}
+
 function loadChainsFile(): { [chainId: string]: ChainConfigEntry } {
   const raw = readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8');
-  const entries = parseChainsConfig(JSON.parse(raw));
-  return Object.fromEntries(entries.map((entry) => [String(entry.chainId), entry]));
+  return indexEntries(parseChainsConfig(JSON.parse(raw)));
 }
 
 /**
@@ -183,13 +219,17 @@ function resolveSubgraphUrls(
   return resolved;
 }
 
-/** Validate ENV + config/chains.json and return the effective configuration (pure w.r.t. env). */
-export function loadConfig(env: Env = process.env): Config {
+/**
+ * Validate ENV + config/chains.json and return the effective configuration
+ * (pure w.r.t. env). `entries` lets a caller that already parsed the manifest
+ * (createRuntime's single read) reuse it instead of opening the file again.
+ */
+export function loadConfig(env: Env = process.env, entries?: readonly ChainConfigEntry[]): Config {
   const parsedEnv = envSchema.safeParse(env);
   if (!parsedEnv.success) {
     throw new ConfigError('environment configuration failed validation', issueLines(parsedEnv.error));
   }
-  const chainsFile = loadChainsFile();
+  const chainsFile = entries === undefined ? loadChainsFile() : indexEntries(entries);
   const chains = Object.keys(chainsFile)
     .map(Number)
     .sort((a, b) => a - b);
@@ -207,8 +247,6 @@ export function loadConfig(env: Env = process.env): Config {
     treasuryWhitelist,
     priceLaneMs: parsedEnv.data.PRICE_LANE_MS,
     writeRate: parsedEnv.data.WRITE_RATE,
-    searchMaxPages: parsedEnv.data.SEARCH_MAX_PAGES,
-    recomputePort: parsedEnv.data.RECOMPUTE_PORT,
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
     graphRequestTimeoutMs: parsedEnv.data.GRAPH_REQUEST_TIMEOUT_MS,
     priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,

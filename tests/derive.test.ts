@@ -41,20 +41,20 @@ describe('progressOf', () => {
   it('divides max(normal, leverage) — not the sum — by threshold × 100', () => {
     // max(30, 10) / 20 × 100 = 150 (a sum would give 200)
     const mix: FundraisingLegs = { normal: 30n * E18, leverage: 10n * E18, leverageDebt: 0n, preorder: 0n };
-    expect(progressOf(mix, 20n * E18)).toBe(150);
+    expect(progressOf(mix, 20n * E18)).toBe('150.000000');
   });
 
   it('takes the leverage leg when it is the larger one', () => {
     const mix: FundraisingLegs = { normal: 10n * E18, leverage: 30n * E18, leverageDebt: 0n, preorder: 0n };
-    expect(progressOf(mix, 20n * E18)).toBe(150);
+    expect(progressOf(mix, 20n * E18)).toBe('150.000000');
   });
 
   it('does not clamp above 100%', () => {
-    expect(progressOf(legs, 50n * E18)).toBe(200); // max(100, 40) / 50 × 100
+    expect(progressOf(legs, 50n * E18)).toBe('200.000000'); // max(100, 40) / 50 × 100
   });
 
   it('returns 0 for zero legs over a positive threshold (real zero, not null)', () => {
-    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18)).toBe(0);
+    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18)).toBe('0.000000');
   });
 
   it('returns null when threshold is 0, negative, or missing', () => {
@@ -66,17 +66,49 @@ describe('progressOf', () => {
   it('truncates to the numeric(18,6) persisted precision, integer math first', () => {
     // 1 / 3 × 100 = 33.333333… → truncates at 6 decimals, never through a float sum
     const one: FundraisingLegs = { normal: 1n, leverage: 0n, leverageDebt: 0n, preorder: 0n };
-    expect(progressOf(one, 3n)).toBe(33.333333);
+    expect(progressOf(one, 3n)).toBe('33.333333');
+  });
+
+  it('keeps the 6th decimal exact above a 2^33 quotient (Number division would round it)', () => {
+    // scaled = 8_589_934_592_000_001 (< 2^53, so Number(scaled) is exact); the
+    // quotient 8_589_934_592.000001 is where Number(scaled)/1e6 rounds to …000002.
+    const extreme: FundraisingLegs = {
+      normal: 8_589_934_592_000_001n,
+      leverage: 0n,
+      leverageDebt: 0n,
+      preorder: 0n,
+    };
+    expect(progressOf(extreme, 100_000_000n)).toBe('8589934592.000001');
+  });
+
+  it('saturates at numeric(18,6) max instead of returning an unstorable value', () => {
+    // threshold 1 raw unit: 1e10 raised is 1e12% — one past the column max.
+    const dust: FundraisingLegs = { normal: 10_000_000_000n, leverage: 0n, leverageDebt: 0n, preorder: 0n };
+    expect(progressOf(dust, 1n)).toBe('999999999999.999999');
+    // One raw unit less still fits the column exactly.
+    expect(progressOf({ ...dust, normal: 9_999_999_999n }, 1n)).toBe('999999999900.000000');
   });
 });
 
 describe('marketValueUasset', () => {
-  it('at a 1:1 price (sqrtPriceX96 = 2^96) returns supply × 10^uAssetDec / 10^memecoinDec', () => {
-    // memecoin = currency0: price raw = (2^96 / 2^96)^2 = 1 uAsset per memecoin
+  it('at raw price 1 (sqrtPriceX96 = 2^96) returns the uAsset base units normalized to E18', () => {
+    // memecoin = currency0: raw price = 1 uAsset base per memecoin base. The
+    // memecoin's own decimals do not enter; only the uAsset's 18-decimal scale
+    // does, so an 18-decimal uAsset keeps the base-unit value unchanged.
     const supply = 123_456_789n;
     const decimals = { uAssetDecimals: 18, memecoinDecimals: 6 };
     const value = marketValueUasset(supply, Q96, 'currency0', decimals);
-    expect(value).toBe((supply * 10n ** 18n) / 10n ** 6n);
+    expect(value).toBe(supply);
+  });
+
+  it('normalizes a 6-decimal uAsset to the E18 column scale', () => {
+    // raw price 1 → supplyBase uAsset base units; a 6-decimal uAsset has 1e6
+    // base per whole token, so its E18 value is supplyBase × 1e12.
+    const supply = 123_456_789n;
+    const value = marketValueUasset(supply, Q96, 'currency0', {
+      uAssetDecimals: 6,
+      memecoinDecimals: 18,
+    });
     expect(value).toBe(supply * 10n ** 12n);
   });
 
@@ -105,8 +137,8 @@ describe('marketValueUasset', () => {
     const decimals = { uAssetDecimals: 18, memecoinDecimals: 6 };
     // currency1 + sqrtPrice 2^97 → raw price 4 memecoin per uAsset → value × 1/4
     const reversed = marketValueUasset(supply, 2n ** 97n, 'currency1', decimals);
-    expect(reversed).toBe((supply * 10n ** 18n) / (4n * 10n ** 6n));
-    // Reciprocal cross-check: direct order at price 1/4 (sqrt 2^95) must match exactly.
+    expect(reversed).toBe(supply / 4n);
+    // Reciprocal cross-check: direct order at raw price 1/4 (sqrt 2^95) must match exactly.
     expect(reversed).toBe(marketValueUasset(supply, 2n ** 95n, 'currency0', decimals));
   });
 
@@ -136,7 +168,7 @@ describe('chainMarketCap', () => {
   });
 
   it('never funds the genesis market cap from the interest the user paid', () => {
-    // The old interest-based formula would have published 0.7 × 21,000 = 14,700.
+    // An interest-based formula would publish 0.7 × 21,000 = 14,700.
     expect(chainMarketCap('genesis', noPreorder, null)).not.toBe(14_700n * E18);
     // Same debt, ten times the interest: the borrowed principal is what the pool gets.
     const pricier: FundraisingLegs = { ...noPreorder, leverage: 10_000n * E18 };

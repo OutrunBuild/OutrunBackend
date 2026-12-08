@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ConfigError, loadConfig } from '../src/config.ts';
+import { ConfigError, loadConfig, parseChainsConfig } from '../src/config.ts';
 
 function captureConfigError(load: () => unknown): ConfigError | null {
   try {
@@ -40,8 +40,6 @@ describe('loadConfig', () => {
     expect(config.chains).toEqual([84532, 421614, 11155111]);
     expect(config.priceLaneMs).toBe(600000);
     expect(config.writeRate).toBe(500);
-    expect(config.searchMaxPages).toBe(20);
-    expect(config.recomputePort).toBe(4176);
     expect(config.treasuryRevalueThresholdBps).toBe(300);
     expect(config.treasuryTargetCycleSeconds).toBe(3600);
     expect(config.reconcileCoverageDays).toBe(30);
@@ -50,7 +48,7 @@ describe('loadConfig', () => {
       84532: fullEnv.SUBGRAPH_URL_84532,
       11155111: fullEnv.SUBGRAPH_URL_11155111,
     });
-    // Per-chain subset (spec §3.2): only the three uAssets exist on this testnet set.
+    // Per-chain subset: only the three uAssets exist on this testnet set.
     for (const chainId of [421614, 84532, 11155111]) {
       expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.symbol)).toEqual([
         'UUSD',
@@ -106,8 +104,6 @@ describe('loadConfig', () => {
       ...fullEnv,
       PRICE_LANE_MS: '300000',
       WRITE_RATE: '250',
-      SEARCH_MAX_PAGES: '5',
-      RECOMPUTE_PORT: '4180',
       TREASURY_REVALUE_THRESHOLD_BPS: '250',
       TREASURY_TARGET_CYCLE_SECONDS: '7200',
       RECONCILE_COVERAGE_DAYS: '7',
@@ -115,8 +111,6 @@ describe('loadConfig', () => {
 
     expect(config.priceLaneMs).toBe(300000);
     expect(config.writeRate).toBe(250);
-    expect(config.searchMaxPages).toBe(5);
-    expect(config.recomputePort).toBe(4180);
     expect(config.treasuryRevalueThresholdBps).toBe(250);
     expect(config.treasuryTargetCycleSeconds).toBe(7200);
     expect(config.reconcileCoverageDays).toBe(7);
@@ -142,5 +136,89 @@ describe('loadConfig', () => {
     expect(() =>
       loadConfig({ ...fullEnv, TREASURY_REVALUE_THRESHOLD_BPS: '-1' }),
     ).toThrow(ConfigError);
+  });
+});
+
+describe('parseChainsConfig', () => {
+  const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+  function chainEntry(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      chainId: 421614,
+      name: 'Arbitrum Sepolia',
+      environment: 'testnet',
+      rpc: { public: ['https://rpc.example'] },
+      subgraphUrl: '',
+      contracts: { MemeverseLauncher: '0x1111111111111111111111111111111111111111' },
+      treasuryWhitelist: [],
+      ...overrides,
+    };
+  }
+
+  function chainsDocument(entry: Record<string, unknown>): unknown {
+    return { chains: { '421614': entry } };
+  }
+
+  it('rejects an empty chains map', () => {
+    // An empty manifest starts every lane with no chain to maintain and still
+    // reports the worker as healthy; fail at the parse boundary instead.
+    const error = captureConfigError(() => parseChainsConfig({ chains: {} }));
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('chains: chains must not be empty');
+  });
+
+  it('rejects a zero address in contracts', () => {
+    const error = captureConfigError(() =>
+      parseChainsConfig(
+        chainsDocument(chainEntry({ contracts: { MemeverseLauncher: ZERO_ADDRESS } })),
+      ),
+    );
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('zero address is not a valid target');
+  });
+
+  it('rejects a zero treasury whitelist address', () => {
+    const error = captureConfigError(() =>
+      parseChainsConfig(
+        chainsDocument(
+          chainEntry({
+            treasuryWhitelist: [
+              { symbol: 'UUSD', address: ZERO_ADDRESS, decimals: 18, priceFamily: 'uusd' },
+            ],
+          }),
+        ),
+      ),
+    );
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('zero address is not a valid target');
+  });
+
+  it('rejects a zero native usd feed', () => {
+    const error = captureConfigError(() =>
+      parseChainsConfig(chainsDocument(chainEntry({ nativeUsdFeed: ZERO_ADDRESS }))),
+    );
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('zero address is not a valid target');
+  });
+
+  it('still accepts a null native usd feed', () => {
+    expect(() =>
+      parseChainsConfig(chainsDocument(chainEntry({ nativeUsdFeed: null }))),
+    ).not.toThrow();
+  });
+
+  it('rejects a non-canonical chain key even when Number(key) matches', () => {
+    const error = captureConfigError(() =>
+      parseChainsConfig({ chains: { '0421614': chainEntry() } }),
+    );
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('key/chainId mismatch');
+  });
+
+  it('rejects duplicate chain ids in a pre-parsed manifest', () => {
+    const entry = parseChainsConfig(chainsDocument(chainEntry()))[0]!;
+    const error = captureConfigError(() => loadConfig({ ...fullEnv }, [entry, entry]));
+    expect(error).not.toBeNull();
+    expect(error?.message).toContain('duplicate chainId');
   });
 });

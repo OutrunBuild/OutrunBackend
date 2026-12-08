@@ -1,22 +1,23 @@
 // Synthetic seed: one set-based INSERT fills verse_metrics with deterministic
-// rows for EXPLAIN/index work and concurrency probes (spec §10/§14:
-// `seed --synthetic=100000`). Every metric derives from the row index, so the
+// rows for EXPLAIN/index work and concurrency probes
+// (`seed --synthetic=100000`). Every metric derives from the row index, so the
 // same seed always produces the same metric values (only the time columns take
 // now()); replaying it inserts nothing.
 // Every 20th verse leaves market_cap / volume / treasury null (a 5% null share,
 // enough to exercise "rows without a value do not appear", below health's
 // strict >5% alarm). Sort-key values are numeric columns only.
 // Lifecycle stages are skewed 70% genesis / 20% locked / 8% unlocked / 2%
-// refund — a DECLARED SAMPLE SKEW: no onchain distribution was reachable when
-// it was chosen, so re-check it against a seeded/backfilled table once one
-// exists. The bucket index scatters the verse id by a multiplier coprime to
-// both 100 and the raise_asset rotation below, so every (stage, raise_asset)
-// combination appears (lcm(100, 3) = 300 verses) — a plain % 3 rotation kept
-// stage and asset perfectly correlated (only 3 of 9 combos).
+// refund — a DECLARED SAMPLE SKEW rather than a measured onchain
+// distribution; re-check it against a seeded/backfilled table. The bucket index
+// scatters the verse id by a multiplier coprime to both 100 and the
+// raise_asset rotation below, so every (stage, raise_asset)
+// combination appears (lcm(100, 3) = 300 verses) — a plain % 3 rotation would
+// keep stage and asset perfectly correlated (only 3 of 9 combos).
 import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 
 import { parseChainsConfig } from './config.ts';
 import { logger } from './logger.ts';
@@ -82,8 +83,8 @@ SELECT
 FROM calc c
 ON CONFLICT (verse_id, chain_id) DO NOTHING`;
 
-// Verse-level scalars: exactly one row per verse, with the same deterministic
-// null share the old verse_metrics columns carried for EXPLAIN work.
+// Verse-level scalars: exactly one row per verse; every 20th verse leaves
+// market cap / volume / treasury null for EXPLAIN work.
 const SEED_TOTALS_SQL = `
 WITH verses AS (
   SELECT DISTINCT verse_id, stage, created_at FROM verse_metrics
@@ -137,9 +138,13 @@ export async function seed(pool: Pool, options: SeedOptions): Promise<SeedResult
   return { inserted: result.rowCount ?? 0 };
 }
 
-/** `--synthetic=<rows>` is the only flag; anything else is a typo. */
-export function parseSeedArgs(argv: readonly string[]): { synthetic: number } {
+/** `--synthetic=<rows>` plus the explicit remote override; anything else is a typo. */
+export function parseSeedArgs(argv: readonly string[]): {
+  synthetic: number;
+  allowRemote: boolean;
+} {
   let synthetic: number | null = null;
+  let allowRemote = false;
   for (const arg of argv) {
     if (arg.startsWith('--synthetic=')) {
       const raw = arg.slice('--synthetic='.length);
@@ -152,18 +157,50 @@ export function parseSeedArgs(argv: readonly string[]): { synthetic: number } {
       }
       continue;
     }
+    if (arg === '--allow-remote') {
+      allowRemote = true;
+      continue;
+    }
     throw new Error(`unknown argument ${arg}`);
   }
   if (synthetic === null) throw new Error('--synthetic=<rows> is required');
-  return { synthetic };
+  return { synthetic, allowRemote };
+}
+
+/** localhost, loopback IPv4/IPv6 and unix sockets; everything else needs the override. */
+function isLocalHost(host: string): boolean {
+  const candidate = host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  if (candidate === '' || candidate === 'localhost') return true;
+  if (candidate.startsWith('/')) return true; // unix socket path
+  if (candidate === '::1') return true;
+  return isIP(candidate) === 4 && candidate.startsWith('127.');
+}
+
+/**
+ * Refuse to seed a database that is not on this machine. The host is the one pg
+ * itself will dial (Client parses the same connection string, PGHOST fallback
+ * included, without connecting); the synthetic rows are indistinguishable from
+ * real ones, so the default is local-only; --allow-remote / SEED_ALLOW_REMOTE=1
+ * is the explicit opt-in.
+ */
+export function assertLocalDatabaseTarget(connectionString: string, allowRemote: boolean): void {
+  if (allowRemote) return;
+  const host = new Client({ connectionString }).host;
+  if (!isLocalHost(host)) {
+    throw new Error(
+      `DATABASE_URL targets ${host}, not a local database; refusing to seed (pass --allow-remote or set SEED_ALLOW_REMOTE=1 to override)`,
+    );
+  }
 }
 
 async function main(): Promise<void> {
-  const { synthetic } = parseSeedArgs(process.argv.slice(2));
+  const { synthetic, allowRemote: allowRemoteArg } = parseSeedArgs(process.argv.slice(2));
+  const allowRemote = allowRemoteArg || process.env.SEED_ALLOW_REMOTE === '1';
   const databaseUrl = process.env.DATABASE_URL;
   if (databaseUrl === undefined || databaseUrl.length === 0) {
     throw new Error('DATABASE_URL is required');
   }
+  assertLocalDatabaseTarget(databaseUrl, allowRemote);
   const pool = new Pool({ connectionString: databaseUrl });
   try {
     const result = await seed(pool, { synthetic });

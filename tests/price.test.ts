@@ -3,6 +3,7 @@
 // VerseHourData window and the main-pool batch read. Money-path numerics
 // round-trip as strings -> BigInt; nothing on the money path touches Number.
 import { createServer, type Server } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { pino } from 'pino';
@@ -22,7 +23,12 @@ import {
 const CHAIN_A = 421614;
 const CHAIN_B = 84532;
 const CHAIN_C = 11155111;
-const UUSD = '0x2f5aeebad7a7273d48fc1418bfdf61a3b0966d44';
+// Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
+const UUSD = (
+  JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
+    chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
+  }
+).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address.toLowerCase();
 const MEMECOIN = '0x00000000000000000000000000000000000000aa';
 const OTHER_A = '0x00000000000000000000000000000000000000b1';
 const OTHER_B = '0x00000000000000000000000000000000000000b2';
@@ -244,7 +250,7 @@ async function seedVerse(
     landed: number[];
     normal?: bigint;
     leverage?: bigint;
-    /** Stored leverage_debt; defaults to ten times the leverage, null = a row predating 009. */
+    /** Stored leverage_debt; defaults to ten times the leverage, null = unknown. */
     debt?: bigint | null;
     supply?: bigint | null;
   },
@@ -341,6 +347,7 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -515,8 +522,7 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const world = await setupWorld();
     try {
       // 6 row versions total at 6 rows/s: the pacer must hold the round open >= 1000ms.
-      // Verse 1 = 3 chain rows + 1 verse_totals upsert, verse 2 = 1 chain row + 1
-      // upsert; the old per-chain-row billing charged 4 and finished in ~670ms.
+      // Verse 1 = 3 chain rows + 1 verse_totals upsert, verse 2 = 1 chain row + 1 upsert.
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_C, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
@@ -660,8 +666,10 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 30n, Q96));
       world.graphA.hours.push(hour(CHAIN_A, 30n, now - 60n));
 
-      // A 6-decimal UUSD entry: price 1, memecoin on currency1 gives
-      // supply × 10^6 / 10^18 = 5e6. A hardcoded 18 would report 5e18.
+      // A 6-decimal UUSD entry: raw price 1 and memecoin on currency1 gives
+      // 5e18 uAsset base units (6 decimals), normalized to the E18 column as
+      // 5e30. A formula assuming 18 decimals would report 5e18; a decU/decM
+      // ratio would report 5e6 — both wrong for a 6-decimal raise asset.
       const sixDecimals = {
         ...world.deps.config,
         treasuryWhitelist: {
@@ -675,9 +683,9 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       const result = await runPriceLane({ ...world.deps, config: sixDecimals });
       expect(result).toEqual({ scanned: 1, written: 1, staleKept: 0 });
       expect(await marketRow(pool, 30n, CHAIN_A)).toEqual({
-        local_market_value_uasset: '5000000',
-        chain_market_cap_uasset: '5000000',
-        market_cap_uasset: '5000000',
+        local_market_value_uasset: (5n * 10n ** 30n).toString(),
+        chain_market_cap_uasset: (5n * 10n ** 30n).toString(),
+        market_cap_uasset: (5n * 10n ** 30n).toString(),
       });
     } finally {
       await world.pool.end();
@@ -800,7 +808,7 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const world = await setupWorld();
     try {
       // Verse 60: A locked and priced (100); B is genesis with leveraged interest but
-      // no stored principal yet (a row migration 009 queued for a re-read). B
+      // no stored principal yet (the debt is unknown). B
       // contributes nothing and A's value is published alone.
       await seedVerse(pool, { verseId: 60n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
       await seedVerse(pool, { verseId: 60n, chainId: CHAIN_B, stage: 'genesis', landed: [CHAIN_A, CHAIN_B], normal: 6n * E18, leverage: 4n * E18, debt: null });

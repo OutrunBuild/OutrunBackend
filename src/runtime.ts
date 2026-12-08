@@ -1,6 +1,6 @@
 // Production assembly shared by the worker and the backfill CLI. Nothing here
-// computes a metric: it reads config/chains.json twice (loadConfig validates
-// one parse; readChainEntries re-reads the same document for lane assembly),
+// computes a metric: it reads config/chains.json once (readChainEntries parses
+// the manifest; loadConfig reuses that parse for the effective config),
 // builds the viem ports the lanes need, and wires the real Graph readers. The
 // treasury price snapshot is a cached Chainlink read (src/prices/usd-snapshot.ts):
 // the 20-minute treasury pass only consumes the cache, so it still issues no
@@ -52,7 +52,7 @@ import {
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const UASSET_CONTRACT_KEYS = ['UAsset.UUSD', 'UAsset.UETH', 'UAsset.UBNB'] as const;
 
-/** Worker pool size pinned by spec §12 (worker `max=4`). */
+/** Worker pool size (`max=4`). */
 const WORKER_POOL_MAX = 4;
 
 /** The per-chain lane wiring derived from config/chains.json. */
@@ -111,9 +111,6 @@ export function laneChainOptions(entries: readonly ChainConfigEntry[]): LaneChai
     .sort((a, b) => a.chainId - b.chainId)
     .map((entry) => {
       const rpcUrls = entry.rpc.public;
-      if (rpcUrls.length === 0) {
-        throw new Error(`chain ${entry.chainId} has no public RPC in config/chains.json`);
-      }
       const launcher = entry.contracts.MemeverseLauncher;
       if (launcher === undefined || !isAddress(launcher)) {
         throw new Error(`chain ${entry.chainId} has no MemeverseLauncher in config/chains.json`);
@@ -305,8 +302,8 @@ export function createGraphGovernorReader(
  */
 export function createRuntime(env: Env = process.env, options: RuntimeOptions = {}): Runtime {
   const log = options.logger ?? defaultLogger;
-  const config = loadConfig(env);
   const entries = readChainEntries();
+  const config = loadConfig(env, entries);
   const laneChains = laneChainOptions(entries);
   const pool = createDatabasePool(config.databaseUrl, WORKER_POOL_MAX, (error) => {
     log.warn(

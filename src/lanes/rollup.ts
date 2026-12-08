@@ -1,29 +1,27 @@
 // Rollup lane: the hourly writer of the two time-window metrics
 // (volume_uasset_24h, staking_apr).
 //
-// Volume (spec §3.2 "主池最近 25 个整点桶之和"): every round re-reads the
-// VerseHourData buckets of the last 25 hours, upserts them into
-// verse_volume_hour (ON CONFLICT with an IS DISTINCT FROM guard, so replaying
-// a round rewrites nothing), and sums
-// the 25 aligned buckets ending at the current, still-filling hour. The
-// current partial hour is deliberately part of that 25-bucket window: it is
-// the newest whole-hour bucket the indexer exposes and is what makes the
-// "trailing 24h + current hour" sum match the spec's 25-bucket wording. The
-// verse-wide sum (all landed chains share one uAsset symbol by contract
-// design) is written to the single verse_totals row (one verse, one row), per
-// spec §8.3 after migration 005 — never fanned out to verse_metrics.
+// Volume: every round re-reads the VerseHourData buckets of the last 25 hours,
+// upserts them into verse_volume_hour (ON CONFLICT with an IS DISTINCT FROM
+// guard, so replaying a round rewrites nothing), and sums the 25 aligned
+// buckets ending at the current, still-filling hour. The current partial hour
+// is deliberately part of that 25-bucket window: it is the newest whole-hour
+// bucket the indexer exposes and is what makes "trailing 24h + current hour"
+// the 25-bucket sum. The verse-wide sum (all landed chains share one uAsset
+// symbol by contract design) is written to the single verse_totals row (one
+// verse, one row), never fanned out to verse_metrics.
 //
-// APR (spec §3.2 "(lastRate / startRate7d − 1) × 365 / 7"): read from the
-// subgraph's mapping-maintained `Vault` row, the same hot row the site reads.
-// The lane is change-driven (spec §8.1/§8.2): a per-chain watermark selects the
-// vaults whose lastRateAt moved since the previous round, and a bounded
-// id-keyset sweep covers vaults that predate the watermark. The stored
+// APR ((lastRate / startRate7d − 1) × 365 / 7): read from the subgraph's
+// mapping-maintained `Vault` row, the same hot row the site reads. The lane is
+// change-driven: a per-chain watermark selects the vaults whose lastRateAt
+// moved since the previous round, and a bounded
+// id-keyset sweep covers vaults older than the watermark. The stored
 // `last_rate_at` is what lets a window with no accrual decay to 0 with a local
 // UPDATE instead of re-reading every vault from the Graph. The ratio is
 // computed with BigInt only — one exact division, truncated at 6 decimal
 // places, no float.
 //
-// Order is load-bearing (spec §8.1): recompute and COMMIT first, THEN delete
+// Order is load-bearing: recompute and COMMIT first, THEN delete
 // hour_start < now() - 25h. Pruning first would drop buckets that the
 // recompute (and the decay-to-zero candidate set) still needs; the commit is
 // what makes a bucket safe to forget. Both boundaries derive from the injected
@@ -39,9 +37,9 @@ import { GRAPH_PAGE_MAX, GraphError, executeRaw } from '../ingest/graph.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
 
-/** Spec §6/spec §8.1: 25 hourly buckets are retained; older ones are deleted. */
+/** 25 hourly buckets are retained; older ones are deleted. */
 export const VOLUME_RETENTION_SECONDS = 25n * 3600n;
-/** Spec §3.2: the sum covers the 24 full hours plus the current partial bucket. */
+/** The sum covers the 24 full hours plus the current partial bucket. */
 export const VOLUME_WINDOW_HOURS = 24n;
 const HOUR_SECONDS = 3600n;
 const DAY_SECONDS = 86_400n;
@@ -56,10 +54,16 @@ const VERSE_MAP_BATCH = 500;
 const SWEEP_PAGES_PER_ROUND = 50;
 /** The first sweep gets a larger budget so a cold start is not a 20-round ramp. */
 const BOOTSTRAP_SWEEP_PAGES_PER_ROUND = 200;
+/**
+ * Changed-vault pages per round. The loop has no persisted page cursor, so the
+ * cap advances the APR watermark to the last processed page and the next round
+ * re-reads from there (overlap); this bounds one round without losing progress.
+ */
+const CHANGED_PAGES_PER_ROUND = 50;
 /** A completed sweep is redone weekly to heal vaults whose verse mapping arrived late. */
 const SWEEP_INTERVAL_SECONDS = 7n * DAY_SECONDS;
 /**
- * A chain whose last completed sweep is older than this no longer proves its
+ * A chain whose last completed sweep is older than this does not prove its
  * APR anchors are fresh: its rows stop decaying (fail closed). The extra day
  * covers a weekly re-sweep, which keeps the previous completion time.
  */
@@ -74,7 +78,7 @@ const DECAY_FRESHNESS_SECONDS = SWEEP_INTERVAL_SECONDS + DAY_SECONDS;
 const DECAY_HEAD_FRESHNESS_SECONDS = 3600n;
 /** Consecutive degraded rounds before the lane reports a health error. */
 const APR_FAILURE_THRESHOLD = 3;
-/** Rows per decay UPDATE batch (spec §8.3 keeps each write batch small). */
+/** Rows per decay UPDATE batch; each write batch is kept small. */
 const DECAY_BATCH_ROWS = 1000;
 /** Bound one round's decay work; the rest resumes next round. */
 const DECAY_BATCHES_PER_ROUND = 50;
@@ -149,8 +153,8 @@ const HOUR_BUCKETS_QUERY = `query RollupHourBuckets($since: BigInt!, $afterId: I
 
 // The client is change-driven; `Vault.lastRateAt` and `Verse.yieldVault` are not
 // indexed in the current subgraph schema, so the indexer should add `@index` to
-// both before production scale (the request count no longer grows, the server
-// scan does).
+// both before production scale (indexing both keeps the request count flat; the
+// server scan still grows with the data).
 // The watermark is the subgraph's indexed head, not the worker's wall clock:
 // an accrual written while the indexer lags is still ahead of the head, so the
 // next round's `since` cannot have stepped over it.
@@ -375,7 +379,7 @@ export type RollupLaneDeps = {
   config: Config;
   reader: RollupGraphReader;
   logger?: Logger;
-  /** Rows per second cap (spec §8.2); defaults to config.writeRate. */
+  /** Rows per second cap; defaults to config.writeRate. */
   writeRate?: number;
   /** Epoch seconds. Tests advance it to move the 25h/7d windows. */
   clock?: () => bigint;
@@ -396,7 +400,7 @@ export type RollupLaneDeps = {
   hooks?: {
     /**
      * Test seam: runs after every recompute statement has committed and before
-     * the retention DELETE. Pins the order spec §8.1 makes load-bearing.
+     * the retention DELETE. Pins the write-then-prune order.
      */
     beforePrune?: () => Promise<void>;
     /**
@@ -437,7 +441,7 @@ function formatScaled(scaled: bigint, scale: bigint): string {
 }
 
 /**
- * Spec §3.2: `(lastRate / startRate7d − 1) × 365 / 7`, as a ratio kept in
+ * `(lastRate / startRate7d − 1) × 365 / 7`, as a ratio kept in
  * numeric(20,6), from the mapping-maintained `Vault` row. The window is the one
  * ending at the latest accrual: a vault younger than the window has no value
  * (null), and an accrual older than the window means the share price did not
@@ -448,8 +452,10 @@ export function computeVaultApr(vault: RollupVault, nowSec: bigint): string | nu
   const windowSeconds = APR_WINDOW_DAYS * DAY_SECONDS;
   if (vault.deployedAt <= 0n || vault.lastRateAt < vault.deployedAt) return null;
   if (nowSec - vault.deployedAt < windowSeconds) return null;
-  if (vault.lastRateAt <= nowSec - windowSeconds) return '0.000000';
+  // A malformed rate is unknown, not a quiet window: validate before the
+  // stale-window conclusion can turn it into a fabricated 0.
   if (vault.startRate7d <= 0n || vault.lastRate <= 0n) return null;
+  if (vault.lastRateAt <= nowSec - windowSeconds) return '0.000000';
   const change = vault.lastRate - vault.startRate7d;
   if (change === 0n) return '0.000000';
   // One exact division; truncation only at the final representable digit.
@@ -561,7 +567,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
         // the shared pacer (same accounting as the verse_totals writes below).
         const changed = result.rowCount ?? 0;
         upsertedBuckets += changed;
-        if (changed > 0) await pacer.pace(changed);
+        if (changed > 0) await pacer.pace(changed, deps.signal);
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
@@ -709,7 +715,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
         );
         if ((result.rowCount ?? 0) > 0) {
           writtenVerses.add(key);
-          await pacer.pace(result.rowCount ?? 0);
+          await pacer.pace(result.rowCount ?? 0, deps.signal);
         } else {
           // Equal values (idempotent replay) or the verse_totals row is missing;
           // the caller tells the two apart with one conditional dirty probe.
@@ -745,8 +751,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
 
   /**
    * Hand verse ids whose verse_totals row is missing to the structure lane
-   * (spec §8.3's cross-lane repair channel: the rollup lane cannot insert the
-   * row itself — `raise_asset` is first-seen data it does not know). Rows that
+   * (the cross-lane repair channel: the rollup lane cannot insert the row
+   * itself — `raise_asset` is first-seen data it does not know). Rows that
    * exist are skipped here, so an idempotent replay never queues noise.
    */
   async function enqueueMissingVerseRows(
@@ -806,6 +812,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     let pageSettled = true;
     let rewindWatermark: bigint | null = null;
     let headTimestamp: bigint | null = null;
+    let changedPages = 0;
+    let lastProcessedRateAt: bigint | null = null;
     try {
       while (true) {
         deps.signal?.throwIfAborted();
@@ -841,6 +849,23 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
               rewindWatermark = candidate;
             }
           }
+        }
+        changedPages += 1;
+        for (const row of page.rows) {
+          if (lastProcessedRateAt === null || row.lastRateAt > lastProcessedRateAt) {
+            lastProcessedRateAt = row.lastRateAt;
+          }
+        }
+        if (changedPages >= CHANGED_PAGES_PER_ROUND) {
+          // No page cursor is persisted for the changed feed. Move the
+          // watermark to the last processed vault; the next round's overlap
+          // re-reads from there, so the work advances without a long round.
+          if (lastProcessedRateAt !== null) headTimestamp = lastProcessedRateAt;
+          log.warn(
+            { chainId, pages: changedPages, throughRateAt: lastProcessedRateAt?.toString() ?? null },
+            'rollup changed-vault page budget reached; continuing next round',
+          );
+          break;
         }
         if (page.rows.length < GRAPH_PAGE_MAX) break;
         const cursor = page.rows[page.rows.length - 1]!.id;
@@ -914,7 +939,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     }
     if (!incrementalOk || !pageSettled) chainFailed = true;
 
-    // Backlog: vaults that predate the watermark, in bounded pages. The first
+    // Backlog: vaults older than the watermark, in bounded pages. The first
     // sweep runs with a larger budget so a cold start is not a 20-round ramp; a
     // completed sweep keeps its completion time while the weekly re-sweep runs,
     // so the decay gate never goes dark just because a re-sweep is in flight.
@@ -922,8 +947,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       let sweepCursor = state.sweepCursor;
       const sweptAt = state.sweptAt;
       const sweptHead = state.sweptHead;
-      // A NULL swept_head (pre-migration row or a sweep that saw no head)
-      // forces a fresh sweep: the decay gate has no source-freshness proof yet.
+      // A NULL swept_head (no recorded head) forces a fresh sweep: the decay
+      // gate has no source-freshness proof yet.
       if (
         sweepCursor === null &&
         (sweptAt === null || sweptHead === null || now - sweptAt >= sweepIntervalSeconds)
@@ -1088,7 +1113,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
         aprTouched.add(row.verse_id);
         writtenVerses.add(row.verse_id);
       }
-      if (decayed.rows.length > 0) await pacer.pace(decayed.rows.length);
+      if (decayed.rows.length > 0) await pacer.pace(decayed.rows.length, deps.signal);
       if (decayed.rows.length < decayBatchRows) break;
     }
   } catch (error) {
@@ -1096,7 +1121,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     log.error({ error: errorMessage(error) }, 'rollup lane APR decay failed');
   }
 
-  // --- 4. Recompute + commit, THEN prune (spec §8.1 order is load-bearing). --
+  // --- 4. Recompute + commit, THEN prune (the order is load-bearing). -------
   const sortedCandidates = [...candidateIds].map((id) => BigInt(id)).sort(byBigint);
   for (const verseId of sortedCandidates) {
     deps.signal?.throwIfAborted();
@@ -1113,7 +1138,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       );
       if ((result.rowCount ?? 0) > 0) {
         writtenVerses.add(key);
-        await pacer.pace(result.rowCount ?? 0);
+        await pacer.pace(result.rowCount ?? 0, deps.signal);
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb

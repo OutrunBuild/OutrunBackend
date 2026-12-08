@@ -1,13 +1,13 @@
 // Price lane: the 10-minute writer of the two per-chain market columns
 // (local_market_value_uasset, chain_market_cap_uasset on verse_metrics) and the
 // verse total (market_cap_uasset, one row in verse_totals).
-// Candidate set per round (spec §8.2): verses with a VerseHourData bucket in
-// the rolling 1-hour window ∪ dirty(price) — swaps never trigger per-event.
+// Candidate set per round: verses with a VerseHourData bucket in the rolling
+// 1-hour window ∪ dirty(price) — swaps never trigger per-event.
 // The write unit is the verse: one UPDATE writes every landed chain's two
 // verse_metrics columns (a chain whose read failed gets NULL), then one INSERT
-// writes the single verse_totals row. Single-writer discipline (spec §8.3)
-// keeps this lane off every column it does not own.
-// Null propagation (口径裁定 F-007): a chain whose price/supply/stage cannot be
+// writes the single verse_totals row. Single-writer discipline keeps this lane
+// off every column it does not own.
+// Null propagation: a chain whose price/supply/stage cannot be
 // resolved contributes nothing; the published total is the readable chains'
 // sum — a partial sum, not a whole-verse null. Every read failure here is
 // treated as transient (subgraph indexing lag, one chain's Graph outage, a
@@ -21,7 +21,7 @@ import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
 import { chunked as chunkedBy } from '../chunk.ts';
-import { queryWithRetry as query, readDatabaseNow } from '../db.ts';
+import { queryWithRetry as query, readDatabaseNowPrecise } from '../db.ts';
 import { createSharedWritePacer, type Pacer } from '../pacing.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
 import { GRAPH_PAGE_MAX, GraphError, executeRaw } from '../ingest/graph.ts';
@@ -39,14 +39,14 @@ import {
 } from '../metrics/derive.ts';
 import { raiseAssetAddress } from '../metrics/treasury-assets.ts';
 
-/** Spec §8.2: rolling activity window that defines the candidate set. */
+/** Rolling activity window that defines the candidate set. */
 export const PRICE_WINDOW_SECONDS = 3600n;
 
 const PRICE_BATCH_ROWS = 500;
 /**
- * Rows per dirty take. A batch size, not the round's work cap: spec §8.2
- * bounds a round by the write rate, so the lane keeps taking batches until
- * the queue drains or its drain budget is spent.
+ * Rows per dirty take. A batch size, not the round's work cap: the round is
+ * bounded by the write rate, so the lane keeps taking batches until the queue
+ * drains or its drain budget is spent.
  */
 const DIRTY_BATCH_ROWS = 500;
 
@@ -54,7 +54,7 @@ const DIRTY_BATCH_ROWS = 500;
 // (Memeverse src/common/token/OutrunERC20Init.sol, not overridden by Memecoin).
 // The uAsset side is NOT hardcoded: a 6-decimal whitelist entry would make a
 // hardcoded 18 produce a 1e12-wrong market cap silently, so its decimals are
-// read from config/chains.json (spec §3.2).
+// read from config/chains.json.
 const MEMECOIN_DECIMALS = 18;
 
 // ---------------------------------------------------------------------------
@@ -204,7 +204,7 @@ export type PriceLaneDeps = {
   reader: PriceGraphReader;
   dirty: DirtyStore;
   logger?: Logger;
-  /** Rows per second cap (spec §8.2); defaults to config.writeRate. */
+  /** Rows per second cap; defaults to config.writeRate. */
   writeRate?: number;
   /** Override the 500-verse DB read batch (tests). */
   batchSize?: number;
@@ -225,9 +225,9 @@ export type PriceLaneDeps = {
 /**
  * Candidate verses processed and written across this round's batches, plus the
  * verses kept at their stored value because no chain was readable at all
- * (`staleKept` — the stored columns are kept untouched; see the write site for
- * the 口径 note). A verse can be counted once per batch it appears in; the
- * worker only logs these counters.
+ * (`staleKept` — the stored columns are kept untouched; the write site states
+ * the rule). A verse can be counted once per batch it appears in; the worker
+ * only logs these counters.
  */
 export type PriceLaneResult = { scanned: number; written: number; staleKept: number };
 
@@ -239,8 +239,8 @@ type VerseChainRow = {
   raise_asset: string | null;
   genesis_raised: string;
   leverage_interest: string;
-  /** Borrowed principal behind the leveraged leg; NULL only on a row that predates
-   *  migration 009 and has not been re-read yet (resolved by storedLeverageDebt). */
+  /** Borrowed principal behind the leveraged leg; NULL means the value is unknown
+   *  and is resolved by storedLeverageDebt. */
   leverage_debt: string | null;
   preorder_raised: string;
   local_supply: string | null;
@@ -276,17 +276,22 @@ function memecoinOrderOf(pool: PricePool, raiseAsset: string): MemecoinTokenOrde
 }
 
 /**
- * The uAsset's configured decimal scale. `raise_asset` is stored as the
- * whitelist symbol, so this is the same config entry the address resolver uses.
- * Missing entry = unknown scale (never a silent 18).
+ * The uAsset's configured decimal scale. `raise_asset` is normally the
+ * whitelist symbol; an address-shaped value is resolved through the same
+ * whitelist instead of treating the row as unpriceable. Missing entry = unknown
+ * scale (never a silent 18).
  */
 function uAssetDecimals(
   whitelist: Config['treasuryWhitelist'],
   chainId: number,
   raiseAsset: string,
 ): number | null {
-  const entry = whitelist[chainId]?.find((asset) => asset.symbol === raiseAsset);
-  return entry === undefined ? null : entry.decimals;
+  const entries = whitelist[chainId] ?? [];
+  const bySymbol = entries.find((asset) => asset.symbol === raiseAsset);
+  if (bySymbol !== undefined) return bySymbol.decimals;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(raiseAsset)) return null;
+  const address = raiseAsset.toLowerCase();
+  return entries.find((asset) => asset.address.toLowerCase() === address)?.decimals ?? null;
 }
 
 type VerseWriteRow = { chainId: number; localValue: string | null; chainCap: string | null };
@@ -312,7 +317,7 @@ type VerseWrite = {
 };
 
 /**
- * Per-chain contributions and the verse-level total are different rows now:
+ * Per-chain contributions and the verse-level total live in different rows:
  * local_market_value_uasset / chain_market_cap_uasset stay on verse_metrics,
  * while market_cap_uasset is one row in verse_totals. No verse-level value is
  * fanned out to N chain rows.
@@ -357,11 +362,10 @@ function buildVerseUpdate(write: VerseWrite): {
  * Recompute one verse from its stored rows plus the round's pool reads. The
  * landed set is the UNION of the verse rows' landed_chain_ids — later
  * landings carry the fresher list. A chain in that union without a row, or
- * whose pool/supply/stage read failed, contributes nothing: 口径裁定 F-007 —
- * a missing chain must never null the whole value; publish the readable
- * chains' sum. `raise_asset` is stored as the whitelist symbol; `uAssetOf`
- * resolves it back to the chain's uAsset address for the pool token-order
- * comparison.
+ * whose pool/supply/stage read failed, contributes nothing: a missing chain
+ * never nulls the whole value; the published value is the readable chains'
+ * sum. `raise_asset` is stored as the whitelist symbol; `uAssetOf` resolves it
+ * back to the chain's uAsset address for the pool token-order comparison.
  */
 function computeVerse(
   verseId: bigint,
@@ -542,7 +546,7 @@ async function runPriceBatch(
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       // A failed pool read prices those chains as missing this round — a
-      // legitimate null (spec §3.3: 主池价读不到), not a lane failure.
+      // legitimate null for the unreadable main-pool price, not a lane failure.
       log.warn(
         { chainId, error: errorMessage(error) },
         'price lane pool read failed; affected verses price as missing this round',
@@ -577,9 +581,9 @@ async function runPriceBatch(
           uAssetDecimals(deps.config.treasuryWhitelist, chainId, raiseAsset),
       );
       if (write.readableChains === 0) {
-        // 口径裁定 F-007: a verse with NO readable chain this round has no
-        // aggregate to publish — skip the write and keep every column (and
-        // updated_at) exactly as stored. A stored value survives the outage;
+        // A verse with NO readable chain this round has no aggregate to
+        // publish — skip the write and keep every column (and updated_at)
+        // exactly as stored. A stored value survives the outage;
         // a first-read verse enters the ranking on its first readable round.
         // Writing the 0n empty sum would pass a locked verse off as a refund
         // verse at 0.
@@ -602,9 +606,9 @@ async function runPriceBatch(
         const metrics = await query(deps.pool, sql, params);
         const verseTotal =
           totals === null ? null : await query(deps.pool, totals.sql, totals.params);
-        // The shared pacer bills row versions, not verses (spec §12 counts the totals
-        // row too): every chain row the UPDATE touched plus the verse-level upsert.
-        await pacer.pace((metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0));
+        // The shared pacer bills row versions, not verses (the totals row
+        // counts too): every chain row the UPDATE touched plus the verse-level upsert.
+        await pacer.pace((metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0), deps.signal);
         written += 1;
       }
       outcomes.set(verseIdStr, null);
@@ -621,9 +625,9 @@ async function runPriceBatch(
 
 /**
  * One price-lane round: the rolling 1-hour activity buckets per chain plus
- * dirty(price), processed in batches. Spec §8.2 bounds a round by the write
- * rate, not by a fixed row count: with a drain budget the lane keeps taking
- * dirty batches until the queue drains (a short batch) or the budget is spent.
+ * dirty(price), processed in batches. The round is bounded by the write rate,
+ * not by a fixed row count: with a drain budget the lane keeps taking dirty
+ * batches until the queue drains (a short batch) or the budget is spent.
  * Without one (the /recompute request path) it takes exactly one batch.
  *
  * Each batch settles its dirty rows from that batch's outcomes before the next
@@ -670,7 +674,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
     const dirtyRows = taken.filter((row) => !attempted.has(dirtyRefKey(row)));
     // The batch's reads start after this DB-clock stamp; a row invalidated
     // while they are in flight gets a newer stamp and survives the clear.
-    const settledAt = dirtyRows.length > 0 ? await readDatabaseNow(deps.pool) : null;
+    const settledAt = dirtyRows.length > 0 ? await readDatabaseNowPrecise(deps.pool) : null;
     const candidates = new Map<string, bigint>();
     if (firstBatch) {
       for (const [key, verseId] of windowCandidates) candidates.set(key, verseId);

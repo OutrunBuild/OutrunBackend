@@ -1,5 +1,4 @@
-// USD snapshot contract (Task 11b). The price table is the site's 口径
-// (OutrunDapp lib/data/onchain-source.ts:1869-1888): UUSD par, UETH off the
+// USD snapshot contract. The price table: UUSD par, UETH off the
 // Ethereum Sepolia native/USD Chainlink feed, UBNB unpriced on this chain set.
 // Prices are 8-decimal BigInt so they feed treasury-assets directly.
 //

@@ -263,7 +263,7 @@ describe('runtime governor reader', () => {
 
     const startedAt = Date.now();
     await expect(reader.resolveGovernor(CHAIN_A, 1n)).rejects.toThrow(
-      /governor read for chain \d+ failed/,
+      /governor read for chain \d+ timed out/,
     );
     // The deadline, not the runner's 5 s test timeout, must bound the wait.
     expect(Date.now() - startedAt).toBeLessThan(1_000);
@@ -320,7 +320,7 @@ describe('runtime lane options', () => {
   });
 });
 
-describe('database pool timeouts (spec §3.5)', () => {
+describe('database pool timeouts', () => {
   it('pins statement_timeout and connectionTimeoutMillis on every pool', async () => {
     const pool = createDatabasePool('postgres:///unused?host=/var/run/postgresql', 4);
     try {

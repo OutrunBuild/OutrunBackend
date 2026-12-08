@@ -1,6 +1,6 @@
-// Backfill gate (spec §8.1: `backfill_done` is the auto-mode gate, §16 startup
-// order): the site reads the derived tables only when every configured chain has
-// finished its historical load. Two persisted facts define that state:
+// Backfill gate: `backfill_done` is the auto-mode gate — the site reads the
+// derived tables only when every configured chain has finished its backfill.
+// Two persisted facts define that state:
 //   1. the walk reached its end — recorded inside `backfill_cursor.finished` by
 //      the process that observed the iterator return done (the CLI);
 //   2. no retryable `dirty(treasury)` row remains for the chain — the worker's
@@ -15,14 +15,14 @@ import { DIRTY_MAX_ATTEMPTS } from './dirty.ts';
 export type PendingTreasuryRetries = {
   /** Rows the lanes will still take on their own (`attempts < cap`). */
   retryable: number;
-  /** Rows at the cap: health reports them; they do not pin the gate (spec §8.1). */
+  /** Rows at the cap: health reports them; they do not pin the gate. */
   exhausted: number;
 };
 
 /**
  * `opened` is a transition (this call flipped the flag), `already-open` means
- * the facts hold and a previous call had already opened it, `blocked` means a
- * persisted fact is missing. Callers log only on `opened`.
+ * the flag is already set, `blocked` means a persisted fact is missing. Callers
+ * log only on `opened`.
  */
 export type BackfillGateOutcome = 'opened' | 'already-open' | 'blocked';
 
@@ -70,17 +70,8 @@ async function readBackfillGateState(pool: Pool, chainId: number): Promise<Backf
 }
 
 /**
- * True only when the backfill walk recorded its own end. A cursor alone is not
- * proof: a `--limit` run or a crash leaves one mid-walk, and the gate must not
- * read that as "history loaded".
- */
-export async function isBackfillWalkFinished(pool: Pool, chainId: number): Promise<boolean> {
-  return (await readBackfillGateState(pool, chainId)).finished;
-}
-
-/**
  * Re-derive `sync_state.backfill_done` from persisted state. An open gate is
- * terminal — it records that a chain's history was loaded once, not that it is
+ * terminal — it records that a chain's backfill completed once, not that it is
  * fresh — so the function returns early on it, and a steady-state tick costs
  * one read and no write. With the gate still closed, a retryable dirty row
  * blocks the transition.

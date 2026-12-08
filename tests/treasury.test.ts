@@ -6,7 +6,7 @@
 //      zero calls.
 //   2. syncBalances (event / first row) is the only balance reader: exactly ONE
 //      multicall per verse, covering only that chain's whitelist subset.
-// The whitelist is the 7-asset universe with a per-chain subset (spec §3.2):
+// The whitelist is the 7-asset universe with a per-chain subset:
 // an asset absent from a chain is not a zero-balance pseudo-entry.
 // Money-path numerics round-trip as strings -> BigInt; nothing here touches Number.
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,7 @@ const CHAIN_A = 84532;
 const CHAIN_B = 421614;
 const CHAIN_C = 11155111;
 
-// UAsset addresses copied verbatim from OutrunDapp deployments/*.json.
+// UAsset addresses match the testnet deployment.
 const UUSD = '0x2f5aEebaD7A7273d48fC1418bFDf61a3B0966D44';
 const UETH = '0x111644088892a3475920f34197413DF4e5330571';
 const UBNB = '0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C';
@@ -303,6 +303,7 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -555,6 +556,88 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
       expect(row?.treasury_assets).toEqual({ UUSD: (7n * 10n ** 18n).toString() });
       expect(row?.treasury_usd).toBe('7.000000');
     } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('does not let a revaluation overwrite a snapshot read after the pass started', async () => {
+    // The pass values the assets it read in its statement snapshot. A balance
+    // sync whose read started later (treasury_as_of in the future here, standing
+    // in for a concurrent commit) is newer and must win even when its stored USD
+    // is far from this pass's valuation.
+    const world = setupWorld({});
+    try {
+      await seedRow(pool, {
+        verseId: 70n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UUSD: (100n * 10n ** 18n).toString() },
+      });
+      await pool.query(
+        `UPDATE verse_totals
+         SET treasury_usd = 1,
+             treasury_as_of = now() + interval '1 hour'
+         WHERE verse_id = '70'::numeric`,
+      );
+
+      const result = await world.lane.refreshValuation();
+
+      expect(result.written).toBe(0);
+      expect((await treasuryRow(pool, 70n))?.treasury_usd).toBe('1.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('does not pair a concurrent newer asset snapshot with the pass older valuation', async () => {
+    const world = setupWorld({});
+    const writer = await pool.connect();
+    try {
+      await seedRow(pool, {
+        verseId: 71n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UUSD: (100n * 10n ** 18n).toString() },
+      });
+      await pool.query(
+        `UPDATE verse_totals SET treasury_usd = 1, treasury_as_of = NULL
+         WHERE verse_id = '71'::numeric`,
+      );
+
+      // A balance read that started before the pass but commits while its
+      // statement is running: the pass snapshot still sees the old assets.
+      await writer.query('BEGIN');
+      await writer.query(
+        `UPDATE verse_totals
+         SET treasury_assets = '{"UUSD":"200000000000000000000"}'::jsonb,
+             treasury_usd = 1,
+             treasury_as_of = now() - interval '1 hour'
+         WHERE verse_id = '71'::numeric`,
+      );
+      const pending = world.lane.refreshValuation();
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const { rows } = await pool.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE wait_event_type = 'Lock' AND query LIKE '%window_page%' LIMIT 1`,
+        );
+        if (rows.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await writer.query('COMMIT');
+
+      const result = await pending;
+      expect(result.written).toBe(0);
+      const row = await treasuryRow(pool, 71n);
+      expect(row?.treasury_assets).toEqual({ UUSD: (200n * 10n ** 18n).toString() });
+      expect(row?.treasury_usd).toBe('1.000000');
+    } finally {
+      await writer.query('ROLLBACK').catch(() => {});
+      writer.release();
       await world.pool.end();
     }
   });
@@ -815,6 +898,10 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
       async query(text: string, params: unknown[] = []) {
         recorded.push({ text, params });
         if (text.includes('service_heartbeat')) return { rows: [], rowCount: 0 };
+        if (text.includes('SELECT now() AS now')) return { rows: [{ now: new Date() }], rowCount: 1 };
+        if (text.includes('to_char(now()')) {
+          return { rows: [{ now: new Date().toISOString() }], rowCount: 1 };
+        }
         if (text.includes('count(*)::text AS rows FROM verse_totals')) {
           return { rows: [{ rows: '3' }], rowCount: 1 };
         }
@@ -922,10 +1009,10 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
   });
 
   it('truncates fractional micros per asset exactly like treasuryUsdMicros', async () => {
-    // USDC has 6 decimals; priced by the native feed at $1.50, 3 base units
+    // A 6-decimal UETH entry; priced by the native feed at $1.50, 3 base units
     // are 4.5 micro-USD. BigInt division truncates to 4; numeric division in
     // SQL must do the same (rounding would write 5).
-    const fractional = buildWhitelist(CHAIN_A, [{ ...USDC_ENTRY, priceFamily: 'native' }]);
+    const fractional = buildWhitelist(CHAIN_A, [{ ...UETH_ENTRY, decimals: 6 }]);
     const chainWhitelist = { [CHAIN_A]: fractional };
     const prices: TreasuryPriceSnapshot = {
       [CHAIN_A]: { ETH: 150_000_000n, BNB: null },
@@ -936,7 +1023,7 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
         verseId: 69n,
         chainId: CHAIN_A,
         landed: [CHAIN_A],
-        assets: { USDC: '3' },
+        assets: { UETH: '3' },
       });
       const result = await world.lane.refreshValuation();
       expect(result).toMatchObject({ candidates: 1, written: 1 });
@@ -944,7 +1031,7 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
       const expected = formatUsdMicros(
         treasuryUsdMicros(
           fractional,
-          new Map([['USDC', 3n]]),
+          new Map([['UETH', 3n]]),
           createTreasuryPriceResolver([CHAIN_A], chainWhitelist, prices),
         ).usdMicros,
       );
@@ -1773,6 +1860,12 @@ describe('config/chains.json treasury whitelist validation', () => {
   it('rejects an unknown priceFamily', () => {
     expect(() =>
       parseChainsConfig(chainsDocument([{ ...UUSD_ENTRY, priceFamily: 'usd' }])),
+    ).toThrow(ConfigError);
+  });
+
+  it('rejects a family that would substitute another asset feed', () => {
+    expect(() =>
+      parseChainsConfig(chainsDocument([{ ...UBNB_ENTRY, priceFamily: 'native' }])),
     ).toThrow(ConfigError);
   });
 

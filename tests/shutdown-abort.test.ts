@@ -156,6 +156,7 @@ beforeAll(async () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   }
@@ -195,7 +196,7 @@ describe('subgraph readers under a shutdown abort', () => {
     const quick = configPointingAt(`http://127.0.0.1:${address.port}/graphql`, 200);
     const request = executeRaw(quick, chainId, '{ verses { id } }', {});
     await expect(request).rejects.toThrow(GraphError);
-    await expect(request).rejects.toThrow(/aborted due to timeout/);
+    await expect(request).rejects.toThrow(/timed out after 200ms/);
   });
 
   it('fetchChangedVerses stops the walk at the abort', async () => {

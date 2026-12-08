@@ -1,4 +1,4 @@
-// health contract (spec §8, §14, §15): one machine-readable JSON snapshot ops
+// health contract: one machine-readable JSON snapshot ops
 // and the site read. It reports the per-chain watermark, heartbeat age, the
 // chains that are lagging, sort keys whose null ratio exceeds 5%, the tally of
 // unpriced treasury assets the treasury lane counted, and the worker's
@@ -18,6 +18,7 @@ import {
   TREASURY_EVENTS_LANE_ID,
   TREASURY_LANE_ID,
   WORKER_HEARTBEAT_ID,
+  WORKER_START_ID,
   health,
   recordIndexerReadiness,
   recordTreasurySummary,
@@ -43,7 +44,7 @@ async function insertMarketRows(
      FROM generate_series(1, $3::int) AS g`,
     [chainId * 1000, chainId, count],
   );
-  // market_cap is verse-level now: one totals row per verse.
+  // market_cap is verse-level: one totals row per verse.
   await pool.query(
     `INSERT INTO verse_totals (verse_id, raise_asset, market_cap_uasset)
      SELECT (g + $1::int)::numeric, 'UUSD',
@@ -72,6 +73,7 @@ describe.skipIf(!databaseUrl)('health report', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -146,8 +148,8 @@ describe.skipIf(!databaseUrl)('health report', () => {
       nulls: 3,
     });
     expect(over[0]?.nullRatio).toBeCloseTo(0.075, 10);
-    // Since 008 size_uasset is nullable (never-computed = NULL per the F-007
-    // fallback 口径): rows without a computed size report like any other gap.
+    // size_uasset is nullable (never-computed = NULL): rows without a computed
+    // size report like any other gap.
     const size = report.verseSortKeyNullRatios.find((row) => row.column === 'size_uasset');
     expect(size).toMatchObject({ column: 'size_uasset', rows: 40, nulls: 40 });
     expect(size?.nullRatio).toBeCloseTo(1, 10);
@@ -517,6 +519,24 @@ describe.skipIf(!databaseUrl)('health report', () => {
     expect(report.ok).toBe(false);
   });
 
+  it('surfaces a worker-note lane error when the lane has no own error', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, {
+      id: WORKER_HEARTBEAT_ID,
+      note: JSON.stringify({ ok: false, lanes: { treasury: 'valuation pass failed' } }),
+    });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'treasury')?.lastError).toBe(
+      'valuation pass failed',
+    );
+    expect(report.ok).toBe(false);
+  });
+
   it('flips ok when the treasury summary note is corrupt', async () => {
     await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
     await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
@@ -584,6 +604,26 @@ describe.skipIf(!databaseUrl)('health report', () => {
 
     expect(report.lanes.every((lane) => lane.beatAt === null && !lane.stale)).toBe(true);
     expect(report.ok).toBe(true);
+  });
+
+  it('marks a never-beaten lane stale once the process is past 2x its cadence', async () => {
+    await insertWatermark(pool, CHAIN_A, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_B, 1_700_000_000n);
+    await insertWatermark(pool, CHAIN_C, 1_700_000_000n);
+    await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
+    await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
+    await beatHeartbeat(pool, { id: WORKER_START_ID });
+    // Older than 2x the 5-minute structure cadence, so a structure lane that
+    // never wrote a beat is now a real liveness failure, not "not yet run".
+    await pool.query(
+      `UPDATE service_heartbeat SET beat_at = now() - interval '20 minutes' WHERE id = $1`,
+      [WORKER_START_ID],
+    );
+
+    const report = await health({ pool, config });
+
+    expect(report.lanes.find((lane) => lane.lane === 'structure')?.stale).toBe(true);
+    expect(report.ok).toBe(false);
   });
 });
 

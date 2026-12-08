@@ -1,4 +1,4 @@
-// Spec §13: RPC error details are redacted before logging — a transport error
+// RPC error details are redacted before logging — a transport error
 // surfaces the endpoint URL verbatim, and private RPC URLs carry the API key in
 // the path or query string. `redactUrl` keeps the host (useful for diagnosis)
 // and replaces credentials, key-like path segments and every query value.

@@ -1,8 +1,7 @@
-// Backfill contract (spec §8.1 backfill row, §8.3 version guard, §16 order,
-// §15 treasury cost): a resumable historical load that
+// Backfill contract: a resumable load that
 //   1. walks from its OWN cursor (sync_state.backfill_cursor), not the live
 //      structure bookmark — the worker starts first and is already at head;
-//   2. resumes without duplicating rows and never lets an OLD snapshot
+//   2. resumes without duplicating rows and never lets a stale snapshot
 //      overwrite a row a live lane wrote later (the version is the DB clock
 //      read before the page arrives);
 //   3. never advances past a partially consumed page (a limit run cannot skip
@@ -26,10 +25,16 @@ import type { GraphReader, VersePage, VerseRow } from '../src/ingest/graph.ts';
 import type { StructureLanePorts } from '../src/lanes/structure.ts';
 import type { TreasuryBalanceReader, TreasuryGovernorReader } from '../src/lanes/treasury.ts';
 import type { TreasuryPriceSnapshot } from '../src/metrics/treasury-assets.ts';
+import { readFileSync } from 'node:fs';
 
 const CHAIN_A = 421614;
 const CHAIN_B = 84532;
-const UUSD = '0x2f5aEebaD7A7273d48fC1418bFDf61a3B0966D44';
+// Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
+const UUSD = (
+  JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
+    chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
+  }
+).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address;
 const GOVERNOR = '0x00000000000000000000000000000000000000e0' as Address;
 const E18 = 10n ** 18n;
 const silentLogger = pino({ enabled: false });
@@ -88,7 +93,10 @@ class FakeReader implements GraphReader {
     this.requests.push({ since, afterId });
     const matching = this.rows
       .filter(
-        (row) => row.chainId === chainId && row.lastActivityAt >= since && row.id > afterId,
+        (row) =>
+          row.chainId === chainId &&
+          (row.lastActivityAt > since ||
+            (row.lastActivityAt === since && row.id > afterId)),
       )
       .sort((a, b) =>
         a.lastActivityAt !== b.lastActivityAt
@@ -208,6 +216,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -255,12 +264,14 @@ describe.skipIf(!databaseUrl)('backfill', () => {
 
     const first = await backfill({ ...baseDeps(reader, treasury), limit: 4 });
     expect(first.chains).toHaveLength(1);
+    // --limit is a soft cap at page granularity: the run finishes the page it
+    // started (3 rows here) instead of stopping mid-page and losing progress.
     expect(first.chains[0]).toMatchObject({
       chainId: CHAIN_A,
-      scanned: 4,
-      written: 4,
+      scanned: 6,
+      written: 6,
       skipped: 0,
-      treasurySynced: 4,
+      treasurySynced: 6,
       treasuryFailed: 0,
       done: false,
     });
@@ -268,24 +279,30 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     const partial = await pool.query<{ chain: string; rows: string }>(
       `SELECT count(*)::text AS rows, count(DISTINCT chain_id)::text AS chain FROM verse_metrics`,
     );
-    expect(partial.rows[0]).toEqual({ rows: '4', chain: '1' });
+    expect(partial.rows[0]).toEqual({ rows: '6', chain: '1' });
     const state = await pool.query<{
       backfill_done: boolean;
       cursor_ts: string | null;
+      cursor_id: string | null;
+      cursor_id_ordered: boolean;
       walk_finished: boolean | null;
     }>(
       `SELECT backfill_done,
               backfill_cursor->>'lastActivityTs' AS cursor_ts,
+              backfill_cursor->>'lastId' AS cursor_id,
+              backfill_cursor->'idOrdered' = 'true'::jsonb AS cursor_id_ordered,
               backfill_cursor->'finished' = 'true'::jsonb AS walk_finished
        FROM sync_state WHERE chain_id = $1`,
       [CHAIN_A],
     );
-    // Page 1 was fully consumed (cursor at verse 3); page 2 was cut by --limit
-    // so it did not advance past verse 4's smaller-activity siblings. A cut walk
-    // must never record completion: the gate is keyed off that marker.
+    // The whole page was consumed, so the cursor advances to its last row and
+    // keeps the Graph id needed to resume inside a timestamp group. The
+    // idOrdered flag marks the id cursor as safe (the tie walk is id-ordered).
     expect(state.rows[0]).toEqual({
       backfill_done: false,
-      cursor_ts: (1_000_000n + 3_000n).toString(),
+      cursor_ts: (1_000_000n + 6_000n).toString(),
+      cursor_id: `${CHAIN_A}-6`,
+      cursor_id_ordered: true,
       walk_finished: false,
     });
 
@@ -309,24 +326,24 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(stored.rows[0]?.size).toBe(E18.toString());
     expect(stored.rows[0]?.treasury_assets).toEqual({ UUSD: (5n * E18).toString() });
     expect(stored.rows[0]?.treasury_usd).toBe('5.000000');
-    expect(treasury.multicalls).toBe(4);
+    expect(treasury.multicalls).toBe(6);
 
-    // The price lane is nudged for historical rows so market caps land later.
+    // The price lane is nudged for rows outside the live window so market caps land later.
     const dirty = await pool.query<{ rows: string }>(
       `SELECT count(*)::text AS rows FROM dirty WHERE lane = 'price' AND chain_id = $1`,
       [CHAIN_A],
     );
-    expect(dirty.rows[0]?.rows).toBe('4');
+    expect(dirty.rows[0]?.rows).toBe('6');
 
-    // Second run: resumes at the cursor (verse 3's activity), finishes the
-    // chain, and sets backfill_done. Rows 3..10 are replayed = idempotent.
+    // Second run: resumes after the stored Graph id (verse 6), finishes the
+    // chain, and sets backfill_done.
     const second = await backfill(baseDeps(reader, treasury));
     expect(second.chains[0]).toMatchObject({
       chainId: CHAIN_A,
-      scanned: 8, // verses 3..10
-      written: 8,
+      scanned: 4, // verses 7..10
+      written: 4,
       skipped: 0,
-      treasurySynced: 8,
+      treasurySynced: 4,
       done: true,
     });
 
@@ -348,6 +365,35 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(done.rows[0]?.backfill_done).toBe(true);
   });
 
+  it('restarts a cursor without the id-ordered flag at its timestamp group instead of trusting lastId', async () => {
+    const ts = 1_000_000n;
+    const rows = [1n, 2n, 3n, 4n].map((verseId) => verseRow(CHAIN_A, verseId, ts));
+    const reader = new FakeReader(rows, 10);
+    const treasury = createFakeTreasury(new Set(rows.map((row) => row.verseId.toString())));
+    // A cursor without the id-ordered flag has a valid-looking id but no proof
+    // that every smaller id in its group was visited.
+    await pool.query(
+      `INSERT INTO sync_state
+         (chain_id, backfill_done, last_activity_ts, scanned_through_ts,
+          scanned_through_block, updated_at, backfill_cursor)
+       VALUES ($1, false, 0, 0, 0, now(), $2::jsonb)`,
+      [
+        CHAIN_A,
+        JSON.stringify({
+          lastActivityTs: ts.toString(),
+          verseId: '2',
+          lastId: `${CHAIN_A}-2`,
+          finished: false,
+        }),
+      ],
+    );
+
+    const result = await backfill(baseDeps(reader, treasury));
+
+    expect(reader.requests[0]).toEqual({ since: ts, afterId: '' });
+    expect(result.chains[0]).toMatchObject({ scanned: 4, written: 4, done: true });
+  });
+
   it('bills the shared pacer per payload row version, not per verse', async () => {
     const rows = [1n, 2n, 3n].map((verseId) =>
       verseRow(CHAIN_A, verseId, 1_000_000n + verseId * 1_000n),
@@ -355,8 +401,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     const reader = new FakeReader(rows, 3);
     const treasury = createFakeTreasury(new Set(rows.map((row) => row.verseId.toString())));
     // 3 verses × (verse_metrics upsert + verse_totals upsert + the treasury snapshot row)
-    // = 9 row versions at 9 rows/s: the pacer must hold the run >= 1000ms. The old flat
-    // pace(1) per verse charged 3 rows and finished in ~330ms.
+    // = 9 row versions at 9 rows/s: the pacer must hold the run >= 1000ms.
     const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
     const result = await backfill({ ...baseDeps(reader, treasury), rate: 9 });
     const elapsed = performance.now() - startedAt;
@@ -391,7 +436,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
       [CHAIN_A],
     );
     expect(count.rows[0]?.rows).toBe('3');
-    // The live bookmark is untouched by the historical load.
+    // The live bookmark is untouched by the backfill.
     const live = await pool.query<{ last_activity_ts: string; cursor_ts: string | null }>(
       `SELECT last_activity_ts::text AS last_activity_ts,
               backfill_cursor->>'lastActivityTs' AS cursor_ts
@@ -404,10 +449,10 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     });
   });
 
-  it('does not advance the cursor on a partially consumed page, so --limit cannot skip rows', async () => {
+  it('advances only after a whole page, so a limit run cannot skip a lower-id row', async () => {
     // The reader orders by (lastActivityAt, id): v9 is the oldest activity, but
-    // writes are ordered by verse id. Advancing to the last written row's
-    // timestamp would silently drop v9.
+    // writes are ordered by verse id. The page is consumed whole, so advancing
+    // to its last row cannot drop v9.
     const rows = [
       verseRow(CHAIN_A, 9n, 1_000n),
       verseRow(CHAIN_A, 3n, 2_000n),
@@ -417,20 +462,28 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     const treasury = createFakeTreasury(new Set(['3', '5', '9']));
 
     const first = await backfill({ ...baseDeps(reader, treasury), limit: 1 });
-    expect(first.chains[0]).toMatchObject({ scanned: 1, written: 1, done: false });
-    const cursor = await pool.query<{ cursor_ts: string | null; finished: boolean | null }>(
+    expect(first.chains[0]).toMatchObject({ scanned: 3, written: 3, done: false });
+    const cursor = await pool.query<{
+      cursor_ts: string | null;
+      cursor_id: string | null;
+      finished: boolean | null;
+    }>(
       `SELECT backfill_cursor->>'lastActivityTs' AS cursor_ts,
+              backfill_cursor->>'lastId' AS cursor_id,
               backfill_cursor->'finished' = 'true'::jsonb AS finished
        FROM sync_state WHERE chain_id = $1`,
       [CHAIN_A],
     );
-    // The run records `finished: false` (the gate's marker), but must not
-    // advance the resumable position past a partially consumed page.
-    expect(cursor.rows[0]?.cursor_ts ?? null).toBeNull();
-    expect(cursor.rows[0]?.finished ?? false).toBe(false);
+    // The whole page is committed before the limit stops the run, and the
+    // cursor carries the page's Graph id for a mid-group resume.
+    expect(cursor.rows[0]).toEqual({
+      cursor_ts: '9000',
+      cursor_id: `${CHAIN_A}-5`,
+      finished: false,
+    });
 
     const second = await backfill(baseDeps(reader, treasury));
-    expect(second.chains[0]).toMatchObject({ scanned: 3, done: true });
+    expect(second.chains[0]).toMatchObject({ scanned: 0, done: true });
     const ids = await pool.query<{ verse_id: string }>(
       `SELECT verse_id::text AS verse_id FROM verse_metrics
        WHERE chain_id = $1 ORDER BY verse_id`,
@@ -525,7 +578,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     );
     // Simulate a live lane committing while the backfill's page is in flight.
     // It stamps the DB clock, which is strictly after the version captured
-    // before the fetch — the old page must lose.
+    // before the fetch — the earlier snapshot must lose.
     let fired = false;
     reader.onPage = async (index) => {
       if (index !== 0 || fired) return;
@@ -589,9 +642,10 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     // what lets the worker's drain open it without a second CLI run.
     expect(walk.rows[0]?.finished).toBe(true);
 
-    // The retry succeeds: the row is replayed from the cursor, the dirty entry
-    // is cleared, and only then does the gate open.
+    // The worker's dirty drain retries the queued verse; the walk itself is
+    // already complete, so a second backfill run only re-evaluates the gate.
     treasury.fail = false;
+    await pool.query(`DELETE FROM dirty WHERE chain_id = $1 AND lane = 'treasury'`, [CHAIN_A]);
     const second = await backfill(baseDeps(reader, treasury));
     expect(second.chains[0]).toMatchObject({ treasuryFailed: 0, done: true });
     const after = await pool.query<{ backfill_done: boolean }>(
@@ -624,7 +678,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
       [CHAIN_A],
     );
     expect(stored.rows[0]?.backfill_done).toBe(true);
-    // The parked row stays for health/reconcile; it just no longer blocks.
+    // The parked row stays for health/reconcile; it does not block the gate.
     const parked = await pool.query<{ attempts: number }>(
       `SELECT attempts FROM dirty WHERE chain_id = $1 AND verse_id = '999' AND lane = 'treasury'`,
       [CHAIN_A],
@@ -632,9 +686,10 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(parked.rows[0]?.attempts).toBe(5);
   });
 
-  it('does not revive a parked retry row when the backfill treasury read fails again', async () => {
-    // A failing re-read is not new evidence: the row keeps its place at the cap,
-    // so the gate is not re-pinned for another five worker rounds.
+  it('revives a parked retry row when a new backfill treasury read fails', async () => {
+    // A fresh backfill attempt is new evidence: the parked row is reset to
+    // attempts 0, so its retry (and this failure) keeps the gate closed until
+    // the worker drains it or the new run exhausts the cap again.
     await pool.query(
       `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
        VALUES ($1, '1', 'treasury', 5, now())`,
@@ -647,12 +702,17 @@ describe.skipIf(!databaseUrl)('backfill', () => {
 
     const result = await backfill(baseDeps(reader, treasury));
 
-    expect(result.chains[0]).toMatchObject({ treasuryFailed: 1, done: true });
+    expect(result.chains[0]).toMatchObject({ treasuryFailed: 1, done: false });
     const parked = await pool.query<{ attempts: number }>(
       `SELECT attempts FROM dirty WHERE chain_id = $1 AND verse_id = '1' AND lane = 'treasury'`,
       [CHAIN_A],
     );
-    expect(parked.rows[0]?.attempts).toBe(5);
+    expect(parked.rows[0]?.attempts).toBe(0);
+    const gate = await pool.query<{ backfill_done: boolean }>(
+      'SELECT backfill_done FROM sync_state WHERE chain_id = $1',
+      [CHAIN_A],
+    );
+    expect(gate.rows[0]?.backfill_done).toBe(false);
   });
 
   it('keeps a treasury retry invalidated while the balance read is in flight', async () => {
@@ -661,7 +721,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     const treasury = createFakeTreasury(new Set(['1']));
     const store = createDirtyStore(pool);
     // The governance feed enqueues this verse mid-read: the page snapshot
-    // predates it, so the settle must leave the row for the worker.
+    // is older than it, so the settle must leave the row for the worker.
     treasury.onRead = async () => {
       await store.enqueueOrReviveDirty?.([{ chainId: CHAIN_A, verseId: 1n, lane: 'treasury' }]);
     };
@@ -708,7 +768,7 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(cursor.rows[0]?.cleared).toBe(true);
   });
 
-  it('reads totalSupply for a historical row first seen at unlocked', async () => {
+  it('reads totalSupply for a row first seen at unlocked', async () => {
     const rows = [verseRow(CHAIN_A, 6n, 1_000_000n, { stage: 'unlocked' })];
     const reader = new FakeReader(rows, 10);
     const treasury = createFakeTreasury(new Set(['6']));
@@ -741,8 +801,8 @@ describe.skipIf(!databaseUrl)('backfill', () => {
   });
 
   it('marks omni incomplete when the one-off decimals() sample is not 18', async () => {
-    // Spec §3.2: the cross-chain leg sum assumes 18 decimals; a 6-decimal
-    // uAsset must not let a pre-existing complete aggregate survive backfill.
+    // The cross-chain leg sum assumes 18 decimals; a 6-decimal
+    // uAsset must not let an already-stored complete aggregate survive backfill.
     decimalsByAddress.set(UUSD.toLowerCase(), 6);
     const rows = [verseRow(CHAIN_A, 8n, 1_000_000n)];
     const reader = new FakeReader(rows, 10);

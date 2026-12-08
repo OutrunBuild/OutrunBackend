@@ -1,4 +1,4 @@
-// Worker main loop contract (spec §8.3):
+// Worker main loop contract:
 //   - startup self-check: an indexer that is not ready means ZERO metric writes
 //     (no verse_metrics/sync_state/dirty, no heartbeat), only the readiness
 //     record health reports;
@@ -6,7 +6,7 @@
 //   - a lane never stacks on itself: a tick during a running round is skipped
 //     and counted;
 //   - the heartbeat keeps beating while a lane is still working;
-//   - the recompute server is mounted with Task 10's exact dependency shape;
+//   - the recompute server is mounted with the worker's exact dependency shape;
 //   - the treasury lane gets its price snapshot injected (zero RPC revalue) and
 //     its unpriced tally reaches health.
 // The graph readiness probe is real HTTP against a fake indexer; the lanes run
@@ -309,6 +309,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -385,7 +386,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
   }
 
   /** One verse + a treasury retry, as a CLI run that closed the gate leaves them. */
-  async function seedLegacyTreasuryRetry(cursor: string): Promise<void> {
+  async function seedClosedGateRetry(cursor: string): Promise<void> {
     await pool.query(
       `INSERT INTO sync_state
          (chain_id, backfill_done, last_activity_ts, last_activity_verse,
@@ -464,7 +465,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       expect(worker.status().started).toBe(false);
       expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
       const beats = await pool.query<{ id: string }>('SELECT id FROM service_heartbeat ORDER BY id');
-      expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness']);
+      expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness', 'worker-start']);
     } finally {
       indexer.probeDelayMs = 0;
       await worker.stop();
@@ -489,7 +490,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
         expect(result.rows[0]?.rows).toBe('0');
       }
       const beats = await pool.query<{ id: string }>('SELECT id FROM service_heartbeat ORDER BY id');
-      expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness']);
+      expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness', 'worker-start']);
 
       const report = await health({ pool, config });
       expect(report.indexer.ready).toBe(false);
@@ -579,6 +580,78 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       await successor.stop();
     }
   });
+
+  it('releases the advisory lock only after the pool write barrier has drained', async () => {
+    // A dedicated pool: stop() ends it, while the shared `pool` stays open to
+    // observe the lock. Holding a client parks pool.end() inside the write
+    // barrier, so the lock assertion below runs while stop() is still parked.
+    const workerPool = new Pool({ connectionString: databaseUrl });
+    const held = await workerPool.connect();
+    let released = false;
+    const releaseHeld = (): void => {
+      if (!released) {
+        released = true;
+        held.release();
+      }
+    };
+    // The lock session records whether the unlock statement is issued before
+    // or after the pool's write barrier resolves; a non-awaited pool.end()
+    // would flip this false even with the calls in the right order.
+    const lockClient = new Client({ connectionString: databaseUrl });
+    let endResolved = false;
+    let unlockedAfterEnd = false;
+    const realLockQuery = lockClient.query.bind(lockClient) as (
+      text: string,
+      values?: unknown[],
+    ) => Promise<unknown>;
+    lockClient.query = ((text: string, values?: unknown[]) => {
+      if (text.includes('pg_advisory_unlock')) unlockedAfterEnd = endResolved;
+      return realLockQuery(text, values);
+    }) as Client['query'];
+    let endStarted = false;
+    const realEnd = workerPool.end.bind(workerPool) as () => Promise<void>;
+    workerPool.end = (() => {
+      endStarted = true;
+      return realEnd().then((value) => {
+        endResolved = true;
+        return value;
+      });
+    }) as Pool['end'];
+    const worker = startWorker(
+      baseDeps({ pool: workerPool, closePool: true, createLockClient: () => lockClient }),
+    );
+    try {
+      await worker.start();
+      const stopping = worker.stop();
+      await waitFor(() => endStarted, 5_000);
+      // pool.end() is now parked on `held`: until it resolves, statements
+      // already dispatched may still commit, so the advisory lock must still
+      // be ours. Releasing the lock before this barrier would let a successor
+      // write concurrently with them.
+      const holders = await pool.query(
+        `SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        [ADVISORY_LOCK_KEY],
+      );
+      expect(holders.rows).toHaveLength(1);
+      releaseHeld();
+      await stopping;
+      expect(unlockedAfterEnd).toBe(true);
+      const after = await pool.query(
+        `SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        [ADVISORY_LOCK_KEY],
+      );
+      expect(after.rows).toHaveLength(0);
+    } finally {
+      releaseHeld();
+      await worker.stop();
+      await workerPool.end().catch(() => {});
+      await lockClient.end().catch(() => {});
+    }
+  }, 15_000);
 
   it('keeps beating while a lane runs, never stacks rounds, and mounts the recompute server', async () => {
     const gate = createGate();
@@ -940,7 +1013,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
         );
         return row.rows[0]?.rows === '0';
       }, 20_000);
-      // 600 rows went through the lane, not the old single batch of 500.
+      // 600 rows went through the lane, more than one batch of 500.
       expect(multicalls).toBeGreaterThan(500);
     } finally {
       await worker.stop();
@@ -997,7 +1070,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
   it('opens the backfill gate when the drain clears the last retryable treasury row', async () => {
     // A CLI run finished the walk but exited with the gate closed (pending
     // retries); the cursor carries that fact so the drain can re-derive it.
-    await seedLegacyTreasuryRetry(
+    await seedClosedGateRetry(
       '{"lastActivityTs":"1000000","verseId":"1","finished":true}',
     );
     const worker = startWorker(
@@ -1022,8 +1095,8 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
 
   it('keeps the gate closed when the cursor carries no completion marker', async () => {
     // A --limit run leaves a mid-walk cursor: draining its retries must not
-    // open a gate whose history was never fully loaded.
-    await seedLegacyTreasuryRetry('{"lastActivityTs":"1000000","verseId":"1"}');
+    // open a gate whose backfill never completed.
+    await seedClosedGateRetry('{"lastActivityTs":"1000000","verseId":"1"}');
     const worker = startWorker(
       baseDeps({
         treasury: drainingTreasury(),
@@ -1199,7 +1272,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
     }
   });
 
-  it('leaves the reconcile lane as an empty slot (Task 16)', async () => {
+  it('leaves the reconcile lane as an empty slot', async () => {
     const worker = startWorker(baseDeps());
     try {
       await worker.start();

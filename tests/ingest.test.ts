@@ -126,7 +126,9 @@ function buildDataset(): FakeVerse[] {
   return rows;
 }
 
-/** The total order the endpoint promises: (lastActivityAt asc, id asc). */
+/** Deterministic order the fake endpoint returns: (lastActivityAt asc, id asc).
+ *  The reader must not require the activity page's tie order; it re-reads a
+ *  held-back timestamp group by id. */
 function byKeyset(a: FakeVerse, b: FakeVerse): number {
   const tsA = BigInt(a.lastActivityAt);
   const tsB = BigInt(b.lastActivityAt);
@@ -223,49 +225,69 @@ describe('createGraphReader / fetchChangedVerses', () => {
       expect(page.headBlock).toBe(424242n);
     }
 
-    // The page boundary lands inside the ts=333 tie group, so the tie drain
-    // finishes that group (2 rows) before the strict-activity page follows.
-    expect(pageLengths).toEqual([1000, 2, 498]);
-    // start page, one empty tie-group probe, then the strict-activity page
+    // The activity page ends inside the ts=333 tie group, so its trailing
+    // group is held back and drained in id order before the strict-activity
+    // page follows.
+    expect(pageLengths).toEqual([999, 3, 498]);
+    // start page, one id-ordered tie page, then the strict-activity page
     expect(graph.requests).toHaveLength(3);
     // exactly the dataset, in the endpoint's (lastActivityAt, id) order
     expect(collected).toEqual(sortedIds);
+  });
+
+  it('decodes a numeric _meta.block.number (GraphQL Int) into headBlock', async () => {
+    const one = dataset[0]!;
+    const numericMeta = await startFakeGraph((_variables, query) => ({
+      body: {
+        data: {
+          verses: [pickRequested(query, one)],
+          _meta: { block: { number: 4242 } },
+        },
+      },
+    }));
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(numericMeta.url)));
+      const page = await reader.fetchVersesByIds(421614, [BigInt(one.verseId)]);
+      expect(page.headBlock).toBe(4242n);
+    } finally {
+      await numericMeta.close();
+    }
   });
 
   it('sends the start/tie/after filter shapes and advances both cursor components', async () => {
     graph.requests.length = 0;
     const reader = createGraphReader(loadConfig(envPointingAt(graph.url)));
 
-    const pages = [];
-    for await (const page of reader.fetchChangedVerses(421614, 0n, '')) {
-      pages.push(page);
+    for await (const _page of reader.fetchChangedVerses(421614, 0n, '')) {
+      // drain
     }
 
     const [first, tie, after] = graph.requests;
     expect(first?.variables).toEqual({ since: '0', first: 1000 });
     for (const request of graph.requests) {
       expect(request.query).toContain('first: $first');
-      expect(request.query).toContain('orderBy: lastActivityAt');
       expect(request.query).toContain('orderDirection: asc');
       expect(request.query).toContain('_meta');
       expect(request.query).toContain('block');
       expect(request.query).toContain('number');
     }
-    // The first page drains its last timestamp group by id, then the walk
-    // advances with lastActivityAt_gt (no id filter).
-    const pageOneLast = pages[0]!.verses[pages[0]!.verses.length - 1]!;
+    expect(first?.query).toContain('orderBy: lastActivityAt');
+    expect(after?.query).toContain('orderBy: lastActivityAt');
+    // The held-back timestamp group is drained in id order from its beginning;
+    // only that order makes the id cursor safe under arbitrary tie ordering.
+    const lastGroupTs = dataset[999]!.lastActivityAt; // the page's trailing group
     expect(tie?.query).toContain('lastActivityAt_gte: $ts');
     expect(tie?.query).toContain('lastActivityAt_lte: $ts');
-    expect(tie?.query).toContain('id_gt: $afterId');
+    expect(tie?.query).not.toContain('id_gt');
+    expect(tie?.query).toContain('orderBy: id');
     expect(tie?.variables).toEqual({
-      ts: pageOneLast.lastActivityAt.toString(),
-      afterId: pageOneLast.id,
+      ts: lastGroupTs,
       first: 1000,
     });
     expect(after?.query).toContain('lastActivityAt_gt: $afterTs');
     expect(after?.query).not.toContain('id_gt');
     expect(after?.variables).toEqual({
-      afterTs: pageOneLast.lastActivityAt.toString(),
+      afterTs: lastGroupTs,
       first: 1000,
     });
   });
@@ -287,14 +309,83 @@ describe('createGraphReader / fetchChangedVerses', () => {
         collected.push(...page.verses.map((row) => row.id));
       }
       expect(collected).toEqual(['421614-10', '421614-9', '421614-1', '421614-2']);
-      // The tie cursor never advances past an id the walk has not visited.
+      // Every tie group starts from an empty id cursor (safe: it re-reads the
+      // group from the beginning), then advances by the last visited id.
       const tieRequests = straddle.requests.filter((request) => request.variables.ts !== undefined);
       expect(tieRequests.map((request) => request.variables.afterId)).toEqual([
+        undefined,
         '421614-9',
+        undefined,
         '421614-2',
       ]);
     } finally {
       await straddle.close();
+    }
+  });
+
+  it('rejects a tie page that is not id-ordered instead of skipping a smaller id', async () => {
+    const rows: FakeVerse[] = [
+      { ...buildDataset()[0]!, id: '421614-10', verseId: '10', lastActivityAt: '100' },
+      { ...buildDataset()[0]!, id: '421614-9', verseId: '9', lastActivityAt: '100' },
+    ];
+    const unordered = await startFakeGraph((variables, query) => ({
+      body: {
+        data: {
+          verses: (variables.ts === undefined ? rows : [...rows].reverse()).map((row) =>
+            pickRequested(query, row),
+          ),
+          _meta: { block: { number: '1' } },
+        },
+      },
+    }));
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(unordered.url)));
+      await expect(
+        (async () => {
+          for await (const _page of reader.fetchChangedVerses(421614, 0n, '', 2)) {
+            // drain
+          }
+        })(),
+      ).rejects.toThrow(/not id-ordered/);
+    } finally {
+      await unordered.close();
+    }
+  });
+
+  it('rejects a tie page that mixes timestamp groups', async () => {
+    const base = buildDataset()[0]!;
+    const start = [
+      { ...base, id: '421614-1', verseId: '1', lastActivityAt: '100' },
+      { ...base, id: '421614-2', verseId: '2', lastActivityAt: '100' },
+    ];
+    const mixed = [
+      // A later group leaked into the head of the tie page; the last row still
+      // matches the cursor group, so only a per-row check catches it. Yielding
+      // it here and again from the after-walk would duplicate rows.
+      { ...base, id: '421614-3', verseId: '3', lastActivityAt: '101' },
+      { ...base, id: '421614-4', verseId: '4', lastActivityAt: '100' },
+    ];
+    const graph = await startFakeGraph((variables, query) => ({
+      body: {
+        data: {
+          verses: (variables.ts === undefined ? start : mixed).map((row) =>
+            pickRequested(query, row),
+          ),
+          _meta: { block: { number: '1' } },
+        },
+      },
+    }));
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(graph.url)));
+      await expect(
+        (async () => {
+          for await (const _page of reader.fetchChangedVerses(421614, 0n, '', 2)) {
+            // drain
+          }
+        })(),
+      ).rejects.toThrow(/timestamp group/);
+    } finally {
+      await graph.close();
     }
   });
 
@@ -368,9 +459,28 @@ describe('createGraphReader / fetchChangedVerses', () => {
     // A hostile port that ignores the cursor would loop forever; the reader
     // must detect a non-advancing keyset and throw.
     const frozen = keysetPage(dataset, { since: '0', afterId: '', first: 1000 });
-    graph.setHandler((_variables, query) => ({
+    const tieTs = dataset[999]!.lastActivityAt;
+    // The held-back group re-read in id order: a full, id-ordered page the
+    // hostile port returns unchanged for every tie request. The start page
+    // above is activity-ordered and would fail the id-order guard instead,
+    // so this fixture is what actually exercises the non-advancing cursor.
+    // `orderBy: id` is lexicographic on the "{chainId}-{verseId}" string.
+    const repeated = Array.from({ length: 1000 }, (_, index) => String(index + 1))
+      .sort()
+      .map((verseId) => ({
+        ...dataset[0]!,
+        id: `421614-${verseId}`,
+        verseId,
+        lastActivityAt: tieTs,
+      }));
+    graph.setHandler((variables, query) => ({
       body: {
-        data: { verses: frozen.map((row) => pickRequested(query, row)), _meta: { block: { number: '1' } } },
+        data: {
+          verses: (variables.ts === undefined ? frozen : repeated).map((row) =>
+            pickRequested(query, row),
+          ),
+          _meta: { block: { number: '1' } },
+        },
       },
     }));
     try {
@@ -383,7 +493,39 @@ describe('createGraphReader / fetchChangedVerses', () => {
           }
         })(),
       ).rejects.toThrow(GraphError);
-      expect(pages).toEqual([1000]); // exactly one bogus page yielded, then the guard fired
+      // The legitimate prefix before the held-back group is yielded first,
+      // then the id-ordered tie page; the repeated page cannot advance the
+      // cursor and the guard fires before it is yielded again.
+      expect(pages).toEqual([999, 1000]);
+    } finally {
+      graph.setHandler(keysetHandler(dataset));
+    }
+  });
+
+  it('fails instead of dropping a held timestamp group when the tie-open page is empty', async () => {
+    const startPage = keysetPage(dataset, { since: '0', afterId: '', first: 1000 });
+    graph.setHandler((variables, query) => {
+      if (variables.ts !== undefined) {
+        return { body: { data: { verses: [], _meta: { block: { number: '1' } } } } };
+      }
+      return {
+        body: {
+          data: {
+            verses: startPage.map((row) => pickRequested(query, row)),
+            _meta: { block: { number: '1' } },
+          },
+        },
+      };
+    });
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(graph.url)));
+      await expect(
+        (async () => {
+          for await (const _page of reader.fetchChangedVerses(421614, 0n, '')) {
+            // drain
+          }
+        })(),
+      ).rejects.toThrow(/empty tie-open page/);
     } finally {
       graph.setHandler(keysetHandler(dataset));
     }
@@ -490,7 +632,7 @@ describe('createGraphReader / treasury event feed', () => {
       if (query.includes('TreasuryHead')) {
         return {
           body: {
-            data: { _meta: { block: { number: '1000' }, deployment: 'QmTest' } },
+            data: { _meta: { block: { number: 1000 }, deployment: 'QmTest' } },
           },
         };
       }
@@ -619,6 +761,7 @@ describe.skipIf(!databaseUrl)('watermark store (sync_state)', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -707,6 +850,7 @@ describe.skipIf(!databaseUrl)('dirty store', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });
@@ -1002,6 +1146,7 @@ describe.skipIf(!databaseUrl)('beatHeartbeat (service_heartbeat)', () => {
       dir: fileURLToPath(new URL('../migrations', import.meta.url)),
       direction: 'up',
       migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
       log: () => {},
     });
   });

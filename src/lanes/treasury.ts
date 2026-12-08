@@ -1,10 +1,10 @@
-// Treasury lane (spec §8.1 line 429, §8.3 line 461): treasury is verse-level
-// data, so it lives in verse_totals (one row per verse) instead of being copied
-// onto every landed-chain row of verse_metrics. The revaluation pass is SQL-only
-// — it revalues the balances already stored in verse_totals at the current price
-// snapshot with ZERO RPC — while syncBalances is the single RPC surface (one
-// multicall per verse against the whitelisted tokens held by that verse's
-// governor). Each statement touches exactly one row per verse.
+// Treasury lane: treasury is verse-level data, so it lives in verse_totals
+// (one row per verse) instead of being copied onto every landed-chain row of
+// verse_metrics. The revaluation pass is SQL-only — it revalues the balances
+// already stored in verse_totals at the current price snapshot with ZERO RPC —
+// while syncBalances is the single RPC surface (one multicall per verse against
+// the whitelisted tokens held by that verse's governor). Each statement touches
+// exactly one row per verse.
 //
 // The pass is a rolling window, not a full-table scan: each round reads a
 // contiguous verse_id range after a persisted cursor, sized as
@@ -23,7 +23,7 @@ import type { Logger } from 'pino';
 import { erc20Abi, type Address, type PublicClient } from 'viem';
 
 import { TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID, recordTreasurySummary } from '../health.ts';
-import { queryLongWithRetry as queryLongOnce, queryWithRetry as query, readDatabaseNow } from '../db.ts';
+import { queryLongWithRetry as queryLongOnce, queryWithRetry as query, readDatabaseNowPrecise as readDatabaseNow } from '../db.ts';
 import { createOutrunClient } from '../rpc.ts';
 import type { DirtyRef, DirtyStore } from '../ingest/dirty.ts';
 import {
@@ -32,6 +32,7 @@ import {
   type TreasuryEventReader,
 } from '../ingest/graph.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
+import type { Pacer } from '../pacing.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
 import {
@@ -45,7 +46,7 @@ import {
   type TreasurySymbol,
 } from '../metrics/treasury-assets.ts';
 
-/** Spec §8.1: the treasury lane ticks every 20 minutes. */
+/** The treasury lane ticks every 20 minutes. */
 const DEFAULT_TREASURY_INTERVAL_MS = 20 * 60_000;
 /** 300 bps = 3%: smaller relative moves do not justify a new row version. */
 const DEFAULT_REVALUE_THRESHOLD_BPS = 300;
@@ -65,11 +66,12 @@ export const TREASURY_MAX_WINDOW_ROWS = 50_000;
 /**
  * Cursor-schema epoch. Bump when a treasury feed handler is added or its
  * semantics change: the stored cursor is then ignored and the feed restarts at
- * the current head block instead of trusting a cursor that predates the
- * handler. Historical snapshots belong to backfill; a newly added handler's
- * older events need that one-off backfill, not a full event replay.
+ * the current head block instead of trusting a cursor written under
+ * different handler semantics. Snapshots for rows outside the live window belong
+ * to backfill; a newly added handler's earlier events need that one-off backfill,
+ * not a full event replay.
  * Subgraph deploys must FULLY reindex (no graft): a graft does not replay the
- * historical handler rows, so existing verses would keep a null `verseId` and
+ * handler rows, so existing verses would keep a null `verseId` and
  * their events could never be mapped back to a verse.
  */
 export const TREASURY_EVENT_EPOCH = 1;
@@ -159,8 +161,10 @@ export type TreasuryLaneDeps = {
    * loop boundary (never inside a committed sub-batch) instead of running on.
    */
   signal?: AbortSignal;
+  /** Worker-wide write pacer; CLI callers bill their own `billed` rows instead. */
+  pacer?: Pacer;
   /**
-   * Governance-event feed (spec §8.1/§16): income / spend / sync / reward
+   * Governance-event feed: income / spend / sync / reward
    * payout are the only changes that must re-read a snapshot already written.
    * Optional so tests that exercise the rotation alone need no feed.
    */
@@ -173,7 +177,7 @@ export type TreasuryLaneDeps = {
   /**
    * Required by `pollEvents`; omitted by tests that never poll. The batch
    * upsert is preferred (one statement, no 9k round-trips); `enqueueDirty` is
-   * the fallback for test doubles and older stores.
+   * the fallback for test doubles and stores without the batch method.
    */
   dirty?: Pick<DirtyStore, 'enqueueDirty'> & {
     enqueueOrReviveDirty?: DirtyStore['enqueueOrReviveDirty'];
@@ -234,8 +238,7 @@ export type TreasuryRefreshResult = {
   /**
    * Held whitelisted assets that had no price this pass, counted by symbol
    * (one per verse carrying it). A non-empty tally means the verse's
-   * treasury_usd is NULL; health reads this to report unpriced assets
-   * (spec §14).
+   * treasury_usd is NULL; health reads this to report unpriced assets.
    */
   unpricedAssets: Partial<Record<TreasurySymbol, number>>;
   /** Hash of the price vector this pass used; the next pass compares it. */
@@ -259,7 +262,7 @@ export type TreasuryRefreshResult = {
 
 export type TreasuryLane = {
   /**
-   * Balance reader for the spec's read triggers: first row, settlement, and a
+   * Balance reader for the read triggers: first row, settlement, and a
    * governance event (the worker's dirty drain). Revalue is always separate.
    */
   syncBalances(verseId: bigint, options?: TreasurySyncOptions): Promise<TreasurySyncResult>;
@@ -305,7 +308,7 @@ function errorMessage(error: unknown): string {
  * `readAt` is the DB clock captured before the balance read it produced. The
  * stored `treasury_as_of` is the write-side version guard: a snapshot may only
  * overwrite one whose read was older, so a slow backfill can never clobber a
- * fresher live read (spec §8.3 "旧快照不覆盖新行"). A skipped write is reported
+ * fresher live read. A skipped write is reported
  * as `superseded` — the stored state is at least as fresh as this read, so the
  * caller's settle still counts as done. The guard and the existence probe share
  * one statement snapshot, so `written`/`superseded`/`no-row` are attributed
@@ -316,7 +319,7 @@ async function writeTreasury(
   verseId: bigint,
   assets: Record<string, string>,
   usd: string | null,
-  readAt: Date,
+  readAt: string,
 ): Promise<{ written: boolean; superseded: boolean }> {
   const result = await query<{ present: boolean; written: boolean }>(
     pool,
@@ -603,17 +606,17 @@ function parseUnpricedAssets(value: unknown): Partial<Record<TreasurySymbol, num
  */
 const VALUATION_WINDOW_CTES = `
   WITH page AS (
-    SELECT verse_id, treasury_assets
+    SELECT verse_id, treasury_assets, treasury_as_of
     FROM verse_totals
     WHERE verse_id >= $3::numeric
     ORDER BY verse_id
     LIMIT ($4::bigint + 1)
   ),
   window_page AS (
-    SELECT verse_id, treasury_assets FROM page ORDER BY verse_id LIMIT $4::bigint
+    SELECT verse_id, treasury_assets, treasury_as_of FROM page ORDER BY verse_id LIMIT $4::bigint
   ),
   candidate_verses AS (
-    SELECT w.verse_id, w.treasury_assets
+    SELECT w.verse_id, w.treasury_assets, w.treasury_as_of
     FROM window_page w
     WHERE w.treasury_assets <> '{}'::jsonb
       AND EXISTS (SELECT 1 FROM verse_metrics m WHERE m.verse_id = w.verse_id)
@@ -667,10 +670,9 @@ const VALUATION_WINDOW_CTES = `
            END AS price8
     FROM verse_assets va
   ),
-  -- A stored symbol absent from every landed chain's whitelist is not counted
-  -- (spec §3.2: only the whitelisted universe is valued); it remains in
-  -- treasury_assets for audit. Only a whitelisted asset without a positive
-  -- price makes the verse value NULL.
+  -- A stored symbol absent from every landed chain's whitelist is not counted;
+  -- it remains in treasury_assets for audit. Only a whitelisted asset without
+  -- a positive price makes the verse value NULL.
   holdings AS (
     SELECT c.verse_id, e.key AS symbol, (e.value #>> '{}') AS raw,
            (jsonb_typeof(e.value) = 'string' AND (e.value #>> '{}') ~ '^[0-9]+$') AS valid
@@ -715,6 +717,7 @@ const VALUATION_WINDOW_CTES = `
 const TREASURY_PASS_SQL = `${VALUATION_WINDOW_CTES},
   valuation AS (
     SELECT c.verse_id,
+           c.treasury_as_of AS assets_as_of,
            CASE
              WHEN corrupt_verses.verse_id IS NOT NULL THEN NULL
              WHEN COALESCE(v.unpriced, 0) > 0 THEN NULL
@@ -732,6 +735,14 @@ const TREASURY_PASS_SQL = `${VALUATION_WINDOW_CTES},
     FROM valuation v
     WHERE t.verse_id = v.verse_id
       AND NOT v.corrupt
+      -- The valuation used the assets snapshot this statement reads. Re-check
+      -- the row's snapshot version at write time: a balance read that committed
+      -- after the snapshot (even one that started before it) must win, so the
+      -- new assets are never paired with this pass's older valuation. The
+      -- $6 stamp additionally leaves a snapshot read after this pass started
+      -- to the next pass.
+      AND t.treasury_as_of IS NOT DISTINCT FROM v.assets_as_of
+      AND (t.treasury_as_of IS NULL OR t.treasury_as_of < $6::timestamptz)
       AND (
         (v.usd IS NULL AND t.treasury_usd IS NOT NULL)
         OR (
@@ -894,6 +905,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     }
     const readAt = await readDatabaseNow(deps.pool);
     const outcome = await writeTreasury(deps.pool, verseId, {}, null, readAt);
+    if (outcome.written && !outcome.superseded) await deps.pacer?.pace(1, deps.signal);
     return {
       verseId: verseId.toString(),
       treasuryChainId: null,
@@ -907,6 +919,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     verseId: bigint,
     treasuryChainId: number,
     governor: Address,
+    previousAssets: unknown,
   ): Promise<TreasurySyncResult> {
     const tokens = deps.whitelist[treasuryChainId] ?? [];
     // Stamp the read before the RPC: everything this snapshot could have seen
@@ -915,7 +928,13 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     // The lane's ONE RPC call: all whitelisted tokens for this verse at once.
     const reads = await deps.balances.readBalances(treasuryChainId, governor, tokens);
 
+    // Keep symbols outside this chain's whitelist for audit; only a symbol
+    // whose balance was actually read is replaced or removed below.
     const assets: Record<string, string> = {};
+    const stored = parseTreasuryAssets(previousAssets);
+    if (stored !== null) {
+      for (const [symbol, amount] of stored) assets[symbol] = amount.toString();
+    }
     const balances = new Map<string, bigint>();
     const failedTokens: TreasurySymbol[] = [];
     for (const token of tokens) {
@@ -927,6 +946,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       if (amount > 0n) {
         assets[token.symbol] = amount.toString();
         balances.set(token.symbol, amount);
+      } else {
+        delete assets[token.symbol];
       }
     }
 
@@ -953,6 +974,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     // `unpriced > 0` rule. `treasury_assets` still carries every balance read.
     const usd = valuation.unpriced.length > 0 ? null : formatUsdMicros(valuation.usdMicros);
     const outcome = await writeTreasury(deps.pool, verseId, assets, usd, readAt);
+    if (outcome.written && !outcome.superseded) await deps.pacer?.pace(1, deps.signal);
     return {
       verseId: verseId.toString(),
       treasuryChainId,
@@ -1160,6 +1182,10 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         // One statement per window: value, threshold, write and stats together,
         // so the valuation prefix is evaluated once and no per-verse row
         // reaches Node.
+        // The write guard compares the stored snapshot version with the one the
+        // statement read (a concurrent balance write wins) and with this stamp
+        // (a snapshot read after the pass started waits for the next pass).
+        const readAt = await readDatabaseNow(deps.pool);
         const pass = await queryLongOnce<{
           window_rows: string;
           last_verse_id: string | null;
@@ -1173,6 +1199,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           cursor.toString(),
           win.toString(),
           thresholdBps,
+          readAt,
         ]);
         const passRow = pass.rows[0];
         candidates += Number(passRow?.candidates ?? 0);
@@ -1184,7 +1211,9 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         }
         // The top level is a SELECT, so the write count comes from the statement
         // itself instead of the driver's rowCount.
-        written += Number(passRow?.written ?? 0);
+        const passWritten = Number(passRow?.written ?? 0);
+        written += passWritten;
+        if (passWritten > 0) await deps.pacer?.pace(passWritten, deps.signal);
 
         const windowRows = Number(passRow?.window_rows ?? 0);
         const lastVerseId = passRow?.last_verse_id ?? null;
@@ -1225,7 +1254,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
           // sub-batch that completes (or wraps) the round records this round's
           // price vector, so a mid-round crash — or a swallowed note write —
           // leaves a null hash and the next tick re-runs from the committed
-          // boundary instead of freezing the unvalued tail at old prices.
+          // boundary instead of freezing the unvalued tail at stale prices.
           priceHash: roundComplete ? priceHash : null,
           intervalMs: Math.max(configuredIntervalMs, elapsedMs * 2),
           lastDurationMs: elapsedMs,
@@ -1295,7 +1324,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
       if (governor === null || treasuryChainId === null) {
         return syncWithoutGovernor(verseId, rows.rows, options);
       }
-      return syncWithGovernor(verseId, treasuryChainId, governor);
+      return syncWithGovernor(verseId, treasuryChainId, governor, rows.rows[0]?.treasury_assets);
     },
 
     async syncBalancesBatch(verseIds, options) {
@@ -1371,7 +1400,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         if (governor === null || treasuryChainId === null) {
           out.set(key, await syncWithoutGovernor(verseId, rows, options));
         } else {
-          out.set(key, await syncWithGovernor(verseId, treasuryChainId, governor));
+          out.set(key, await syncWithGovernor(verseId, treasuryChainId, governor, rows[0]?.treasury_assets));
         }
       }
       return out;

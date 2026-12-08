@@ -1,6 +1,7 @@
-// Row-write pacing shared by every lane except treasury (rotation budget).
+// Row-write pacing shared by every worker lane (treasury included; its
+// rotation budget sizes a pass, while this limiter caps the process-wide rate).
 //
-// Spec §12 budgets ONE total write rate (`WRITE_RATE`, ~500 rows/s default);
+// The process budgets ONE total write rate (`WRITE_RATE`, ~500 rows/s default);
 // a separate pacer per lane would multiply that budget by the lane count, so
 // lanes take the SAME limiter for the same rate: the shared instance counts
 // every lane's rows against one window.
@@ -8,19 +9,53 @@
 // The clock starts at the first write, not at construction. Lanes spend minutes
 // reading the Graph before their first write; a construction-time clock would
 // let all of that elapsed time accrue into one unbounded write burst.
+//
+// Schedule, not accumulated credit: each call reserves its own cost on a
+// monotonic next-write timestamp. Idle time never becomes a license to burst —
+// after an hour of silence the next write still pays its own duration, which is
+// what keeps the 500 rows/s budget meaningful under a rolling window.
 
-export type Pacer = { pace(rows: number): Promise<void> };
+export type Pacer = { pace(rows: number, signal?: AbortSignal): Promise<void> };
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('Aborted', 'AbortError');
+}
 
 export function createPacer(rowsPerSecond: number): Pacer {
-  let startedAt: number | null = null; // monotonic performance.now()
-  let rows = 0;
+  if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) {
+    return {
+      async pace(_rows: number, signal?: AbortSignal) {
+        if (signal?.aborted) throw abortReason(signal);
+      },
+    };
+  }
+  let nextAt: number | null = null; // monotonic performance.now()
   return {
-    async pace(count: number) {
-      if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return;
-      if (startedAt === null) startedAt = performance.now();
-      rows += count;
-      const remaining = (rows * 1000) / rowsPerSecond - (performance.now() - startedAt);
-      if (remaining > 1) await new Promise((resolve) => setTimeout(resolve, remaining));
+    async pace(count: number, signal?: AbortSignal) {
+      if (signal?.aborted) throw abortReason(signal);
+      if (!Number.isFinite(count) || count <= 0) return;
+      const now = performance.now();
+      const cost = (count * 1000) / rowsPerSecond;
+      if (nextAt === null) nextAt = now;
+      const scheduled = Math.max(now, nextAt);
+      nextAt = scheduled + cost;
+      const wait = nextAt - now;
+      if (wait <= 1) return;
+      if (signal === undefined) {
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          reject(abortReason(signal));
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, wait);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
     },
   };
 }
@@ -33,8 +68,8 @@ const sharedLimiters = new Map<number, Pacer>();
  *
  * Billing unit is the row version: a paced write charges the rowCount its statement
  * reported (verse_metrics / verse_totals payload rows only — dirty, sync_state and
- * heartbeat bookkeeping is not charged). The treasury lane takes no pacer; its
- * rotation budget bounds it.
+ * heartbeat bookkeeping is not charged). The treasury lane uses the same limiter
+ * in the worker; the backfill CLI has its own process-local limiter and `--rate`.
  */
 export function createSharedWritePacer(rowsPerSecond: number): Pacer {
   if (!Number.isFinite(rowsPerSecond) || rowsPerSecond <= 0) return createPacer(rowsPerSecond);

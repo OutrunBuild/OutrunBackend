@@ -1,4 +1,4 @@
-// RPC client contract (README "Public RPC defaults"): every chain client is a
+// RPC client contract: every chain client is a
 // viem `fallback` over the chain's FULL ordered `rpc.public` list in strict
 // order — the first entry is always tried first, later entries serve only
 // after an earlier one has failed, and no endpoint is probed for latency —

@@ -1,4 +1,4 @@
-// Health snapshot (spec §8.3, §14, §15): one machine-readable JSON report for
+// Health snapshot: one machine-readable JSON report for
 // ops and the site. It surfaces the per-chain watermark, heartbeat age, the
 // chains that lag the newest one, sort keys whose null ratio exceeds 5%, the
 // unpriced-treasury tally the treasury lane counted, and the worker's
@@ -27,43 +27,46 @@ import { errorMessageOf } from './redact.ts';
 import { WHITELIST, type TreasurySymbol } from './metrics/treasury-assets.ts';
 
 export const WORKER_HEARTBEAT_ID = 'worker';
+/** Written once when a worker acquires the lock; lets health distinguish "lane
+ *  has not run yet" from "lane never ran while the process aged". */
+export const WORKER_START_ID = 'worker-start';
 export const INDEXER_READINESS_ID = 'indexer-readiness';
 export const TREASURY_LANE_ID = 'treasury-lane';
 /** The governance-event feed's cursor row (written by src/lanes/treasury.ts). */
 export const TREASURY_EVENTS_LANE_ID = 'treasury-events';
 /** The daily reconcile lane's diff report (written by src/lanes/reconcile.ts). */
 export const RECONCILE_LANE_ID = 'reconcile-lane';
-/** Per-round lane heartbeat rows (spec §8.1); treasury/reconcile persist their own notes. */
+/** Per-round lane heartbeat rows; treasury/reconcile persist their own notes. */
 export const STRUCTURE_LANE_ID = 'structure-lane';
 export const PRICE_LANE_ID = 'price-lane';
 export const ROLLUP_LANE_ID = 'rollup-lane';
 
 /**
- * Lanes whose liveness health reports. `fallbackMs` is the documented cadence,
- * used only when a note does not carry its own interval (the reconcile report
- * and rows written before this field existed). A lane is stale at 2x cadence.
+ * Lanes whose liveness health reports. `fallbackMs` is the default cadence,
+ * used when a note does not carry its own interval (the reconcile report is
+ * such a note). A lane is stale at 2x cadence.
  */
 export const LANE_HEARTBEATS = [
   { lane: 'structure', id: STRUCTURE_LANE_ID, fallbackMs: 5 * 60_000 },
   { lane: 'price', id: PRICE_LANE_ID, fallbackMs: 10 * 60_000 },
   { lane: 'rollup', id: ROLLUP_LANE_ID, fallbackMs: 60 * 60_000 },
   { lane: 'treasury', id: TREASURY_LANE_ID, fallbackMs: 20 * 60_000 },
-  // Matches RECONCILE_LANE_MS (spec §8.1: 1 day).
+  // Matches RECONCILE_LANE_MS (1 day).
   { lane: 'reconcile', id: RECONCILE_LANE_ID, fallbackMs: 24 * 60 * 60_000 },
 ] as const;
 
 export type LaneHeartbeatName = (typeof LANE_HEARTBEATS)[number]['lane'];
 
-/** Spec §3.3/§15: "可用行占比 <95%" — a sort key that is null on >5% of rows is a data problem. */
+/** A sort key that is null on >5% of rows is a data problem. */
 export const NULL_RATIO_THRESHOLD = 0.05;
 
 /** A chain whose watermark trails the newest configured chain by more than this is lagging. */
 export const DEFAULT_LAG_SECONDS = 3_600;
 
-/** The site falls back to live after an hour without a beat (spec §10.2); health uses the same line. */
+/** The site falls back to live after an hour without a beat; health uses the same line. */
 export const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
 
-/** Per-chain ranking keys that stayed on verse_metrics (spec §14). */
+/** Per-chain ranking keys stored on verse_metrics. */
 export const SORT_KEY_COLUMNS = [
   'progress_sort',
   'created_at',
@@ -71,7 +74,7 @@ export const SORT_KEY_COLUMNS = [
   'unlocks_at',
 ] as const;
 
-/** Verse-level ranking keys now stored once per verse in verse_totals. */
+/** Verse-level ranking keys stored once per verse in verse_totals. */
 export const VERSE_SORT_KEY_COLUMNS = [
   'market_cap_uasset',
   'size_uasset',
@@ -147,7 +150,7 @@ export type NullRatioEntry = {
   nullRatio: number;
 };
 
-/** Same alarm for the verse-level keys now stored in verse_totals. */
+/** Same alarm for the verse-level keys stored in verse_totals. */
 export type VerseNullRatioEntry = {
   column: VerseSortKeyColumn;
   rows: number;
@@ -155,7 +158,7 @@ export type VerseNullRatioEntry = {
   nullRatio: number;
 };
 
-/** One dirty lane's queue depth, split at the retry cap (spec §8.1). */
+/** One dirty lane's queue depth, split at the retry cap. */
 export type DirtyRetryState = {
   lane: DirtyLane;
   /** Rows still under DIRTY_MAX_ATTEMPTS; the timed lane will take these. */
@@ -164,12 +167,12 @@ export type DirtyRetryState = {
   exhausted: number;
 };
 
-/** One lane's liveness, assembled from its service_heartbeat row (spec §8.1). */
+/** One lane's liveness, assembled from its service_heartbeat row. */
 export type LaneHealth = {
   lane: LaneHeartbeatName;
   beatAt: string | null;
   ageSeconds: number | null;
-  /** Cadence reported by the lane (fallback: the documented one). */
+  /** Cadence reported by the lane (fallback: the default one). */
   intervalMs: number;
   /** Age above 2x the cadence. A missing row is not stale: the lane may not have run yet. */
   stale: boolean;
@@ -186,7 +189,7 @@ export function treasuryEventFeedError(chains: readonly number[]): string {
 }
 
 export type HealthReport = {
-  /** Indexer ready, worker heartbeat fresh, no lagging chain, no stale/failed lane (spec §8.1).
+  /** Indexer ready, worker heartbeat fresh, no lagging chain, no stale/failed lane.
    *  Data-quality counts (null ratios, unpriced assets, reconcile mismatches) do not flip it. */
   ok: boolean;
   generatedAt: string;
@@ -197,7 +200,7 @@ export type HealthReport = {
     stale: boolean;
   };
   indexer: IndexerState;
-  /** Per-lane liveness: age, cadence, stale flag, last error (spec §8.1). */
+  /** Per-lane liveness: age, cadence, stale flag, last error. */
   lanes: LaneHealth[];
   reconcile: ReconcileState;
   /** Retry queue depth per lane; exhausted rows are the ones lanes stopped taking. */
@@ -276,7 +279,7 @@ export async function recordIndexerReadiness(
   });
 }
 
-/** The pass summary the lane persists; older callers may supply only the tally. */
+/** The pass summary the lane persists; only the tally is required. */
 export type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'> &
   Partial<
     Pick<
@@ -340,8 +343,31 @@ export async function recordTreasurySummary(
   });
 }
 
-function parseReadiness(note: string | null): IndexerState {
-  if (note === null) return { ready: null, reason: null, chainId: null, checkedAt: null };
+/**
+ * Lane errors carried by the worker heartbeat note. The generic lanes persist
+ * their own note; treasury and reconcile keep worker-level failures in memory,
+ * so this is the only durable copy of those. A malformed note is ignored (the
+ * lane rows remain authoritative); a string value is a lane error.
+ */
+function parseWorkerLaneErrors(note: string | null): Map<string, string> {
+  const out = new Map<string, string>();
+  if (note === null) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(note);
+  } catch {
+    return out;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return out;
+  const lanes = (parsed as Record<string, unknown>).lanes;
+  if (typeof lanes !== 'object' || lanes === null || Array.isArray(lanes)) return out;
+  for (const [lane, value] of Object.entries(lanes)) {
+    if (typeof value === 'string' && value.length > 0) out.set(lane, value);
+  }
+  return out;
+}
+
+function parseReadiness(note: string | null): IndexerState {  if (note === null) return { ready: null, reason: null, chainId: null, checkedAt: null };
   try {
     const parsed: unknown = JSON.parse(note);
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
@@ -584,6 +610,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   const beatRow = heartbeats.rows.find((row) => row.id === WORKER_HEARTBEAT_ID);
   const beatAge = beatRow === undefined ? null : Number(beatRow.age_seconds);
   const beatAt = beatRow === undefined ? null : beatRow.beat_at.toISOString();
+  const workerLaneErrors = parseWorkerLaneErrors(beatRow?.note ?? null);
   const heartbeat = {
     id: WORKER_HEARTBEAT_ID,
     beatAt,
@@ -626,11 +653,20 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   );
 
   const laneRows = new Map(heartbeats.rows.map((row) => [row.id, row]));
+  // Without a worker-start row, a lane with no heartbeat is not stale: it may
+  // not have run yet. With a start row, a lane that has never beaten while
+  // the process is already past 2x its cadence is stale.
+  const startRow = heartbeats.rows.find((row) => row.id === WORKER_START_ID);
+  const processAgeSeconds = startRow === undefined ? null : Number(startRow.age_seconds);
   const lanes: LaneHealth[] = LANE_HEARTBEATS.map((spec) => {
     const row = laneRows.get(spec.id);
     const note = parseLaneNote(row?.note ?? null);
     const intervalMs = note.intervalMs ?? spec.fallbackMs;
     const ageSeconds = row === undefined ? null : Number(row.age_seconds);
+    const stale =
+      row === undefined
+        ? processAgeSeconds !== null && processAgeSeconds * 1000 > intervalMs * 2
+        : (ageSeconds ?? 0) * 1000 > intervalMs * 2;
     // The generic lanes carry the last round's error in the heartbeat note;
     // treasury's event feed contributes its own error (or a stale poll), and a
     // partial reconcile round is a lane failure too. The next clean round clears
@@ -656,12 +692,15 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     } else if (spec.lane === 'reconcile' && reconcile.partial) {
       lastError = `reconcile partial: ${reconcile.errors} error(s)`;
     }
+    if (lastError === null) {
+      lastError = workerLaneErrors.get(spec.lane) ?? null;
+    }
     return {
       lane: spec.lane,
       beatAt: row === undefined ? null : row.beat_at.toISOString(),
       ageSeconds,
       intervalMs,
-      stale: ageSeconds !== null && ageSeconds * 1000 > intervalMs * 2,
+      stale,
       lastError,
       runs: note.runs,
       skipped: note.skipped,
@@ -677,6 +716,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   const byChain = new Map(syncRows.rows.map((row) => [row.chain_id, row]));
   let maxTs = 0n;
   for (const row of syncRows.rows) {
+    if (!deps.config.chains.includes(row.chain_id)) continue;
     const ts = BigInt(row.last_activity_ts);
     if (ts > maxTs) maxTs = ts;
   }
@@ -687,7 +727,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     const row = byChain.get(chainId);
     if (row === undefined) {
       // A configured chain with no watermark has never been scanned: it is
-      // behind every chain that has (spec §8.3 "落后链").
+      // behind every chain that has one.
       laggingChains.push(chainId);
       return {
         chainId,
@@ -715,7 +755,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
       scannedThroughTs: row.scanned_through_ts,
       updatedAt: row.updated_at.toISOString(),
       // How long ago the newest indexed activity happened (information only:
-      // an idle chain legitimately has an old watermark).
+      // an idle chain legitimately has a stale watermark).
       watermarkAgeSeconds: nowSeconds > ts ? Number(nowSeconds - ts) : 0,
       lagging,
     };
@@ -784,7 +824,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
       !heartbeat.stale &&
       laggingChains.length === 0 &&
       // A lane that keeps failing or stops completing rounds is not "ok" even
-      // while the worker-level beat stays fresh (spec §8.1 lane heartbeats).
+      // while the worker-level beat stays fresh.
       lanes.every((lane) => !lane.stale && lane.lastError === null),
     generatedAt: generatedAt.toISOString(),
     heartbeat,
@@ -814,6 +854,9 @@ async function main(): Promise<void> {
   try {
     const report = await health({ pool, config });
     process.stdout.write(`${renderHealthReport(report)}\n`);
+    // A probe can parse JSON, but cron/supervisors also get a meaningful code:
+    // 0 healthy, 2 unhealthy (1 stays reserved for the probe itself failing).
+    if (!report.ok) process.exitCode = 2;
   } finally {
     await pool.end();
   }

@@ -1,10 +1,8 @@
-// Pure cross-repo parity for the staking APR (finding F-073): the rollup lane must derive the
+// Pure parity check for the staking APR: the rollup lane must derive the
 // same 7D realized-APR ratio the site derives from the same mapping-maintained `Vault` row, so
 // the ranked card (verse_totals.staking_apr) and the search/detail card can never disagree at
-// the same instant. The mirrored fixtures live on the site side in
-// OutrunDapp/tests/unit/staking-apr.test.ts ("7D ratio contract with the rollup lane"); both
-// suites pin the numeric(20,6) decimal this lane stores, so a formula drift (window start,
-// divisor, annualization) on either side turns one of them red.
+// the same instant. The fixtures pin the numeric(20,6) decimal this lane stores, so a formula
+// drift (window start, divisor, annualization) turns the test red.
 //
 // DB-free on purpose: this pins the formula contract itself; the lane's read/write/decay
 // behavior around it is covered by tests/rollup.test.ts.
@@ -30,7 +28,7 @@ function vault(overrides?: Partial<RollupVault>): RollupVault {
   };
 }
 
-describe('computeVaultApr parity with the site (OutrunDapp staking-apr)', () => {
+describe('computeVaultApr parity with the site', () => {
   it('stores +5% over 7 days as 2.607142 — the site 7D ratio truncated at the 6th decimal', () => {
     expect(computeVaultApr(vault(), NOW)).toBe('2.607142');
   });
@@ -51,5 +49,11 @@ describe('computeVaultApr parity with the site (OutrunDapp staking-apr)', () => 
 
   it('a malformed row (start price not positive) stays null — never a fabricated 0', () => {
     expect(computeVaultApr(vault({ startRate7d: 0n }), NOW)).toBeNull();
+  });
+
+  it('a stale malformed row also stays null instead of decaying to 0', () => {
+    expect(
+      computeVaultApr(vault({ startRate7d: 0n, lastRateAt: NOW - 10n * DAY }), NOW),
+    ).toBeNull();
   });
 });
