@@ -42,6 +42,11 @@ DATABASE_URL="$DATABASE_URL" node src/seed.ts --synthetic="$SEED_ROWS"
 echo "--- bench table settings"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$SCRIPT_DIR/sql/target-settings.sql"
 
+echo "--- vacuum/analyze after seed"
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -c "VACUUM (ANALYZE) verse_metrics" \
+  -c "VACUUM (ANALYZE) verse_totals"
+
 echo "--- sizes"
 psql "$DATABASE_URL" -Atc "SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class WHERE relname IN ('verse_metrics','verse_totals','dirty') ORDER BY relname"
 psql "$DATABASE_URL" -Atc "SELECT 'database', pg_size_pretty(pg_database_size(current_database()))"

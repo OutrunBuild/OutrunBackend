@@ -12,10 +12,13 @@ export const { Client, Pool } = pg;
 export const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres:///outrun_bench?host=/var/run/postgresql';
 
-export const RANK_SQL = `SELECT verse_id::text, market_cap_uasset::text
-  FROM verse_totals
-  WHERE raise_asset = 'UUSD' AND market_cap_uasset IS NOT NULL
-  ORDER BY market_cap_uasset DESC, verse_id DESC
+// Qualify the ORDER BY columns: unqualified names resolve to the cast output
+// columns (`market_cap_uasset::text`), which forces a full scan and a text
+// sort instead of the numeric index order. The frontend query qualifies too.
+export const RANK_SQL = `SELECT t.verse_id::text, t.market_cap_uasset::text
+  FROM verse_totals t
+  WHERE t.raise_asset = 'UUSD' AND t.market_cap_uasset IS NOT NULL
+  ORDER BY t.market_cap_uasset DESC, t.verse_id DESC
   LIMIT 24`;
 
 export function quantiles(values) {
