@@ -16,7 +16,7 @@ Responsibilities:
 
 ## Runtime shape
 
-- **Zero build**: Node 24 native type stripping runs `.ts` sources directly
+- **Zero build**: Node 26 native type stripping runs `.ts` sources directly
   (including relative `.ts` imports). There is no `build` script and no emitted JS;
   `pnpm typecheck` (`tsc --noEmit`) is check-only.
 - **No framework**: Node built-ins + `pg`, `viem`, `zod`, `pino`, `node-pg-migrate`.
@@ -36,7 +36,7 @@ Responsibilities:
 # 1. Postgres 16 on host port 5433 (user/db/password: outrun)
 docker compose up -d --wait
 
-# 2. Install (pnpm 11.24, Node >=24 <25)
+# 2. Install (pnpm 11.24, Node >=26 <27)
 pnpm install
 
 # 3. Configure

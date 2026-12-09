@@ -26,7 +26,7 @@
 
 ## 2. 命令
 
-前置：Node `>=24 <25`、pnpm 11.24、本地 Postgres 16（`docker compose`，宿主端口 5433）。
+前置：Node `>=26 <27`、pnpm 11.24、本地 Postgres 16（`docker compose`，宿主端口 5433）。
 
 ```bash
 docker compose up -d --wait
@@ -47,7 +47,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
 | 合成种子 | `pnpm seed --synthetic=<rows>`（必填；默认只允许本地库，远端需 `--allow-remote` 或 `SEED_ALLOW_REMOTE=1`） |
 
-- **零构建**：Node 24 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
+- **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
 - DB 套件依赖 `DATABASE_URL_TEST`。默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`；置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
 - 所有 runtime 脚本通过 `--env-file-if-exists=.env` 读 `.env`，没有 dotenv 依赖。
 - 必需的 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。

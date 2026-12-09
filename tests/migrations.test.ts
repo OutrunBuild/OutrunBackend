@@ -927,7 +927,7 @@ describe('migrations/001_init schema', () => {
     // (an NTP correction on a VM) then makes a later migration look older than
     // an earlier one: every later runner call fails its order check, and with
     // --no-check-order a `down` picks the wrong migration. The ledger is
-    // therefore read in insertion order (patches/node-pg-migrate@9.0.0.patch);
+    // therefore read in insertion order (patches/node-pg-migrate@9.0.1.patch);
     // this test guards that patch.
     await migrate('up'); // a complete ledger, whatever the previous test left
     // The rewrite below must not outlive this test: the suite runs against the
