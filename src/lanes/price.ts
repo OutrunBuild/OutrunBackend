@@ -3,10 +3,11 @@
 // verse total (market_cap_uasset, one row in verse_totals).
 // Candidate set per round: verses with a VerseHourData bucket in the rolling
 // 1-hour window ∪ dirty(price) — swaps never trigger per-event.
-// The write unit is the verse: one UPDATE writes every landed chain's two
-// verse_metrics columns (a chain whose read failed gets NULL), then one INSERT
-// writes the single verse_totals row. Single-writer discipline keeps this lane
-// off every column it does not own.
+// The write unit is the batch: one UPDATE writes every landed chain row of up
+// to PRICE_WRITE_BATCH_VERSES verses, then one upsert writes their verse_totals
+// rows. A failed batch falls back to per-verse writes so one bad row does not
+// park its neighbours. Single-writer discipline keeps this lane off every
+// column it does not own.
 // Null propagation: a chain whose price/supply/stage cannot be
 // resolved contributes nothing; the published total is the readable chains'
 // sum — a partial sum, not a whole-verse null. Every read failure here is
@@ -43,6 +44,12 @@ import { raiseAssetAddress } from '../metrics/treasury-assets.ts';
 export const PRICE_WINDOW_SECONDS = 3600n;
 
 const PRICE_BATCH_ROWS = 500;
+/**
+ * Verses per batched write statement. 100 keeps the statement well inside the
+ * 5 s statement timeout while amortizing the per-statement commit and round
+ * trip, which dominate the lane's write cost at one statement per verse.
+ */
+const PRICE_WRITE_BATCH_VERSES = 100;
 /**
  * Rows per dirty take. A batch size, not the round's work cap: the round is
  * bounded by the write rate, so the lane keeps taking batches until the queue
@@ -206,6 +213,10 @@ export type PriceLaneDeps = {
   logger?: Logger;
   /** Rows per second cap; defaults to config.writeRate. */
   writeRate?: number;
+  /** Verses per batched write statement; defaults to 100. */
+  writeBatchSize?: number;
+  /** Write pacer override (tests); defaults to the process-wide shared limiter. */
+  pacer?: Pacer;
   /** Override the 500-verse DB read batch (tests). */
   batchSize?: number;
   /**
@@ -359,6 +370,59 @@ function buildVerseUpdate(write: VerseWrite): {
 }
 
 /**
+ * The same two writes for a batch of verses: every verse's chain rows become
+ * tuples of one UPDATE, and every verse with a raise asset becomes a row of one
+ * verse_totals upsert. One statement per table per batch replaces one per
+ * verse, which is where the commit and round-trip cost is paid.
+ */
+function buildBatchUpdate(writes: readonly VerseWrite[]): {
+  sql: string;
+  params: unknown[];
+  totals: { sql: string; params: unknown[] } | null;
+} {
+  const params: unknown[] = [];
+  const tuples: string[] = [];
+  const totalsParams: unknown[] = [];
+  const totalsTuples: string[] = [];
+  for (const write of writes) {
+    for (const row of write.rows) {
+      params.push(write.verseId.toString(), row.chainId, row.localValue, row.chainCap);
+      const first = params.length - 3;
+      tuples.push(
+        `($${first}::numeric, $${first + 1}::int, $${first + 2}::numeric, $${first + 3}::numeric)`,
+      );
+    }
+    if (write.raiseAsset !== null) {
+      totalsParams.push(write.verseId.toString(), write.raiseAsset, write.marketCap);
+      const first = totalsParams.length - 2;
+      totalsTuples.push(`($${first}::numeric, $${first + 1}, $${first + 2}::numeric, now())`);
+    }
+  }
+  return {
+    sql: `
+      UPDATE verse_metrics m
+      SET local_market_value_uasset = v.local_value,
+          chain_market_cap_uasset = v.chain_cap,
+          updated_at = now()
+      FROM (VALUES ${tuples.join(', ')}) AS v(verse_id, chain_id, local_value, chain_cap)
+      WHERE m.verse_id = v.verse_id AND m.chain_id = v.chain_id`,
+    params,
+    totals:
+      totalsTuples.length === 0
+        ? null
+        : {
+            sql: `
+              INSERT INTO verse_totals (verse_id, raise_asset, market_cap_uasset, updated_at)
+              VALUES ${totalsTuples.join(', ')}
+              ON CONFLICT (verse_id) DO UPDATE
+              SET market_cap_uasset = EXCLUDED.market_cap_uasset,
+                  updated_at = now()`,
+            params: totalsParams,
+          },
+  };
+}
+
+/**
  * Recompute one verse from its stored rows plus the round's pool reads. The
  * landed set is the UNION of the verse rows' landed_chain_ids — later
  * landings carry the fresher list. A chain in that union without a row, or
@@ -491,9 +555,10 @@ function computeVerse(
 
 /**
  * One candidate batch: batch-load the verse rows and the main pools the
- * candidates need, then write verse by verse in verse_id order (consistent
- * lock order). Per-verse failures are isolated; the caller settles the
- * batch's dirty rows from the returned outcomes.
+ * candidates need, then write in verse_id order (consistent lock order) in
+ * write batches of `writeBatchSize` verses. A failed batch falls back to
+ * per-verse writes so the failure is attributed to the row that caused it; the
+ * caller settles the batch's dirty rows from the returned outcomes.
  */
 async function runPriceBatch(
   deps: PriceLaneDeps,
@@ -558,6 +623,61 @@ async function runPriceBatch(
   let written = 0;
   let staleKept = 0;
   const outcomes = new Map<string, string | null>();
+  const writeBatchSize = deps.writeBatchSize ?? PRICE_WRITE_BATCH_VERSES;
+  let pendingWrites: VerseWrite[] = [];
+
+  const writeGroup = async (writes: readonly VerseWrite[]): Promise<void> => {
+    const single = writes.length === 1 ? writes[0] : null;
+    const { sql, params, totals } =
+      single === null ? buildBatchUpdate(writes) : buildVerseUpdate(single);
+    const metrics = await query(deps.pool, sql, params);
+    const verseTotal = totals === null ? null : await query(deps.pool, totals.sql, totals.params);
+    // The shared pacer bills row versions, not verses (the totals row
+    // counts too): every chain row the UPDATE touched plus the verse-level upsert.
+    await pacer.pace((metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0), deps.signal);
+    written += writes.length;
+    for (const write of writes) outcomes.set(write.verseId.toString(), null);
+  };
+
+  const flushWrites = async (): Promise<void> => {
+    if (pendingWrites.length === 0) return;
+    const group = pendingWrites;
+    pendingWrites = [];
+    try {
+      await writeGroup(group);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      const message = errorMessage(error);
+      if (group.length === 1) {
+        outcomes.set(group[0].verseId.toString(), message);
+        log.error(
+          { verseId: group[0].verseId.toString(), error: message },
+          'price lane verse write failed',
+        );
+        return;
+      }
+      // A bad row must not park its whole batch: retry one verse at a time so
+      // the failure is attributed to the row that caused it.
+      log.warn(
+        { verses: group.length, error: message },
+        'price lane batched write failed; retrying verse by verse',
+      );
+      for (const write of group) {
+        try {
+          await writeGroup([write]);
+        } catch (inner) {
+          if (deps.signal?.aborted) throw inner;
+          const innerMessage = errorMessage(inner);
+          outcomes.set(write.verseId.toString(), innerMessage);
+          log.error(
+            { verseId: write.verseId.toString(), error: innerMessage },
+            'price lane verse write failed',
+          );
+        }
+      }
+    }
+  };
+
   for (const verseId of verseIds) {
     const verseIdStr = verseId.toString();
     const rows = rowsByVerse.get(verseIdStr) ?? [];
@@ -601,17 +721,13 @@ async function runPriceBatch(
         );
         continue;
       }
-      if (write.rows.length > 0) {
-        const { sql, params, totals } = buildVerseUpdate(write);
-        const metrics = await query(deps.pool, sql, params);
-        const verseTotal =
-          totals === null ? null : await query(deps.pool, totals.sql, totals.params);
-        // The shared pacer bills row versions, not verses (the totals row
-        // counts too): every chain row the UPDATE touched plus the verse-level upsert.
-        await pacer.pace((metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0), deps.signal);
-        written += 1;
-      }
+      // Settle the outcome before the flush: a failed batch overwrites it with
+      // the per-verse error, and the later success path must not erase that.
       outcomes.set(verseIdStr, null);
+      if (write.rows.length > 0) {
+        pendingWrites.push(write);
+        if (pendingWrites.length >= writeBatchSize) await flushWrites();
+      }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       const message = errorMessage(error);
@@ -619,6 +735,7 @@ async function runPriceBatch(
       log.error({ verseId: verseIdStr, error: message }, 'price lane verse write failed');
     }
   }
+  await flushWrites();
 
   return { written, staleKept, outcomes };
 }
@@ -637,7 +754,7 @@ async function runPriceBatch(
 export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult> {
   const log = deps.logger ?? defaultLogger;
   deps.signal?.throwIfAborted();
-  const pacer = createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
+  const pacer = deps.pacer ?? createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
 
   // The rolling window is a per-round candidate source, not a per-batch one:
   // fetching it once keeps a multi-batch drain off the same Graph pages.

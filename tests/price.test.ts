@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { loadConfig } from '../src/config.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
@@ -517,11 +517,10 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     }
   });
 
-  it('spreads row writes across the round window (writeRate pacing)', async () => {
+  it('writes a candidate batch as one UPDATE and one upsert, and bills their row versions', async () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      // 6 row versions total at 6 rows/s: the pacer must hold the round open >= 1000ms.
       // Verse 1 = 3 chain rows + 1 verse_totals upsert, verse 2 = 1 chain row + 1 upsert.
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
       await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
@@ -532,12 +531,57 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       }
       world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
 
-      const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
-      world.deps.writeRate = 6;
+      const charges: number[] = [];
+      world.deps.pacer = { pace: async (rows: number) => { charges.push(rows); } };
+      const spy = vi.spyOn(world.pool, 'query');
+
       const result = await world.run();
-      const elapsed = performance.now() - startedAt;
+
       expect(result).toEqual({ scanned: 2, written: 2, staleKept: 0 });
-      expect(elapsed).toBeGreaterThanOrEqual(900); // 6 rows / 6 rows per second = 1000ms
+      const texts = spy.mock.calls.map((call) => String(call[0]));
+      expect(texts.filter((text) => text.includes('UPDATE verse_metrics'))).toHaveLength(1);
+      expect(texts.filter((text) => text.includes('INSERT INTO verse_totals'))).toHaveLength(1);
+      expect(charges).toEqual([6]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('retries a failed write batch verse by verse', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
+      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
+      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_C, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
+      await seedVerse(pool, { verseId: 2n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 1n * E18 });
+      for (const [graph, chainId] of [[world.graphA, CHAIN_A], [world.graphB, CHAIN_B], [world.graphC, CHAIN_C]] as const) {
+        graph.pools.push(poolUAsset0(chainId, 1n, Q96));
+      }
+      world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
+
+      const charges: number[] = [];
+      world.deps.pacer = { pace: async (rows: number) => { charges.push(rows); } };
+      const originalQuery = world.pool.query.bind(world.pool);
+      let failedBatch = false;
+      vi.spyOn(world.pool, 'query').mockImplementation(((
+        text: string,
+        params?: unknown[],
+      ) => {
+        // The batched UPDATE carries 4 params per row version (16 for this
+        // batch); the per-verse retry carries at most 10. Fail only the batch.
+        if (!failedBatch && text.includes('UPDATE verse_metrics') && (params?.length ?? 0) > 10) {
+          failedBatch = true;
+          return Promise.reject(new Error('synthetic batch failure'));
+        }
+        return originalQuery(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      const result = await world.run();
+
+      expect(failedBatch).toBe(true);
+      expect(result).toEqual({ scanned: 2, written: 2, staleKept: 0 });
+      expect(charges).toEqual([4, 2]);
     } finally {
       await world.pool.end();
     }

@@ -33,8 +33,11 @@ describe('shared write pacer', () => {
     vi.useFakeTimers();
     // 10 rows/s == 100ms per row.
     const pacer = createPacer(10);
-    // Ten minutes of reading before the first write must not grant a burst.
+    // Ten minutes of reading before the first write must not grant a burst:
+    // the first call is immediate, and the next one pays its own slot.
     vi.advanceTimersByTime(10 * 60_000);
+
+    await pacer.pace(1);
 
     let done = false;
     const pending = pacer.pace(1).then(() => {
@@ -47,8 +50,25 @@ describe('shared write pacer', () => {
     expect(done).toBe(true);
   });
 
+  it('charges only the part of a slot the write did not spend', async () => {
+    vi.useFakeTimers();
+    const pacer = createPacer(10); // 100ms per row
+    await pacer.pace(1);
+    vi.advanceTimersByTime(40); // the write took 40ms of its 100ms slot
+    let done = false;
+    const pending = pacer.pace(1).then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(59);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    await pending;
+    expect(done).toBe(true);
+  });
+
   it('runs the budget on the monotonic clock: a wall-clock step grants no burst', async () => {
-    // 50 rows/s == 20ms per row, on real timers: two rows must take >= 40ms in total.
+    // 50 rows/s == 20ms per row, on real timers: the first row is immediate,
+    // the next two pay their slots, so three rows take >= 40ms in total.
     const pacer = createPacer(50);
     const startedAt = performance.now();
     await pacer.pace(1);
@@ -56,11 +76,13 @@ describe('shared write pacer', () => {
     const wallNow = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(wallNow + 60 * 60_000);
     await pacer.pace(1);
-    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(35); // 2 rows = 40ms
+    await pacer.pace(1);
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(35); // 2 paced rows = 40ms
   });
 
   it('aborts a pacing wait with the lane shutdown signal', async () => {
-    const pacer = createPacer(1); // 10 rows = a 10s wait
+    const pacer = createPacer(1); // 10 rows = a 10s slot
+    await pacer.pace(10); // the first slot is immediate
     const controller = new AbortController();
     const pending = pacer.pace(10, controller.signal);
     controller.abort();

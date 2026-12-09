@@ -754,15 +754,15 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
       verse({ chainId: CHAIN_A, verseId, landed: [CHAIN_A] }),
     );
     // 4 repairs × 2 payload inserts (verse_metrics + verse_totals) = 8 row versions at
-    // 8 rows/s: the pacer must hold the round >= 1000ms. Read pacing is off so only
-    // the writes count.
+    // 8 rows/s. The first slot is immediate; the remaining 7 slots hold the
+    // round ≈875ms; assert 800 for timer slack. Read pacing is off so only the writes count.
     const world = await setupWorld(graphRows, { omniLimit: 0, writeRate: 8, readRate: 1_000_000 });
     try {
       const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
       const result = await world.run();
       const elapsed = performance.now() - startedAt;
       expect(result).toMatchObject({ fixed: 4, mismatched: 0, partial: false, errors: 0 });
-      expect(elapsed).toBeGreaterThanOrEqual(900); // 8 rows / 8 rows per second = 1000ms
+      expect(elapsed).toBeGreaterThanOrEqual(800);
     } finally {
       await world.pool.end();
     }

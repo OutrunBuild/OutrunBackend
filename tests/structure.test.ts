@@ -922,13 +922,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     ]);
     try {
       // 4 verses × 3 payload statements (verse_metrics upsert + two verse_totals upserts)
-      // = 12 row versions at 12 rows/s: the pacer must hold the round open >= 1000ms.
+      // = 12 row versions at 12 rows/s. The first slot is immediate; the
+      // remaining 11 slots hold the round open ≈917ms; assert 850 for timer slack.
       world.deps.writeRate = 12;
       const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
       const result = await world.run();
       const elapsed = performance.now() - startedAt;
       expect(result).toEqual({ scanned: 4, written: 4 });
-      expect(elapsed).toBeGreaterThanOrEqual(900); // 12 rows / 12 rows per second = 1000ms
+      expect(elapsed).toBeGreaterThanOrEqual(850);
     } finally {
       await world.pool.end();
     }

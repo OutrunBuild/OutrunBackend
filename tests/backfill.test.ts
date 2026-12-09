@@ -401,12 +401,13 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     const reader = new FakeReader(rows, 3);
     const treasury = createFakeTreasury(new Set(rows.map((row) => row.verseId.toString())));
     // 3 verses × (verse_metrics upsert + verse_totals upsert + the treasury snapshot row)
-    // = 9 row versions at 9 rows/s: the pacer must hold the run >= 1000ms.
+    // = 9 row versions at 9 rows/s, billed once per verse (3 rows = 333ms). The
+    // first verse is immediate; the next two hold the run ≈667ms; assert 600 for timer slack.
     const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
     const result = await backfill({ ...baseDeps(reader, treasury), rate: 9 });
     const elapsed = performance.now() - startedAt;
     expect(result.chains[0]).toMatchObject({ scanned: 3, written: 3, treasurySynced: 3 });
-    expect(elapsed).toBeGreaterThanOrEqual(900); // 9 rows / 9 rows per second = 1000ms
+    expect(elapsed).toBeGreaterThanOrEqual(600);
   });
 
   it('starts from its own cursor (0) even when the live structure bookmark is at head', async () => {

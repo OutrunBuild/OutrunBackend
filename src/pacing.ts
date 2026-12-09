@@ -10,10 +10,11 @@
 // reading the Graph before their first write; a construction-time clock would
 // let all of that elapsed time accrue into one unbounded write burst.
 //
-// Schedule, not accumulated credit: each call reserves its own cost on a
-// monotonic next-write timestamp. Idle time never becomes a license to burst —
-// after an hour of silence the next write still pays its own duration, which is
-// what keeps the 500 rows/s budget meaningful under a rolling window.
+// Schedule, not accumulated credit: each call reserves a slot on a monotonic
+// next-write timestamp and returns when that slot starts. The first call is
+// immediate; a later call waits only for the part of its slot the previous
+// write did not already spend. A write that overran its slot is not penalized,
+// and idle time never becomes a license to burst.
 
 export type Pacer = { pace(rows: number, signal?: AbortSignal): Promise<void> };
 
@@ -39,7 +40,7 @@ export function createPacer(rowsPerSecond: number): Pacer {
       if (nextAt === null) nextAt = now;
       const scheduled = Math.max(now, nextAt);
       nextAt = scheduled + cost;
-      const wait = nextAt - now;
+      const wait = scheduled - now;
       if (wait <= 1) return;
       if (signal === undefined) {
         await new Promise((resolve) => setTimeout(resolve, wait));
