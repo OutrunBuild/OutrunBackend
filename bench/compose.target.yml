@@ -1,0 +1,26 @@
+# Target-machine Postgres settings for a 4 vCPU / 8 GB box.
+# Usage:
+#   docker compose -f docker-compose.yml -f bench/compose.target.yml up -d --wait postgres
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - max_connections=50
+      - -c
+      - wal_compression=on
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - min_wal_size=1GB
+    shm_size: 1gb
