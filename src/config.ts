@@ -121,7 +121,7 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
   RECOMPUTE_TOKEN: z.string().min(1),
   PRICE_LANE_MS: z.coerce.number().int().positive().default(600000),
-  WRITE_RATE: z.coerce.number().int().positive().default(500),
+  WRITE_RATE: z.coerce.number().int().positive().default(2000),
   // A site write awaits the recompute call; cap the request well below the
   // structure lane's 5-minute round so a slow batch can never pin the caller.
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),

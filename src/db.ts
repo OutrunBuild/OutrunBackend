@@ -142,3 +142,50 @@ export function queryLongWithRetry<Row extends QueryResultRow>(
 ): Promise<QueryResult<Row>> {
   return withDeadlockRetry(() => queryLong<Row>(pool, sql, params));
 }
+
+const CONNECTION_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ESHUTDOWN',
+]);
+const CONNECTION_ERROR_PATTERNS = [
+  /timeout exceeded when trying to connect/i,
+  /connection terminated/i,
+  /has encountered a connection error/i,
+  /cannot use a pool after calling end/i,
+];
+
+/**
+ * A failure no per-row retry can fix: the pool cannot reach the server. A
+ * batch writer that falls back to one-row statements here turns one outage
+ * into one pool-acquisition timeout per row, so the lane must abort the round
+ * and let the next tick retry the whole unit instead.
+ */
+export function isConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string') {
+    if (code.startsWith('08')) return true; // SQLSTATE class 08: connection exception
+    if (code === '57P01' || code === '57P02' || code === '57P03') return true; // shutdown states
+    if (CONNECTION_ERROR_CODES.has(code)) return true;
+  }
+  return CONNECTION_ERROR_PATTERNS.some((pattern) => pattern.test(error.message));
+}
+
+/**
+ * Whether a failed batch write is worth retrying one row at a time. Only a
+ * row-scoped data/integrity error (SQLSTATE class 22/23) is: the rest — a lost
+ * connection, a server shutdown, a statement timeout under load, schema drift,
+ * an unknown error — applies to the whole round, and per-row retries would
+ * multiply it into one slow failure per row instead of failing once.
+ */
+export function canRetryPerRow(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && (code.startsWith('22') || code.startsWith('23'));
+}

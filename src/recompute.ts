@@ -139,7 +139,7 @@ function singleVerseReader(reader: GraphReader): GraphReader {
 /** Same targeting for price: only the forced dirty(price) candidate, no hour sweep. */
 function singleVersePriceReader(reader: PriceGraphReader): PriceGraphReader {
   return {
-    async fetchActiveVerseIds() {
+    async fetchHourBuckets() {
       return [];
     },
     fetchMainPools(chainId, verseIds) {
@@ -238,6 +238,9 @@ async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: big
     reader: singleVersePriceReader(deps.priceReader),
     dirty,
     logger: log,
+    // A verse-scoped lane must not read the hour window or advance the shared
+    // bucket cursor; the timed lane owns that ingestion.
+    ingestHourBuckets: false,
   });
   if (price.written !== 1) {
     throw new RecomputeError('market cap recompute wrote no row');

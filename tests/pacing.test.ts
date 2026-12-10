@@ -66,6 +66,30 @@ describe('shared write pacer', () => {
     expect(done).toBe(true);
   });
 
+  it('does not queue a small write behind a large call’s whole budget', async () => {
+    vi.useFakeTimers();
+    const pacer = createPacer(100); // 10ms per row; one 32-row slice is 320ms
+    await pacer.pace(1); // the first write is immediate and arms the schedule
+    let bigDone = false;
+    let smallDone = false;
+    // 128 rows would be a 1280ms slot if reserved whole.
+    const big = pacer.pace(128).then(() => {
+      bigDone = true;
+    });
+    const small = pacer.pace(1).then(() => {
+      smallDone = true;
+    });
+    await vi.advanceTimersByTimeAsync(329);
+    expect(smallDone).toBe(false);
+    // The small write holds the slot right after the first slice.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(smallDone).toBe(true);
+    expect(bigDone).toBe(false);
+    await vi.runAllTimersAsync();
+    expect(bigDone).toBe(true);
+    await Promise.all([big, small]);
+  });
+
   it('runs the budget on the monotonic clock: a wall-clock step grants no burst', async () => {
     // 50 rows/s == 20ms per row, on real timers: the first row is immediate,
     // the next two pay their slots, so three rows take >= 40ms in total.

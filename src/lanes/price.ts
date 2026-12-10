@@ -1,8 +1,13 @@
 // Price lane: the 10-minute writer of the two per-chain market columns
 // (local_market_value_uasset, chain_market_cap_uasset on verse_metrics) and the
 // verse total (market_cap_uasset, one row in verse_totals).
-// Candidate set per round: verses with a VerseHourData bucket in the rolling
-// 1-hour window ∪ dirty(price) — swaps never trigger per-event.
+// Candidate set per round: verses with a VerseHourData bucket in the current
+// or last complete hour (hour-start aligned) ∪ dirty(price) — swaps never
+// trigger per-event. The same bucket read is the write source for
+// `verse_volume_hour`: the rollup lane sums the local table instead of
+// re-reading 25h every hour, and the daily reconcile repairs the local window.
+// The bucket rows are value-guarded, so a replay rewrites nothing and only
+// real changes bill the shared pacer.
 // The write unit is the batch: one UPDATE writes every landed chain row of up
 // to PRICE_WRITE_BATCH_VERSES verses, then one upsert writes their verse_totals
 // rows. A failed batch falls back to per-verse writes so one bad row does not
@@ -22,10 +27,20 @@ import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
 import { chunked as chunkedBy } from '../chunk.ts';
-import { queryWithRetry as query, readDatabaseNowPrecise } from '../db.ts';
+import { canRetryPerRow, queryWithRetry as query, readDatabaseNowPrecise } from '../db.ts';
 import { createSharedWritePacer, type Pacer } from '../pacing.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
-import { GRAPH_PAGE_MAX, GraphError, executeRaw } from '../ingest/graph.ts';
+import { GRAPH_PAGE_MAX, executeRaw } from '../ingest/graph.ts';
+import {
+  BUCKET_BATCH_ROWS,
+  HOUR_BUCKET_RETENTION_SECONDS,
+  advanceHourBucketThrough,
+  buildBucketUpsert,
+  createHourBucketReader,
+  readHourBucketThrough,
+  type BucketWrite,
+  type HourBucket,
+} from '../ingest/hour-buckets.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
 import {
@@ -40,7 +55,7 @@ import {
 } from '../metrics/derive.ts';
 import { raiseAssetAddress } from '../metrics/treasury-assets.ts';
 
-/** Rolling activity window that defines the candidate set. */
+/** Candidate window span from the current hour start (current + last complete hour). */
 export const PRICE_WINDOW_SECONDS = 3600n;
 
 const PRICE_BATCH_ROWS = 500;
@@ -50,6 +65,9 @@ const PRICE_BATCH_ROWS = 500;
  * trip, which dominate the lane's write cost at one statement per verse.
  */
 const PRICE_WRITE_BATCH_VERSES = 100;
+/** Hours of the 25h history one round ingests during a bootstrap/downtime fill. */
+const GAP_FILL_HOURS = 6n;
+const HOUR_SECONDS = 3600n;
 /**
  * Rows per dirty take. A batch size, not the round's work cap: the round is
  * bounded by the write rate, so the lane keeps taking batches until the queue
@@ -79,16 +97,17 @@ export type PricePool = {
 
 export type PriceGraphReader = {
   /**
-   * Distinct verse ids with a VerseHourData bucket at/after `since` on the
-   * chain (keyset-paged on id, The Graph row cap respected). `signal` on
-   * either read is the caller's shutdown: the request in flight is cancelled
-   * at once and the read rejects with the abort itself.
+   * VerseHourData buckets at/after `since` on the chain (keyset-paged on id,
+   * The Graph row cap respected). The same rows are the candidate source and
+   * the local `verse_volume_hour` write. `signal` is the caller's shutdown: the
+   * request in flight is cancelled and the read rejects with the abort itself.
    */
-  fetchActiveVerseIds(
+  fetchHourBuckets(
     chainId: number,
     since: bigint,
     signal?: AbortSignal,
-  ): Promise<bigint[]>;
+    until?: bigint,
+  ): Promise<HourBucket[]>;
   /** Main pools by verse id on the chain (`Pool.verseId` is main-pool-only). */
   fetchMainPools(
     chainId: number,
@@ -96,15 +115,6 @@ export type PriceGraphReader = {
     signal?: AbortSignal,
   ): Promise<Map<string, PricePool>>;
 };
-
-const ACTIVE_HOURS_QUERY = `query ActiveHours($since: BigInt!, $afterId: ID!, $first: Int!) {
-  verseHourDatas(
-    where: { hourStart_gte: $since, id_gt: $afterId }
-    first: $first
-    orderBy: id
-    orderDirection: asc
-  ) { id verseId }
-}`;
 
 const MAIN_POOLS_QUERY = `query MainPools($ids: [BigInt!]!, $first: Int!) {
   pools(
@@ -115,8 +125,6 @@ const MAIN_POOLS_QUERY = `query MainPools($ids: [BigInt!]!, $first: Int!) {
   ) { verseId currency0 currency1 lastSqrtPriceX96 }
 }`;
 
-type HourPayload = { id: string; verseId: string };
-
 type PoolPayload = {
   verseId: string;
   currency0: string;
@@ -125,7 +133,7 @@ type PoolPayload = {
 };
 
 type PriceGraphBody = {
-  data?: { verseHourDatas?: HourPayload[]; pools?: PoolPayload[] };
+  data?: { pools?: PoolPayload[] };
   errors?: { message: string }[];
 };
 
@@ -141,38 +149,9 @@ async function execute(
 }
 
 export function createPriceGraphReader(config: Config): PriceGraphReader {
+  const buckets = createHourBucketReader(config);
   return {
-    async fetchActiveVerseIds(chainId, since, signal) {
-      const seen = new Set<string>();
-      let afterId = '';
-      while (true) {
-        const data = await execute(
-          config,
-          chainId,
-          ACTIVE_HOURS_QUERY,
-          {
-            since: since.toString(),
-            afterId,
-            first: GRAPH_PAGE_MAX,
-          },
-          signal,
-        );
-        const page = data?.verseHourDatas ?? [];
-        if (page.length === 0) return [...seen].map((id) => BigInt(id));
-        for (const row of page) seen.add(row.verseId);
-        if (page.length < GRAPH_PAGE_MAX) return [...seen].map((id) => BigInt(id));
-        // Ids are unique and ordered asc, so a full page's last row must move
-        // the cursor strictly forward — a port that repeats a page would loop.
-        const cursor = page[page.length - 1]!.id;
-        if (cursor <= afterId) {
-          throw new GraphError(
-            `subgraph for chain ${chainId} returned an hour page that does not advance the keyset cursor`,
-            chainId,
-          );
-        }
-        afterId = cursor;
-      }
-    },
+    fetchHourBuckets: buckets.fetchHourBuckets,
 
     async fetchMainPools(chainId, verseIds, signal) {
       const out = new Map<string, PricePool>();
@@ -219,6 +198,11 @@ export type PriceLaneDeps = {
   pacer?: Pacer;
   /** Override the 500-verse DB read batch (tests). */
   batchSize?: number;
+  /**
+   * False for the /recompute path: a verse-scoped lane must not ingest the
+   * hour window or advance the shared cursor. Defaults to true.
+   */
+  ingestHourBuckets?: boolean;
   /**
    * Wall-clock budget for draining dirty(price) this round (the worker passes
    * half the lane period). Absent or 0 keeps the single-batch behaviour for
@@ -555,8 +539,10 @@ function computeVerse(
 
 /**
  * One candidate batch: batch-load the verse rows and the main pools the
- * candidates need, then write in verse_id order (consistent lock order) in
- * write batches of `writeBatchSize` verses. A failed batch falls back to
+ * candidates need, then write batches of `writeBatchSize` verses in ascending
+ * verse_id order (deterministic statement content and fallback order; a
+ * multi-row UPDATE may still lock rows in a different order, so a deadlock is
+ * retried once and aborts the round if it recurs). A failed batch falls back to
  * per-verse writes so the failure is attributed to the row that caused it; the
  * caller settles the batch's dirty rows from the returned outcomes.
  */
@@ -633,8 +619,11 @@ async function runPriceBatch(
     const metrics = await query(deps.pool, sql, params);
     const verseTotal = totals === null ? null : await query(deps.pool, totals.sql, totals.params);
     // The shared pacer bills row versions, not verses (the totals row
-    // counts too): every chain row the UPDATE touched plus the verse-level upsert.
-    await pacer.pace((metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0), deps.signal);
+    // counts too): every chain row the UPDATE touched plus the verse-level
+    // upsert. The limiter reserves the bill in bounded slices, so a concurrent
+    // lane's small write is not queued behind the whole batch.
+    const billed = (metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0);
+    await pacer.pace(billed, deps.signal);
     written += writes.length;
     for (const write of writes) outcomes.set(write.verseId.toString(), null);
   };
@@ -647,6 +636,9 @@ async function runPriceBatch(
       await writeGroup(group);
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      // Only a row-scoped data/integrity error is worth one-row retries; any
+      // other failure (connection, timeout, unknown) aborts the round.
+      if (!canRetryPerRow(error)) throw error;
       const message = errorMessage(error);
       if (group.length === 1) {
         outcomes.set(group[0].verseId.toString(), message);
@@ -667,6 +659,7 @@ async function runPriceBatch(
           await writeGroup([write]);
         } catch (inner) {
           if (deps.signal?.aborted) throw inner;
+          if (!canRetryPerRow(inner)) throw inner;
           const innerMessage = errorMessage(inner);
           outcomes.set(write.verseId.toString(), innerMessage);
           log.error(
@@ -688,6 +681,7 @@ async function runPriceBatch(
       outcomes.set(verseIdStr, null);
       continue;
     }
+    let pendingFlush = false;
     try {
       deps.signal?.throwIfAborted();
       const write = computeVerse(
@@ -726,7 +720,7 @@ async function runPriceBatch(
       outcomes.set(verseIdStr, null);
       if (write.rows.length > 0) {
         pendingWrites.push(write);
-        if (pendingWrites.length >= writeBatchSize) await flushWrites();
+        pendingFlush = pendingWrites.length >= writeBatchSize;
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
@@ -734,6 +728,10 @@ async function runPriceBatch(
       outcomes.set(verseIdStr, message);
       log.error({ verseId: verseIdStr, error: message }, 'price lane verse write failed');
     }
+    // A flush failure belongs to the whole batch, not to the verse that
+    // triggered it: keep it outside the per-verse catch so it aborts the round
+    // before any outcome can settle a dirty row whose write did not happen.
+    if (pendingFlush) await flushWrites();
   }
   await flushWrites();
 
@@ -741,11 +739,11 @@ async function runPriceBatch(
 }
 
 /**
- * One price-lane round: the rolling 1-hour activity buckets per chain plus
- * dirty(price), processed in batches. The round is bounded by the write rate,
- * not by a fixed row count: with a drain budget the lane keeps taking dirty
- * batches until the queue drains (a short batch) or the budget is spent.
- * Without one (the /recompute request path) it takes exactly one batch.
+ * One price-lane round: the current + last complete hour's activity buckets
+ * per chain plus dirty(price), processed in batches. The round is bounded by
+ * the write rate, not by a fixed row count: with a drain budget the lane keeps
+ * taking dirty batches until the queue drains (a short batch) or the budget is
+ * spent. Without one (the /recompute request path) it takes exactly one batch.
  *
  * Each batch settles its dirty rows from that batch's outcomes before the next
  * take: takeDirty is a plain SELECT (it does not claim rows), so an unsettled
@@ -756,20 +754,102 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
   deps.signal?.throwIfAborted();
   const pacer = deps.pacer ?? createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
 
-  // The rolling window is a per-round candidate source, not a per-batch one:
-  // fetching it once keeps a multi-batch drain off the same Graph pages.
-  const since = BigInt(Math.floor(Date.now() / 1000)) - PRICE_WINDOW_SECONDS;
+  // The current + last complete hour is the per-round candidate source (swaps
+  // never trigger per-event). The hour-start alignment matters: a timestamp
+  // window (`now - 1h`) would drop the previous bucket the moment a new hour
+  // starts, leaving a swap from the previous hour unpriced. The same read is
+  // the local `verse_volume_hour` write for the rollup lane. A persisted
+  // cursor fills the older 25h history once after a start/downtime in bounded
+  // chunks; the steady state reads only the window.
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  const hourStart = (nowSec / HOUR_SECONDS) * HOUR_SECONDS;
+  const lastCompletedHour = hourStart - HOUR_SECONDS;
+  const windowSince = hourStart - PRICE_WINDOW_SECONDS;
   const windowCandidates = new Map<string, bigint>();
+
+  const upsertBuckets = async (buckets: readonly HourBucket[]): Promise<void> => {
+    const writes: BucketWrite[] = buckets.map((bucket) => ({
+      verseId: bucket.verseId.toString(),
+      chainId: bucket.chainId,
+      hourStart: bucket.hourStart.toString(),
+      volume: bucket.volumeUAsset.toString(),
+    }));
+    for (const batch of chunkedBy(writes, BUCKET_BATCH_ROWS)) {
+      deps.signal?.throwIfAborted();
+      if (batch.length === 0) continue;
+      const { sql, params } = buildBucketUpsert(batch);
+      const result = await query(deps.pool, sql, params);
+      // Value-guarded upsert: only real changes bill the shared pacer.
+      const changed = result.rowCount ?? 0;
+      if (changed > 0) await pacer.pace(changed, deps.signal);
+    }
+  };
+
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
+    // The request path (recompute) must not read or write the shared bucket
+    // window, nor move its cursor; this gates the whole per-chain section.
+    if (deps.ingestHourBuckets === false) continue;
+    // Older history: only when the cursor has not reached the last completed
+    // hour (a fresh database or a worker outage). Bounded to GAP_FILL_HOURS per
+    // round so one bootstrap cannot pin the lane for the whole 25h window.
     try {
-      const active = await deps.reader.fetchActiveVerseIds(chainId, since, deps.signal);
-      for (const verseId of active) windowCandidates.set(verseId.toString(), verseId);
+      const through = await readHourBucketThrough(deps.pool, chainId);
+      const earliest = hourStart - HOUR_BUCKET_RETENTION_SECONDS;
+      const resumed = through === null ? earliest : through + HOUR_SECONDS;
+      // A cursor older than the retention (a long outage) resumes from the
+      // oldest retained hour, not from months of history the rollup prunes.
+      const from = resumed > earliest ? resumed : earliest;
+      if (from <= lastCompletedHour) {
+        const chunkEnd =
+          from + (GAP_FILL_HOURS - 1n) * HOUR_SECONDS < lastCompletedHour
+            ? from + (GAP_FILL_HOURS - 1n) * HOUR_SECONDS
+            : lastCompletedHour;
+        const gap = await deps.reader.fetchHourBuckets(
+          chainId,
+          from,
+          deps.signal,
+          chunkEnd + HOUR_SECONDS,
+        );
+        await upsertBuckets(gap);
+        // Advance only after the rows commit; a failed fill retries the same
+        // range next round.
+        await advanceHourBucketThrough(deps.pool, chainId, chunkEnd);
+      }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       log.error(
         { chainId, error: errorMessage(error) },
-        'price lane rolling-window query failed; chain contributes no candidates this round',
+        'price lane hour-bucket history fill failed; the cursor stays at the previous hour',
+      );
+    }
+
+    let buckets: HourBucket[];
+    try {
+      buckets = await deps.reader.fetchHourBuckets(chainId, windowSince, deps.signal);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      log.error(
+        { chainId, error: errorMessage(error) },
+        'price lane hour-bucket read failed; chain contributes no candidates this round',
+      );
+      continue;
+    }
+    for (const bucket of buckets) {
+      windowCandidates.set(bucket.verseId.toString(), bucket.verseId);
+    }
+    try {
+      await upsertBuckets(buckets);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error;
+      // A row-scoped error leaves the other buckets and this round's pricing
+      // intact; anything else (connection, timeout, unknown) aborts the round.
+      if (!canRetryPerRow(error)) throw error;
+      // The price write can still proceed from the read rows; the missing
+      // bucket rows are retried next round and the reconcile repairs them.
+      log.error(
+        { chainId, error: errorMessage(error) },
+        'price lane hour-bucket write failed; chain volume rows stay stale this round',
       );
     }
   }

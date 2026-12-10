@@ -243,7 +243,7 @@ async function setupWorld(rows: FakeVerse[] = [], options: WorldOptions = {}): P
       },
     },
     priceReader: {
-      fetchActiveVerseIds: async () => [],
+      fetchHourBuckets: async () => [],
       fetchMainPools: async () => new Map(),
     },
     logger: silentLogger,

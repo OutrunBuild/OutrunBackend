@@ -1,15 +1,19 @@
 // Rollup lane: the hourly writer of the two time-window metrics
 // (volume_uasset_24h, staking_apr).
 //
-// Volume: every round re-reads the VerseHourData buckets of the last 25 hours,
-// upserts them into verse_volume_hour (ON CONFLICT with an IS DISTINCT FROM
-// guard, so replaying a round rewrites nothing), and sums the 25 aligned
-// buckets ending at the current, still-filling hour. The current partial hour
-// is deliberately part of that 25-bucket window: it is the newest whole-hour
-// bucket the indexer exposes and is what makes "trailing 24h + current hour"
-// the 25-bucket sum. The verse-wide sum (all landed chains share one uAsset
-// symbol by contract design) is written to the single verse_totals row (one
-// verse, one row), never fanned out to verse_metrics.
+// Volume: the price lane ingests the current + previous hour's VerseHourData
+// into verse_volume_hour and fills older history in bounded chunks; this lane
+// sums the local table over the 24h window (the current partial bucket included
+// via the 25-bucket retention). A normal round reads no buckets from the Graph,
+// except a tick that lands before the price lane's post-boundary fill: it reads
+// that one-hour gap itself. Only when a chain's ingestion cursor is behind the
+// last complete hour (a fresh database or an outage longer than the incremental
+// window) does it fetch the missing hours and fill them; a quiet hour with no
+// trades is ingested and does not trigger a read. The daily reconcile repairs
+// late value corrections; a bucket the subgraph no longer returns is left to
+// the 25h prune. The verse-wide sum (all landed chains share one uAsset symbol
+// by contract design) is written to the single verse_totals row (one verse,
+// one row), never fanned out to verse_metrics.
 //
 // APR ((lastRate / startRate7d − 1) × 365 / 7): read from the subgraph's
 // mapping-maintained `Vault` row, the same hot row the site reads. The lane is
@@ -26,30 +30,54 @@
 // recompute (and the decay-to-zero candidate set) still needs; the commit is
 // what makes a bucket safe to forget. Both boundaries derive from the injected
 // clock, so tests can advance 25 hours without touching the wall clock.
-import { type Pool } from 'pg';
+import { DatabaseError, type Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
 import { chunked as chunkedBy } from '../chunk.ts';
-import { queryWithRetry as query } from '../db.ts';
+import {
+  canRetryPerRow,
+  isConnectionFailure,
+  queryWithRetry as query,
+} from '../db.ts';
 import { createSharedWritePacer } from '../pacing.ts';
 import { GRAPH_PAGE_MAX, GraphError, executeRaw } from '../ingest/graph.ts';
+import {
+  BUCKET_BATCH_ROWS,
+  HOUR_BUCKET_RETENTION_SECONDS,
+  buildBucketUpsert,
+  createHourBucketReader,
+  readHourBucketThrough,
+  type BucketWrite,
+  type HourBucket,
+} from '../ingest/hour-buckets.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
 
 /** 25 hourly buckets are retained; older ones are deleted. */
-export const VOLUME_RETENTION_SECONDS = 25n * 3600n;
+export const VOLUME_RETENTION_SECONDS = HOUR_BUCKET_RETENTION_SECONDS;
 /** The sum covers the 24 full hours plus the current partial bucket. */
 export const VOLUME_WINDOW_HOURS = 24n;
 const HOUR_SECONDS = 3600n;
+/**
+ * Verses per batched volume write. One statement per verse would pay a round
+ * trip and a commit per candidate on every hourly round; this amortizes both
+ * while keeping the statement inside the 5 s timeout.
+ */
+const VOLUME_WRITE_BATCH_VERSES = 100;
 const DAY_SECONDS = 86_400n;
 const APR_WINDOW_DAYS = 7n;
 /** Re-read this much before the watermark so a boundary write is never lost. */
 const APR_WATERMARK_OVERLAP_SECONDS = 600n;
 const APR_SCALE = 1_000_000n;
-const BUCKET_BATCH_ROWS = 500;
 /** One vault maps to at most one verse; keep each mapping request under the cap. */
 const VERSE_MAP_BATCH = 500;
+/**
+ * APR rows per batched write. The weekly sweep can visit 50k vaults in one
+ * round; one statement per vault would put 50k pool checkouts into a single
+ * round, the same contention shape the volume writes had.
+ */
+const APR_WRITE_BATCH_VERSES = 100;
 /** Sweep pages per round; the stored cursor resumes the rest next round. */
 const SWEEP_PAGES_PER_ROUND = 50;
 /** The first sweep gets a larger budget so a cold start is not a 20-round ramp. */
@@ -87,12 +115,7 @@ const DECAY_BATCHES_PER_ROUND = 50;
 // Graph reader: the rollup documents (hand-written GraphQL over fetch)
 // ---------------------------------------------------------------------------
 
-export type RollupHourBucket = {
-  verseId: bigint;
-  chainId: number;
-  hourStart: bigint;
-  volumeUAsset: bigint;
-};
+export type RollupHourBucket = HourBucket;
 
 /** The mapping-maintained hot row the APR is read from (`Vault`). */
 export type RollupVault = {
@@ -113,11 +136,12 @@ export type RollupVaultPage = {
 };
 
 export type RollupGraphReader = {
-  /** Every VerseHourData bucket with hourStart >= since (keyset-paged on id). */
+  /** Every VerseHourData bucket with since <= hourStart < until (keyset-paged on id). */
   fetchHourBuckets(
     chainId: number,
     since: bigint,
     signal?: AbortSignal,
+    until?: bigint,
   ): Promise<RollupHourBucket[]>;
   /** One keyset page of vaults whose lastRateAt is at or after sinceSec. */
   fetchVaultsChangedPage(
@@ -135,21 +159,6 @@ export type RollupGraphReader = {
     signal?: AbortSignal,
   ): Promise<Map<string, bigint>>;
 };
-
-const HOUR_BUCKETS_QUERY = `query RollupHourBuckets($since: BigInt!, $afterId: ID!, $first: Int!) {
-  verseHourDatas(
-    where: { hourStart_gte: $since, id_gt: $afterId }
-    first: $first
-    orderBy: id
-    orderDirection: asc
-  ) {
-    id
-    chainId
-    verseId
-    hourStart
-    volumeUAsset
-  }
-}`;
 
 // The client is change-driven; `Vault.lastRateAt` and `Verse.yieldVault` are not
 // indexed in the current subgraph schema, so the indexer should add `@index` to
@@ -199,14 +208,6 @@ const VERSE_IDS_BY_VAULT_QUERY = `query RollupVerseIdsByVault($vaults: [Bytes!]!
   }
 }`;
 
-type HourPayload = {
-  id: string;
-  chainId: number;
-  verseId: string;
-  hourStart: string;
-  volumeUAsset: string;
-};
-
 type VaultPayload = {
   id: string;
   vault: string;
@@ -219,7 +220,6 @@ type VaultPayload = {
 type VerseIdPayload = { verseId: string; yieldVault: string | null };
 
 type RollupGraphData = {
-  verseHourDatas?: HourPayload[];
   vaults?: VaultPayload[];
   verses?: VerseIdPayload[];
   _meta?: { block?: { timestamp?: number | string }; hasIndexingErrors?: boolean };
@@ -247,39 +247,6 @@ async function execute(
   return (data ?? {}) as RollupGraphData;
 }
 
-/**
- * Walks an id-keyset document to exhaustion. A full page whose last id does not
- * move the cursor forward is a broken port, not an empty result — throw instead
- * of looping forever, mirroring the ingest reader. `signal` is the caller's
- * shutdown: the request in flight is cancelled at once.
- */
-async function walk<T extends { id: string }>(
-  config: Config,
-  chainId: number,
-  document: string,
-  variables: (afterId: string) => Record<string, unknown>,
-  pick: (data: RollupGraphData) => T[] | undefined,
-  signal?: AbortSignal,
-): Promise<T[]> {
-  const rows: T[] = [];
-  let afterId = '';
-  while (true) {
-    const data = await execute(config, chainId, document, variables(afterId), signal);
-    const page = pick(data) ?? [];
-    if (page.length === 0) return rows;
-    rows.push(...page);
-    if (page.length < GRAPH_PAGE_MAX) return rows;
-    const cursor = page[page.length - 1]!.id;
-    if (cursor <= afterId) {
-      throw new GraphError(
-        `subgraph for chain ${chainId} returned a page that does not advance the keyset cursor`,
-        chainId,
-      );
-    }
-    afterId = cursor;
-  }
-}
-
 function parseVaultPageMeta(meta: RollupGraphData['_meta']): Pick<
   RollupVaultPage,
   'headTimestamp' | 'hasIndexingErrors'
@@ -295,23 +262,9 @@ function parseVaultPageMeta(meta: RollupGraphData['_meta']): Pick<
 }
 
 export function createRollupGraphReader(config: Config): RollupGraphReader {
+  const buckets = createHourBucketReader(config);
   return {
-    async fetchHourBuckets(chainId, since, signal) {
-      const rows = await walk<HourPayload>(
-        config,
-        chainId,
-        HOUR_BUCKETS_QUERY,
-        (afterId) => ({ since: since.toString(), afterId, first: GRAPH_PAGE_MAX }),
-        (data) => data.verseHourDatas,
-        signal,
-      );
-      return rows.map((row) => ({
-        verseId: BigInt(row.verseId),
-        chainId: row.chainId,
-        hourStart: BigInt(row.hourStart),
-        volumeUAsset: BigInt(row.volumeUAsset),
-      }));
-    },
+    fetchHourBuckets: buckets.fetchHourBuckets,
 
     async fetchVaultsChangedPage(chainId, sinceSec, afterId, signal) {
       const data = await execute(
@@ -465,27 +418,6 @@ export function computeVaultApr(vault: RollupVault, nowSec: bigint): string | nu
   );
 }
 
-type BucketWrite = { verseId: string; chainId: number; hourStart: string; volume: string };
-
-/** One multi-row upsert per batch: replaying the same hour is value-idempotent. */
-function buildBucketUpsert(batch: readonly BucketWrite[]): { sql: string; params: unknown[] } {
-  const params: unknown[] = [];
-  const tuples = batch.map((row) => {
-    params.push(row.verseId, row.chainId, row.hourStart, row.volume);
-    const last = params.length;
-    return `($${last - 3}::numeric, $${last - 2}::int, TIMESTAMPTZ 'epoch' + $${last - 1}::bigint * INTERVAL '1 second', $${last}::numeric)`;
-  });
-  return {
-    sql: `
-      INSERT INTO verse_volume_hour (verse_id, chain_id, hour_start, volume_uasset)
-      VALUES ${tuples.join(', ')}
-      ON CONFLICT (verse_id, chain_id, hour_start)
-      DO UPDATE SET volume_uasset = EXCLUDED.volume_uasset
-      WHERE verse_volume_hour.volume_uasset IS DISTINCT FROM EXCLUDED.volume_uasset`,
-    params,
-  };
-}
-
 type CandidateRow = { verse_id: string };
 type VolumeSumRow = { verse_id: string; volume: string | null };
 
@@ -527,9 +459,9 @@ async function readAprState(pool: Pool, chainId: number): Promise<AprState | nul
 
 /**
  * One rollup round:
- *  1. refresh the 25h bucket window from each chain's VerseHourData;
- *  2. recompute the verse-wide 24h volume from the table (candidates include
- *     verses whose only remaining rows are stale — they must decay to 0);
+ *  1. fill the bucket hours a chain's ingestion cursor has not covered;
+ *  2. recompute the verse-wide 24h volume from the local table (candidates
+ *     include verses whose only remaining rows are stale — they decay to 0);
  *  3. recompute APR per verse from the changed `Vault` rows, plus a bounded
  *     backlog sweep, writing null / 0 / ratio;
  *  4. commit those writes, then prune buckets older than 25h.
@@ -545,13 +477,45 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   const sweepIntervalSeconds = deps.sweepIntervalSeconds ?? SWEEP_INTERVAL_SECONDS;
   const decayBatchRows = deps.decayBatchRows ?? DECAY_BATCH_ROWS;
 
-  // --- 1. Refresh the hour buckets (idempotent upsert). ----------------------
+  // --- 1. Fill the hour-bucket gap only when ingestion is behind. ----------
+  // The price lane advances `hour_bucket_state.through_hour` after each
+  // successful window read, so the cursor, not the presence of rows, is the
+  // coverage signal: a quiet hour with no trades produces no rows but is fully
+  // ingested. A fresh database (null cursor) or an outage leaves the cursor
+  // behind the last completed hour; only then fetch the missing hours.
+  const hourStart = (now / HOUR_SECONDS) * HOUR_SECONDS;
+  const windowStart = hourStart - VOLUME_WINDOW_HOURS * HOUR_SECONDS;
+  const lastCompletedHour = hourStart - HOUR_SECONDS;
   const sinceHour = now - VOLUME_RETENTION_SECONDS;
   let upsertedBuckets = 0;
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
+    let through: bigint | null;
     try {
-      const buckets = await deps.reader.fetchHourBuckets(chainId, sinceHour, deps.signal);
+      through = await readHourBucketThrough(deps.pool, chainId);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      log.error(
+        { chainId, error: errorMessage(error) },
+        'rollup lane hour-bucket cursor read failed; chain is not filled this round',
+      );
+      continue;
+    }
+    if (through !== null && through >= lastCompletedHour) continue;
+    // A null cursor is a fresh database: read the whole retention window. A
+    // lagging cursor is a gap: read only the hours after it, clamped to the
+    // retention floor so an outage longer than 25h cannot walk past it.
+    const resumed = through === null ? sinceHour : through + HOUR_SECONDS;
+    const from = resumed > sinceHour ? resumed : sinceHour;
+    try {
+      // Bound the read to complete hours: the current partial bucket belongs
+      // to the price lane's window and must not extend the gap read.
+      const buckets = await deps.reader.fetchHourBuckets(
+        chainId,
+        from,
+        deps.signal,
+        lastCompletedHour + HOUR_SECONDS,
+      );
       const writes: BucketWrite[] = buckets.map((bucket) => ({
         verseId: bucket.verseId.toString(),
         chainId: bucket.chainId,
@@ -571,18 +535,19 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-      // A failed chain read contributes no new buckets this round; the stored
-      // rows still decay correctly, so the lane continues with the others.
+      // A database failure aborts the round: the local table is the sum's only
+      // source, so continuing would publish a gapped 24h volume as healthy.
+      // Only a Graph read failure is best-effort; the stored rows still decay.
+      if (!(error instanceof GraphError)) throw error;
       log.error(
         { chainId, error: errorMessage(error) },
-        'rollup lane hour-bucket read failed; chain contributes no new buckets this round',
+        'rollup lane hour-bucket fill failed; chain contributes no new buckets this round',
       );
     }
   }
   deps.signal?.throwIfAborted();
 
   // --- 2. Volume: candidates and the aligned 25-bucket sum. -----------------
-  const windowStart = (now / HOUR_SECONDS) * HOUR_SECONDS - VOLUME_WINDOW_HOURS * HOUR_SECONDS;
   // Candidates the windowed sum cannot produce: verses holding a stored
   // nonzero volume that must decay even after their buckets leave the window.
   // A verse with no trades is a real zero from row creation
@@ -675,9 +640,20 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       // weekly sweep (or that vault's next accrual) maps it once the verse exists.
       if (verseId !== undefined) entries.push({ vault, verseId });
     }
-    // Lock order follows the same verse_id ordering as the volume writes.
+    // Stable verse_id order keeps the batch statements and per-row fallbacks
+    // deterministic; PostgreSQL may still acquire row locks in another order,
+    // so a deadlock is retried once and aborts the round if it recurs.
     entries.sort((a, b) => byBigint(a.verseId, b.verseId));
 
+    type AprWrite = {
+      verseId: bigint;
+      key: string;
+      apr: string | null;
+      lastRateAt: string | null;
+      /** Raw accrual time: the caller rewinds the watermark onto it. */
+      anchor: bigint;
+    };
+    const rows: AprWrite[] = [];
     for (const { vault, verseId } of entries) {
       const key = verseId.toString();
       // Product design: one settlement vault per verse, so the first chain wins.
@@ -698,9 +674,18 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       // A degraded row keeps no accrual anchor: the quiet-window decay must not
       // turn a failed read into a fabricated 0.
       const lastRateAt = degraded ? null : vault.lastRateAt.toString();
+      rows.push({ verseId, key, apr, lastRateAt, anchor: vault.lastRateAt });
+    }
+
+    /** One-row write: also the per-row fallback and the test seam's degrade path. */
+    const writeAprRow = async (row: AprWrite): Promise<void> => {
       try {
-        if (deps.hooks?.failVerseWrite?.(verseId) === true) {
-          throw new Error('forced APR write failure (test seam)');
+        if (deps.hooks?.failVerseWrite?.(row.verseId) === true) {
+          // A row-scoped numeric failure exercises the degrade path; any other
+          // error class aborts the round instead of degrading one row.
+          throw Object.assign(new Error('forced APR write failure (test seam)'), {
+            code: '22003',
+          });
         }
         const result = await query(
           deps.pool,
@@ -711,20 +696,22 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
              AND (staking_apr IS DISTINCT FROM $2::numeric
                   OR last_rate_at IS DISTINCT FROM $3::bigint
                   OR apr_chain_id IS DISTINCT FROM $4::int)`,
-          [key, apr, lastRateAt, chainId],
+          [row.key, row.apr, row.lastRateAt, chainId],
         );
         if ((result.rowCount ?? 0) > 0) {
-          writtenVerses.add(key);
+          writtenVerses.add(row.key);
           await pacer.pace(result.rowCount ?? 0, deps.signal);
         } else {
           // Equal values (idempotent replay) or the verse_totals row is missing;
           // the caller tells the two apart with one conditional dirty probe.
-          outcome.noWrite.push(verseId);
-          trackUnsettle(vault.lastRateAt);
+          outcome.noWrite.push(row.verseId);
+          trackUnsettle(row.anchor);
         }
       } catch (error) {
+        if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+        if (!canRetryPerRow(error)) throw error;
         outcome.ok = false;
-        trackUnsettle(vault.lastRateAt);
+        trackUnsettle(row.anchor);
         // A failed write must not leave a stale anchor for the decay to turn into
         // a fabricated 0: degrade the row (NULL anchor = decay skips it) and let
         // the caller's rewind retry it next round.
@@ -732,18 +719,80 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
           await query(
             deps.pool,
             `UPDATE verse_totals SET last_rate_at = NULL WHERE verse_id = $1::numeric`,
-            [key],
+            [row.key],
           );
         } catch (degradeError) {
+          if (deps.signal?.aborted) throw degradeError;
+          if (!canRetryPerRow(degradeError)) throw degradeError;
           log.error(
-            { verseId: key, error: errorMessage(degradeError) },
+            { verseId: row.key, error: errorMessage(degradeError) },
             'rollup lane APR row degrade failed',
           );
         }
         log.error(
-          { verseId: key, error: errorMessage(error) },
+          { verseId: row.key, error: errorMessage(error) },
           'rollup lane APR write failed; row degraded and rewound for retry',
         );
+      }
+    };
+
+    /** One statement per 100 rows; RETURNING separates written from no-write. */
+    const writeAprBatch = async (batch: readonly AprWrite[]): Promise<void> => {
+      const params: unknown[] = [];
+      const tuples: string[] = [];
+      for (const row of batch) {
+        params.push(row.key, row.apr, row.lastRateAt, chainId);
+        const first = params.length - 3;
+        tuples.push(
+          `($${first}::numeric, $${first + 1}::numeric, $${first + 2}::bigint, $${first + 3}::int)`,
+        );
+      }
+      const result = await query<{ verse_id: string }>(
+        deps.pool,
+        `UPDATE verse_totals t
+         SET staking_apr = v.apr, last_rate_at = v.last_rate_at,
+             apr_chain_id = v.chain_id, updated_at = now()
+         FROM (VALUES ${tuples.join(', ')}) AS v(verse_id, apr, last_rate_at, chain_id)
+         WHERE t.verse_id = v.verse_id
+           AND (t.staking_apr IS DISTINCT FROM v.apr
+                OR t.last_rate_at IS DISTINCT FROM v.last_rate_at
+                OR t.apr_chain_id IS DISTINCT FROM v.chain_id)
+         RETURNING t.verse_id::text AS verse_id`,
+        params,
+      );
+      const updated = new Set(result.rows.map((row) => row.verse_id));
+      for (const row of batch) {
+        if (updated.has(row.key)) {
+          writtenVerses.add(row.key);
+        } else {
+          outcome.noWrite.push(row.verseId);
+          trackUnsettle(row.anchor);
+        }
+      }
+      await pacer.pace(result.rowCount ?? 0, deps.signal);
+    };
+
+    // The test seam forces one row's failure; those rows keep the single-row
+    // path, so the batch writer never sees them.
+    const soloRows: AprWrite[] = [];
+    const batchedRows: AprWrite[] = [];
+    for (const row of rows) {
+      if (deps.hooks?.failVerseWrite?.(row.verseId) === true) soloRows.push(row);
+      else batchedRows.push(row);
+    }
+    for (const row of soloRows) await writeAprRow(row);
+    for (const batch of chunkedBy(batchedRows, APR_WRITE_BATCH_VERSES)) {
+      deps.signal?.throwIfAborted();
+      try {
+        await writeAprBatch(batch);
+      } catch (error) {
+        if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+        if (!canRetryPerRow(error)) throw error;
+        log.warn(
+          { chainId, rows: batch.length, error: errorMessage(error) },
+          'rollup lane APR batch write failed; retrying row by row',
+        );
+        for (const row of batch) await writeAprRow(row);
       }
     }
     return outcome;
@@ -879,6 +928,9 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      // A database failure aborts the round; a Graph read failure only closes
+      // this chain's watermark for the next round.
+      if (error instanceof DatabaseError || isConnectionFailure(error)) throw error;
       incrementalOk = false;
       log.error(
         { chainId, error: errorMessage(error) },
@@ -1045,6 +1097,9 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      // Same split as the changed feed: database failures abort, Graph ones
+      // resume from the stored sweep cursor next round.
+      if (error instanceof DatabaseError || isConnectionFailure(error)) throw error;
       chainFailed = true;
       log.error(
         { chainId, error: errorMessage(error) },
@@ -1123,26 +1178,55 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
 
   // --- 4. Recompute + commit, THEN prune (the order is load-bearing). -------
   const sortedCandidates = [...candidateIds].map((id) => BigInt(id)).sort(byBigint);
-  for (const verseId of sortedCandidates) {
+  const writeVolumeBatch = async (ids: readonly bigint[]): Promise<void> => {
+    const params: unknown[] = [];
+    const tuples: string[] = [];
+    for (const verseId of ids) {
+      params.push(verseId.toString(), volumeByVerse.get(verseId.toString()) ?? '0');
+      const first = params.length - 1;
+      tuples.push(`($${first}::numeric, $${first + 1}::numeric)`);
+    }
+    const result = await query<{ verse_id: string }>(
+      deps.pool,
+      `UPDATE verse_totals t
+       SET volume_uasset_24h = v.volume, updated_at = now()
+       FROM (VALUES ${tuples.join(', ')}) AS v(verse_id, volume)
+       WHERE t.verse_id = v.verse_id
+         AND t.volume_uasset_24h IS DISTINCT FROM v.volume
+       RETURNING t.verse_id::text AS verse_id`,
+      params,
+    );
+    for (const row of result.rows) writtenVerses.add(row.verse_id);
+    await pacer.pace(result.rowCount ?? 0, deps.signal);
+  };
+  for (let start = 0; start < sortedCandidates.length; start += VOLUME_WRITE_BATCH_VERSES) {
     deps.signal?.throwIfAborted();
-    const key = verseId.toString();
+    const batch = sortedCandidates.slice(start, start + VOLUME_WRITE_BATCH_VERSES);
     try {
-      const volume = volumeByVerse.get(key) ?? '0';
-      const result = await query(
-        deps.pool,
-        `UPDATE verse_totals
-         SET volume_uasset_24h = $2::numeric, updated_at = now()
-         WHERE verse_id = $1::numeric
-           AND volume_uasset_24h IS DISTINCT FROM $2::numeric`,
-        [key, volume],
-      );
-      if ((result.rowCount ?? 0) > 0) {
-        writtenVerses.add(key);
-        await pacer.pace(result.rowCount ?? 0, deps.signal);
-      }
+      await writeVolumeBatch(batch);
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-      log.error({ verseId: key, error: errorMessage(error) }, 'rollup lane volume write failed');
+      // An unreachable pool cannot be fixed by smaller statements: fall back
+      // only for failures a single row can avoid (data/integrity errors).
+      if (!canRetryPerRow(error)) throw error;
+      log.warn(
+        { verses: batch.length, error: errorMessage(error) },
+        'rollup lane volume batch write failed; retrying verse by verse',
+      );
+      // A bad row must not park the rest of its batch: retry one verse at a
+      // time so the failure is attributed to the row that caused it.
+      for (const verseId of batch) {
+        try {
+          await writeVolumeBatch([verseId]);
+        } catch (inner) {
+          if (deps.signal?.aborted) throw inner;
+          if (!canRetryPerRow(inner)) throw inner;
+          log.error(
+            { verseId: verseId.toString(), error: errorMessage(inner) },
+            'rollup lane volume write failed',
+          );
+        }
+      }
     }
   }
 

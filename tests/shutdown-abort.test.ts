@@ -221,12 +221,12 @@ describe('subgraph readers under a shutdown abort', () => {
     expect(settled).toBe(controller.signal.reason);
   });
 
-  it('fetchActiveVerseIds stops paging at the abort', async () => {
+  it('fetchHourBuckets stops paging at the abort', async () => {
     const chainId = config.chains[0] as number;
     const reader = createPriceGraphReader(config);
     const controller = new AbortController();
     const settled = await settledAfterAbort(
-      reader.fetchActiveVerseIds(chainId, 0n, controller.signal),
+      reader.fetchHourBuckets(chainId, 0n, controller.signal),
       controller,
     );
     expect(settled).toBe(controller.signal.reason);
@@ -324,9 +324,12 @@ describe('governor reader under a shutdown abort', () => {
   });
 });
 
-describe('rollup lane under a shutdown abort', () => {
+describe.skipIf(databaseUrl === '')('rollup lane under a shutdown abort', () => {
   it('leaves while the hour-bucket read is in flight, with the abort as the reason', async () => {
-    const pool = unopenedPool();
+    // An empty table and cursor force the 25h fill, whose Graph read is the
+    // hanging request under test.
+    const pool = createDatabasePool(databaseUrl);
+    await pool.query('TRUNCATE verse_volume_hour, hour_bucket_state');
     const controller = new AbortController();
     try {
       const settled = await settledAfterAbort(
@@ -494,6 +497,11 @@ describe.skipIf(databaseUrl === '')('reconcile lane under a shutdown abort', () 
       return { verses: [], headBlock: 0n };
     },
   };
+  const idleHourBuckets = {
+    async fetchHourBuckets() {
+      return [];
+    },
+  };
   const startStamp = async (pool: Pool): Promise<number> => {
     const { rows } = await pool.query(`SELECT 1 FROM service_heartbeat WHERE id = $1`, [
       RECONCILE_START_ID,
@@ -511,6 +519,7 @@ describe.skipIf(databaseUrl === '')('reconcile lane under a shutdown abort', () 
           pool,
           config,
           reader: createGraphReader(config),
+          hourBuckets: idleHourBuckets,
           ports: idlePorts,
           dirty: createDirtyStore(pool),
           governors,
@@ -528,6 +537,7 @@ describe.skipIf(databaseUrl === '')('reconcile lane under a shutdown abort', () 
         pool,
         config,
         reader: emptyGraphReader,
+        hourBuckets: idleHourBuckets,
         ports: idlePorts,
         dirty: createDirtyStore(pool),
         governors,
@@ -556,6 +566,7 @@ describe.skipIf(databaseUrl === '')('reconcile lane under a shutdown abort', () 
         pool: traced,
         config,
         reader: emptyGraphReader,
+        hourBuckets: idleHourBuckets,
         ports: idlePorts,
         dirty: createDirtyStore(pool),
         governors,
@@ -582,6 +593,7 @@ describe.skipIf(databaseUrl === '')('reconcile lane under a shutdown abort', () 
         pool,
         config,
         reader: emptyGraphReader,
+        hourBuckets: idleHourBuckets,
         ports: idlePorts,
         dirty: createDirtyStore(pool),
         governors,

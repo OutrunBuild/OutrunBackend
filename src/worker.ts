@@ -39,6 +39,7 @@ import { dirtyRefKey, type DirtyRow, type DirtyStore } from './ingest/dirty.ts';
 import { createSharedWritePacer } from './pacing.ts';
 import { openBackfillGateIfReady } from './ingest/gate.ts';
 import type { GraphReader, TreasuryEventReader } from './ingest/graph.ts';
+import { createHourBucketReader } from './ingest/hour-buckets.ts';
 import type { WatermarkStore } from './ingest/watermark.ts';
 import { beatHeartbeat } from './ingest/watermark.ts';
 import { runPriceLane, type PriceGraphReader } from './lanes/price.ts';
@@ -1064,12 +1065,14 @@ async function main(): Promise<void> {
       process.exit(1);
     },
     // The daily reconcile lane reuses the structure lane's Graph reader/RPC
-    // ports and the treasury lane's governor resolver: no new external surface.
+    // ports, the treasury lane's governor resolver, and the same subgraph
+    // endpoint for the 25h bucket repair: no new external surface.
     reconcile: (signal) =>
       runReconcile({
         pool: runtime.pool,
         config: runtime.config,
         reader: runtime.structure.reader,
+        hourBuckets: createHourBucketReader(runtime.config),
         ports: runtime.structure.ports,
         dirty: runtime.structure.dirty,
         governors: runtime.treasury.governors,

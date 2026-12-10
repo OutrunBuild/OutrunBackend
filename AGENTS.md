@@ -26,7 +26,7 @@
 
 ## 2. 命令
 
-前置：Node `>=26 <27`、pnpm 11.24、本地 Postgres 16（`docker compose`，宿主端口 5433）。
+前置：Node `>=26 <27`、pnpm 12.28、本地 Postgres 16（`docker compose`，宿主端口 5433）。
 
 ```bash
 docker compose up -d --wait
@@ -48,6 +48,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 合成种子 | `pnpm seed --synthetic=<rows>`（必填；默认只允许本地库，远端需 `--allow-remote` 或 `SEED_ALLOW_REMOTE=1`） |
 
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
+- 生产部署用 `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait`：`compose.prod.yml` 是 bench 验证过的 4C/8G Postgres 参数，stock `docker-compose.yml` 只作本地默认。写热表的 per-table autovacuum 由迁移 `016_autovacuum_write_tables`（verse_metrics/verse_totals）和 `018_volume_bucket_autovacuum`（verse_volume_hour）应用。
 - DB 套件依赖 `DATABASE_URL_TEST`。默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`；置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
 - 所有 runtime 脚本通过 `--env-file-if-exists=.env` 读 `.env`，没有 dotenv 依赖。
 - 必需的 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。
@@ -68,16 +69,16 @@ Lanes（`src/lanes/`）与职责（周期以源码常量为准；下表是当前
 | lane | 周期 | 写入 |
 | --- | --- | --- |
 | structure | 5 min | verse 身份、结构列、`local_supply`、`omni_*` |
-| price | 10 min（`PRICE_LANE_MS`） | `verse_metrics.local_market_value_uasset` / `chain_market_cap_uasset` + `verse_totals.market_cap_uasset` |
-| rollup | 1 h | `volume_uasset_24h`、`staking_apr`（25 个整点桶；先 commit 再删 25h 前的桶） |
+| price | 10 min（`PRICE_LANE_MS`） | `verse_metrics.local_market_value_uasset` / `chain_market_cap_uasset` + `verse_totals.market_cap_uasset`；候选集 = 当前小时 + 上一个完整小时的 `VerseHourData` 桶 ∪ `dirty(price)`（按小时起点对齐，不是 `now-1h` 时间戳）；同一读写入 `verse_volume_hour`；`hour_bucket_state` 游标按 6h/轮分批补齐 25h 历史，是 rollup 判断覆盖的依据 |
+| rollup | 1 h | `volume_uasset_24h`、`staking_apr`（volume 从本地 `verse_volume_hour` 求和，正常轮不再读 Graph 25h；仅当桶摄取游标落后于上一个完整小时（新库或停机）时按缺口补读，先 commit 再删 25h 前的桶） |
 | treasury | 20 min | `treasury_assets`、`treasury_usd`、`treasury_as_of`；常规 pass 是 SQL 重估值（零 RPC），余额只在 first-sight/dirty 时读，价格用 price lane 刷新的缓存；治理事件失效 + dirty 重读；滚动窗口按目标周期（默认 1h）覆盖 `verse_totals` 一遍 |
-| reconcile | 1 d | 抽样对账、补漏行、重读 `local_supply`；其余修复通过 `dirty(structure)` 交给 structure lane |
+| reconcile | 1 d | 抽样对账、补漏行、重读 `local_supply`、25h 桶对账（diff-only，修过的桶投 `dirty(price)`）；其余修复通过 `dirty(structure)` 交给 structure lane |
 
 **单写者纪律**：每个 lane 只写自己拥有的列；reconcile 额外拥有漏行插入与每日 `local_supply` 重读，其余问题投 `dirty(lane)`，不要直接旁路写。`backfill` 是批量写入者，按同一套列定义和版本守卫写 structure/treasury 的列，并为 `price` 投 dirty（`treasury` 失败时投 `dirty(treasury)`）；`rollup` 没有 dirty lane。`recompute` 把目标 verse 强制喂给真实的 structure/price lane（scoped dirty store + 抑制环境扫描），不是第二套写入逻辑。
 
 **ingest 层**：
 
-- `src/ingest/graph.ts`：手写 GraphQL + fetch。keyset 分页按 `(lastActivityAt, id)`，Graph 每页上限 1000；`id_gt` 单独用会漏行，必须排空一个时间戳组再前进。graph reader 的每个分页文档同时读 `_meta.block.number`。BigInt 字段只在 reader 转一次，永不经过 `Number`。
+- `src/ingest/graph.ts`：手写 GraphQL + fetch。keyset 分页按 `(lastActivityAt, id)`，Graph 每页上限 1000；`id_gt` 单独用会漏行，必须排空一个时间戳组再前进。verses 分页文档同时读 `_meta.block.number`（扫描水位用它）；Vault 页读 `_meta.block.timestamp`；`VerseHourData` 桶页不需要头。BigInt 字段只在 reader 转一次，永不经过 `Number`。
 - `src/ingest/dirty.ts`：`(chain, verse, lane)` 重试队列。`takeDirty` 不 claim；失败才 `markDirtyFailed` 增加 attempts 并退避；`attempts >= 5`（`DIRTY_MAX_ATTEMPTS`）后 lanes 不再取，health 报告；treasury 的 parked 行不参与 gate。`invalidated_at` 保证读进行中到达的新事件不被 settle 吞掉。
 - `src/ingest/gate.ts`：`backfill_done` 是派生状态，不是某个进程拥有的 flag。两个持久事实：`backfill_cursor.finished === true`，且没有可重试的 `dirty(treasury)`。gate 只开不关；worker 每个 treasury tick 重新推导。一次 `--limit` 或崩溃留下的半程 cursor 不会打开 gate；要等后续完整走到结尾。
 - `src/ingest/watermark.ts`：实时扫描水位与 heartbeat 写入。
@@ -98,8 +99,9 @@ Lanes（`src/lanes/`）与职责（周期以源码常量为准；下表是当前
 
 **数据库与运维细节**：
 
-- `src/db.ts`：所有池 `statement_timeout = 5s`、`connectionTimeoutMillis = 1s`。长扫描用 `queryLong`（120s、`SET LOCAL jit = off`）。死锁 `40P01` 只重试一次（`withDeadlockRetry`）。版本守卫比较数据库行时必须用 `readDatabaseNowPrecise()`（微秒精度），不要用 JS `Date`。
+- `src/db.ts`：所有池 `statement_timeout = 5s`、`connectionTimeoutMillis = 1s`；worker 池 `max=8`（5 条 lane 与 loopback recompute 共享，长扫描可能占住客户端）。长扫描用 `queryLong`（120s、`SET LOCAL jit = off`）。死锁 `40P01` 只重试一次（`withDeadlockRetry`）。版本守卫比较数据库行时必须用 `readDatabaseNowPrecise()`（微秒精度），不要用 JS `Date`。
 - `src/pacing.ts`：全进程共享一个 pacer，`WRITE_RATE` 按行版本计（不是 verse 数）；时钟从第一次写开始，空闲不积累信用，不允许突发。
+- `src/ingest/hour-buckets.ts`：`VerseHourData` 桶的唯一读/写入口（price 摄取、rollup 补读、reconcile 对账共用同一 GraphQL 文档和 value-guarded upsert）。price 每轮写当前 + 上一完整小时的桶；`hour_bucket_state.through_hour` 由 6h/轮的缺口填充推进（每轮最多 6h），是 rollup 判断覆盖的唯一依据：静默小时没有桶行不等于缺数据。启动/停机的缺口按 6h/轮分批补齐；recompute 的 scoped 价格 lane 必须传 `ingestHourBuckets: false`，不能推进游标。
 - advisory lock：第二个 worker 以退出码 78（`EX_CONFIG`，`WorkerBusyError`）结束；部署必须是单实例、先停旧再起新，supervisor 不要自动重启 78，直接告警。锁会话丢失时 `onFatal` 直接 exit 1：没有锁就一刻也不能写。
 - 关闭：SIGINT/SIGTERM 先 abort lanes，让 round 在 checkpoint 退出；`SHUTDOWN_GRACE_MS` 30s，超时才强制退出。
 - lane 不自我堆叠：上一轮没跑完的 tick 记为 skipped，不排队。
@@ -118,10 +120,10 @@ Lanes（`src/lanes/`）与职责（周期以源码常量为准；下表是当前
 
 ## 5. 迁移与运维红线
 
-- 迁移是 `migrations/*.sql`，由打过补丁的 `node-pg-migrate` 应用：ledger 按插入顺序而不是 `run_on` 排序（`run_on` 是 wall-clock，时钟回拨会乱序）。补丁去掉前不要升级/替换该依赖；`tests/migrations.test.ts` 守这条。
+- 迁移是 `migrations/*.sql`，由打过补丁的 `node-pg-migrate` 应用：ledger 按插入顺序而不是 `run_on` 排序（`run_on` 是 wall-clock，时钟回拨会乱序）。补丁必须与依赖版本同步更新，并由 `tests/migrations.test.ts` 验证；没有重新证明补丁前不要升级/替换该依赖。
 - 不要删除、重排或改写已应用的迁移；新变化追加新的编号迁移。
 - 迁移不是热升级：先停 worker，再无 lane 写入地跑 `pnpm migrate`。当前 subgraph 必须暴露 `totalLeveragedDebt`，否则 worker 的 readiness probe 拒绝启动；迁移后跑一次 `pnpm backfill`，核对 `pnpm health` 与 gate。
-- 重建派生表：truncate `verse_metrics` / `verse_totals`，并逐链清空整行 `sync_state`（`backfill_cursor` 与 `backfill_done` 都要清）。只清 cursor 不够，因为 gate 只开不关，前端会继续读半空表。
+- 重建派生表：truncate `verse_metrics` / `verse_totals` / `verse_volume_hour`，清空 `hour_bucket_state`（价格/rollup 的 25h 桶游标）与 `rollup_apr_state`（APR 水位/sweep），逐链清空整行 `sync_state`（`backfill_cursor` 与 `backfill_done` 都要清），并删除 `service_heartbeat` 的 `reconcile-start` / `reconcile-lane`（释放日闸门与轮转游标）。只清 cursor 不够，因为 gate 只开不关，前端会继续读半空表。
 - 完整重建 = `pnpm backfill` 加一个 worker/reconcile 周期。backfill 写身份/结构行、`verse_totals` 的 identity/size 和 treasury 余额（失败投 `dirty(treasury)`），并为每行投 `dirty(price)`；price/omni/volume/APR 列由 lanes 与每日 reconcile 补齐。
 - `pnpm backfill --limit` 的最小值是 1000（一页 Graph）；它是页粒度的软上限，可能越过一页后停止。
 - `pnpm seed` 写入的行与真实数据不可区分：默认拒绝非本地数据库，别在共享库上随手跑。

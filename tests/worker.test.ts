@@ -139,7 +139,7 @@ const idleReader: GraphReader = {
 };
 
 const idlePriceReader: PriceGraphReader = {
-  async fetchActiveVerseIds() {
+  async fetchHourBuckets() {
     return [];
   },
   async fetchMainPools() {
@@ -320,8 +320,8 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
     // its APR failure counter, which would otherwise outlive a test and flip
     // the next test's health verdict.
     await pool.query(
-      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state,
-                dirty, service_heartbeat, rollup_apr_state`,
+      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, hour_bucket_state, sync_state,
+                threshold_state, dirty, service_heartbeat, rollup_apr_state`,
     );
   });
 

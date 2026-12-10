@@ -13,6 +13,11 @@
 //     changing the verse total (the locked-time read alone goes stale). A row
 //     without any supply is not re-read here: the comparison rotation queues
 //     it for the structure lane, which reads it at any stage.
+//   - the 25h VerseHourData window, re-read once a day with a value-guarded
+//     upsert (diff-only). The price lane ingests the current/previous hour and
+//     the rollup sums the local table, so a bucket that arrives late beyond
+//     that window would stay missing/wrong; each repaired bucket queues its
+//     verse for price because a late bucket means a late trade.
 //
 // Candidate selection is a rotating PK window, not `updated_at`: updated_at is
 // a fleet-wide write marker (treasury/price refresh it), so an `updated_at <
@@ -35,7 +40,8 @@ import type { Logger } from 'pino';
 import type { Address } from 'viem';
 
 import type { Config } from '../config.ts';
-import { queryLong, queryWithRetry as query } from '../db.ts';
+import { chunked as chunkedBy } from '../chunk.ts';
+import { canRetryPerRow, queryLong, queryWithRetry as query } from '../db.ts';
 import { RECONCILE_LANE_ID } from '../health.ts';
 import {
   DIRTY_MAX_ATTEMPTS,
@@ -44,6 +50,13 @@ import {
   type DirtyStore,
 } from '../ingest/dirty.ts';
 import { GRAPH_PAGE_MAX, type GraphReader, type VerseRow } from '../ingest/graph.ts';
+import {
+  BUCKET_BATCH_ROWS,
+  HOUR_BUCKET_RETENTION_SECONDS,
+  buildBucketRepairUpsert,
+  type BucketWrite,
+  type HourBucket,
+} from '../ingest/hour-buckets.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
@@ -78,8 +91,9 @@ export const RECONCILE_SAMPLE_HOLD_ROUNDS = 3;
 
 /** Same batch size as the structure lane's supply multicall. */
 const SUPPLY_BATCH = 500;
-/** Keeps the heartbeat note bounded while counters stay exact. */
+/** Controls the heartbeat note size while counters stay exact. */
 const MAX_REPORTED_MISMATCHES = 100;
+const HOUR_SECONDS = 3_600n;
 
 export type ReconcileDeps = {
   pool: Pool;
@@ -88,6 +102,14 @@ export type ReconcileDeps = {
     reconcileCoverageDays?: number;
   };
   reader: GraphReader;
+  /**
+   * The 25h VerseHourData reader. The daily pass re-reads the retention window
+   * and repairs `verse_volume_hour`; the price lane and the rollup consume the
+   * local table, so this is the late-index/reorg safety net.
+   */
+  hourBuckets: {
+    fetchHourBuckets(chainId: number, since: bigint, signal?: AbortSignal): Promise<HourBucket[]>;
+  };
   /** The structure lane's RPC port (totalSupply + threshold reads). */
   ports: Pick<StructureLanePorts, 'readThresholds' | 'readTotalSupplies'>;
   dirty: Pick<DirtyStore, 'enqueueDirty' | 'invalidateDirty' | 'enqueueOrReviveDirty'>;
@@ -152,6 +174,8 @@ export type ReconcileChainReport = {
   supplyUpdated: number;
   treasuryQueued: number;
   omniQueued: number;
+  /** Hour-bucket rows whose stored volume was repaired and re-queued for price. */
+  bucketsRepaired: number;
   errors: number;
   partial: boolean;
   /** Keyset cursor for the next rotation window (0 = wrapped to the start). */
@@ -912,7 +936,7 @@ async function refreshSupplies(
       );
       return;
     }
-    await readPacer.pace(verseIds.length);
+    await readPacer.pace(verseIds.length, deps.signal);
     let updated = 0;
     for (const row of page.rows) {
       const value = read.get(row.verse_id);
@@ -943,9 +967,109 @@ async function refreshSupplies(
       state.supplyUpdated += 1;
       updated += 1;
     }
-    await writePacer.pace(updated);
+    await writePacer.pace(updated, deps.signal);
     cursor = page.rows[page.rows.length - 1]!.verse_id;
     if (page.rows.length < SUPPLY_BATCH) return;
+  }
+}
+
+/**
+ * Daily 25h bucket reconciliation. The price lane ingests the current 1h
+ * window and the rollup sums the local table; a bucket that arrives late
+ * (indexer lag/reorg) beyond that window would stay missing or wrong. This
+ * pass re-reads the retention window, repairs only changed rows, and queues
+ * the changed verses for price because a late bucket means a late trade.
+ */
+export type BucketAgeBand = 'lt2h' | '2to6h' | '6to12h' | '12to24h' | 'gte24h';
+
+/**
+ * Age of a repaired bucket measured from its hour start. The price lane covers
+ * an hour until roughly one hour past its close; older corrections are the
+ * daily pass's job. A material share in the >=6h bands is the evidence that a
+ * 6h repair cadence would reduce real staleness; without that share the extra
+ * full-window reads buy nothing.
+ */
+export function bucketAgeBand(ageSeconds: bigint): BucketAgeBand {
+  if (ageSeconds < 2n * HOUR_SECONDS) return 'lt2h';
+  if (ageSeconds < 6n * HOUR_SECONDS) return '2to6h';
+  if (ageSeconds < 12n * HOUR_SECONDS) return '6to12h';
+  if (ageSeconds < 24n * HOUR_SECONDS) return '12to24h';
+  return 'gte24h';
+}
+
+async function reconcileHourBuckets(
+  deps: ReconcileDeps,
+  log: Logger,
+  chainId: number,
+  readPacer: Pacer,
+  writePacer: Pacer,
+  state: ChainReportState,
+): Promise<void> {
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  const since = nowSec - HOUR_BUCKET_RETENTION_SECONDS;
+  let buckets: HourBucket[];
+  try {
+    buckets = await deps.hourBuckets.fetchHourBuckets(chainId, since, deps.signal);
+  } catch (error) {
+    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+    fail(
+      state,
+      log,
+      'reconcile hour-bucket read failed; local volume window stays as stored',
+      error,
+    );
+    return;
+  }
+  await readPacer.pace(buckets.length, deps.signal);
+  const writes: BucketWrite[] = buckets.map((bucket) => ({
+    verseId: bucket.verseId.toString(),
+    chainId: bucket.chainId,
+    hourStart: bucket.hourStart.toString(),
+    volume: bucket.volumeUAsset.toString(),
+  }));
+  const bucketAge: Record<BucketAgeBand, number> = {
+    lt2h: 0,
+    '2to6h': 0,
+    '6to12h': 0,
+    '12to24h': 0,
+    gte24h: 0,
+  };
+  let repairedHere = 0;
+  for (const batch of chunkedBy(writes, BUCKET_BATCH_ROWS)) {
+    deps.signal?.throwIfAborted();
+    try {
+      const { sql, params } = buildBucketRepairUpsert(batch);
+      const result = await query<{
+        verse_id: string;
+        chain_id: number;
+        hour_start: string;
+      }>(deps.pool, sql, params);
+      const changed = result.rows;
+      if (changed.length === 0) continue;
+      state.bucketsRepaired += changed.length;
+      repairedHere += changed.length;
+      for (const row of changed) {
+        const age = nowSec - BigInt(row.hour_start);
+        bucketAge[bucketAgeBand(age > 0n ? age : 0n)] += 1;
+      }
+      await writePacer.pace(changed.length, deps.signal);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error;
+      // A row-scoped data error leaves the other buckets repairable this
+      // round; any other failure aborts it instead of retrying per row.
+      if (!canRetryPerRow(error)) throw error;
+      fail(
+        state,
+        log,
+        'reconcile hour-bucket write failed; local volume rows stay stale',
+        error,
+      );
+    }
+  }
+  if (repairedHere > 0) {
+    // Production evidence for the repair cadence: the share in the older bands
+    // is what would justify a shorter (6h) full-window pass.
+    log.info({ chainId, repaired: repairedHere, bucketAge }, 'reconcile hour-bucket repair');
   }
 }
 
@@ -1167,6 +1291,7 @@ async function reconcileChain(
     supplyUpdated: 0,
     treasuryQueued: 0,
     omniQueued: 0,
+    bucketsRepaired: 0,
     errors: 0,
     partial: false,
     nextSampleVerseId: cursor.sample.toString(),
@@ -1243,6 +1368,7 @@ async function reconcileChain(
     if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
     fail(state, log, 'reconcile supply refresh failed; chain report is partial', error);
   }
+  await reconcileHourBuckets(deps, log, chainId, readPacer, writePacer, state);
   let treasuryConcluded = true;
   try {
     treasuryConcluded = await queueMissingTreasury(deps, log, candidates, state);
@@ -1406,6 +1532,7 @@ async function reconcileFromStart(
         supplyUpdated: state.supplyUpdated,
         treasuryQueued: state.treasuryQueued,
         omniQueued: state.omniQueued,
+        bucketsRepaired: state.bucketsRepaired,
         errors: state.errors,
         partial: state.partial,
         nextSampleVerseId: state.nextSampleVerseId,
@@ -1434,6 +1561,7 @@ async function reconcileFromStart(
         supplyUpdated: 0,
         treasuryQueued: 0,
         omniQueued: 0,
+        bucketsRepaired: 0,
         errors: 1,
         partial: true,
         nextSampleVerseId: cursor.sample.toString(),

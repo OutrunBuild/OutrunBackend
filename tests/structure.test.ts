@@ -2147,7 +2147,7 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         );
         return rows[0]?.progress_sort ?? null;
       };
-      // Keep the 1,001-row page from waiting on the shared 500 rows/s limiter.
+      // Keep the 1,001-row page from waiting on the shared 2,000 rows/s limiter.
       world.deps.writeRate = 1_000_000;
 
       // Establish the pre-change marker and values.

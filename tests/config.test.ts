@@ -39,7 +39,7 @@ describe('loadConfig', () => {
     // numeric ascending, independent of chains.json key order
     expect(config.chains).toEqual([84532, 421614, 11155111]);
     expect(config.priceLaneMs).toBe(600000);
-    expect(config.writeRate).toBe(500);
+    expect(config.writeRate).toBe(2000);
     expect(config.treasuryRevalueThresholdBps).toBe(300);
     expect(config.treasuryTargetCycleSeconds).toBe(3600);
     expect(config.reconcileCoverageDays).toBe(30);

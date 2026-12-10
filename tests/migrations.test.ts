@@ -21,6 +21,7 @@ const SPEC_TABLES = [
   'dirty',
   'service_heartbeat',
   'rollup_apr_state',
+  'hour_bucket_state',
 ] as const;
 
 const ROLLUP_APR_STATE_COLUMNS: readonly ExpectedColumn[] = [
@@ -504,12 +505,13 @@ describe('migrations/001_init schema', () => {
   // covers the observed slow run. If it still times out, migrate() queues the
   // next run behind the abandoned one instead of racing it for the advisory
   // lock.
-  itDb('steps down the twelve most recent migrations and restores them on up', async () => {
-    // The twelve most recent steps: volume default, rollup sweep head, treasury
+  itDb('steps down the fifteen most recent migrations and restores them on up', async () => {
+    // The fifteen most recent steps: bucket autovacuum, hour-bucket cursor,
+    // autovacuum settings, volume default, rollup sweep head, treasury
     // snapshot, dirty invalidation, rollup APR state, threshold repair,
     // leverage_debt, nullable size, omni_supply backfill, landed rebuild,
     // verse_totals and the stage index.
-    await migrate('down', 12);
+    await migrate('down', 15);
     expect(await publicTables(pool)).toContain('verse_metrics');
     // The rollup-APR down step must remove the lane-state table and its decay index.
     expect(await publicTables(pool)).not.toContain('rollup_apr_state');
@@ -869,9 +871,9 @@ describe('migrations/001_init schema', () => {
     await migrate('up');
     expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
 
-    // Down removes the seven later steps — including the leverage_debt column —
+    // Down removes the ten later steps — including the leverage_debt column —
     // leaving the queued re-reads (they only reprocess rows).
-    await migrate('down', 7);
+    await migrate('down', 10);
     expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
       'leverage_debt',
     );
@@ -946,11 +948,15 @@ describe('migrations/001_init schema', () => {
 
       await expect(migrate('up')).resolves.toEqual([]);
       const reverted = await migrate('down', 1);
-      expect(reverted.map((migration) => migration.name)).toEqual(['015_volume_default_zero']);
+      expect(reverted.map((migration) => migration.name)).toEqual([
+        '018_volume_bucket_autovacuum',
+      ]);
       // The step-shaped ledger does not block anything: the newest migration
       // goes first and comes straight back.
       const reapplied = await migrate('up');
-      expect(reapplied.map((migration) => migration.name)).toEqual(['015_volume_default_zero']);
+      expect(reapplied.map((migration) => migration.name)).toEqual([
+        '018_volume_bucket_autovacuum',
+      ]);
     } finally {
       for (const row of before.rows) {
         await pool.query('UPDATE pgmigrations SET run_on = $2 WHERE id = $1', [row.id, row.run_on]);
@@ -985,6 +991,9 @@ describe('migrations/001_init schema', () => {
       '013_treasury_as_of',
       '014_rollup_swept_head',
       '015_volume_default_zero',
+      '016_autovacuum_write_tables',
+      '017_hour_bucket_state',
+      '018_volume_bucket_autovacuum',
     ]);
 
     const secondUp = await migrate('up');

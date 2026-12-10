@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { loadConfig } from '../src/config.ts';
 import {
@@ -354,13 +354,100 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
 
   beforeEach(async () => {
     await pool.query(
-      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, sync_state, threshold_state,
+      `TRUNCATE verse_metrics, verse_totals, verse_volume_hour, hour_bucket_state, sync_state, threshold_state,
                 dirty, service_heartbeat, rollup_apr_state`,
     );
   });
 
   afterAll(async () => {
     await pool.end();
+  });
+
+  it('reads no bucket history when the local window is already covered', async () => {
+    const hourStart = (NOW / HOUR) * HOUR;
+    const world = await setupWorld(hourStart + 1800n);
+    try {
+      await seedVerse(pool, { verseId: 7n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      // A bucket the read would have found proves the Graph path was skipped.
+      world.graphA.hours.push(bucket(CHAIN_A, 7n, hourStart - 2n * HOUR, 5n * E18));
+      // The local table covers the full 24h sum window and the last completed
+      // hour, which is exactly the rollup's fill trigger.
+      for (const [hourOffset, volume] of [
+        [-24n, 2n],
+        [-1n, 3n],
+      ] as const) {
+        await pool.query(
+          `INSERT INTO verse_volume_hour (verse_id, chain_id, hour_start, volume_uasset)
+           VALUES ('7', $1, TIMESTAMPTZ 'epoch' + $2::bigint * INTERVAL '1 second', $3::numeric)`,
+          [CHAIN_A, (hourStart + hourOffset * HOUR).toString(), (volume * E18).toString()],
+        );
+      }
+      // The price lane's window read advances the ingestion cursor through the
+      // last completed hour; that cursor, not the row span, is the fill trigger.
+      await pool.query(
+        `INSERT INTO hour_bucket_state (chain_id, through_hour) VALUES ($1, $2::bigint)`,
+        [CHAIN_A, (hourStart - HOUR).toString()],
+      );
+
+      const result = await world.run();
+
+      expect(world.graphA.requests.some((request) => request.query.includes('verseHourDatas'))).toBe(
+        false,
+      );
+      expect(result.upsertedBuckets).toBe(0);
+      expect((await metricRow(pool, 7n, CHAIN_A))?.volume_uasset_24h).toBe((5n * E18).toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('does not refill just because a quiet hour produced no bucket rows', async () => {
+    const hourStart = (NOW / HOUR) * HOUR;
+    const world = await setupWorld(hourStart + 1800n);
+    try {
+      await seedVerse(pool, { verseId: 8n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      // No bucket exists for the last completed hour (no trades), but the
+      // ingestion cursor proves the hour was read. A row-span check would
+      // mistake the lull for missing data and re-read 25h every round.
+      await pool.query(
+        `INSERT INTO hour_bucket_state (chain_id, through_hour) VALUES ($1, $2::bigint)`,
+        [CHAIN_A, (hourStart - HOUR).toString()],
+      );
+
+      const result = await world.run();
+
+      expect(world.graphA.requests.some((request) => request.query.includes('verseHourDatas'))).toBe(
+        false,
+      );
+      expect(result.upsertedBuckets).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('aborts the round when the bucket fill hits a database error', async () => {
+    const world = await setupWorld();
+    const hourStart = (NOW / HOUR) * HOUR;
+    try {
+      // No cursor, so the fill runs; the bucket makes the upsert execute.
+      world.graphA.hours.push(bucket(CHAIN_A, 7n, hourStart - HOUR, 5n * E18));
+      const original = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        if (String(text).includes('INSERT INTO verse_volume_hour')) {
+          return Promise.reject(
+            Object.assign(new Error('canceling statement due to statement timeout'), {
+              code: '57014',
+            }),
+          );
+        }
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      // Continuing would sum the gapped table and publish a wrong 24h volume.
+      await expect(world.run()).rejects.toThrow('statement timeout');
+    } finally {
+      await world.pool.end();
+    }
   });
 
   it('upserts hourly buckets, publishes the verse-wide 25-bucket sum, and replays idempotently', async () => {
@@ -445,6 +532,143 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       // A replay with no value change rewrites nothing.
       const steady = await world.run();
       expect(steady.upsertedBuckets).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('aborts the round on an unreachable pool instead of retrying every verse', async () => {
+    const world = await setupWorld();
+    const hourStart = (NOW / HOUR) * HOUR;
+    try {
+      for (const verseId of [11n, 12n, 13n]) {
+        await seedVerse(world.pool, { verseId, chainId: CHAIN_A, landed: [CHAIN_A] });
+        await seedBucket(world.pool, {
+          verseId,
+          chainId: CHAIN_A,
+          hourStart: hourStart - HOUR,
+          volume: 5n,
+        });
+      }
+      const original = world.pool.query.bind(world.pool);
+      let volumeWrites = 0;
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        if (String(text).includes('AS v(verse_id, volume)')) {
+          volumeWrites += 1;
+          return Promise.reject(
+            Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }),
+          );
+        }
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      await expect(world.run()).rejects.toThrow('Connection terminated unexpectedly');
+      // The batch is attempted once; no per-verse retries follow it.
+      expect(volumeWrites).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('falls back to one-row writes when the batch itself is the failure', async () => {
+    const world = await setupWorld();
+    const hourStart = (NOW / HOUR) * HOUR;
+    try {
+      for (const verseId of [11n, 12n, 13n]) {
+        await seedVerse(world.pool, { verseId, chainId: CHAIN_A, landed: [CHAIN_A] });
+        await seedBucket(world.pool, {
+          verseId,
+          chainId: CHAIN_A,
+          hourStart: hourStart - HOUR,
+          volume: 5n,
+        });
+      }
+      const original = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        if (String(text).includes('AS v(verse_id, volume)') && (params?.length ?? 0) > 2) {
+          return Promise.reject(
+            Object.assign(new Error('invalid input syntax for type numeric'), { code: '22P02' }),
+          );
+        }
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      const result = await world.run();
+      expect(result.written).toBe(3);
+      expect((await metricRow(world.pool, 11n, CHAIN_A))?.volume_uasset_24h).toBe('5');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('aborts the round on an unreachable pool during an APR write', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(world.pool, { verseId: 21n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 21n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+        }),
+      );
+      const original = world.pool.query.bind(world.pool);
+      let aprWrites = 0;
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        if (String(text).includes('SET staking_apr =')) {
+          aprWrites += 1;
+          return Promise.reject(
+            Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }),
+          );
+        }
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      await expect(world.run()).rejects.toThrow('Connection terminated unexpectedly');
+      // The first APR row write aborts the round; the per-vault degrade path
+      // would otherwise turn the outage into one failed query per vault.
+      expect(aprWrites).toBe(1);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('writes an APR page in 100-row batches instead of one statement per vault', async () => {
+    const world = await setupWorld();
+    try {
+      const vaultCount = 250;
+      for (let index = 0; index < vaultCount; index += 1) {
+        const verseId = BigInt(1_000 + index);
+        const vault = `0x${(index + 1).toString(16).padStart(40, '0')}`;
+        await seedVerse(world.pool, { verseId, chainId: CHAIN_A, landed: [CHAIN_A] });
+        world.graphA.vaultedVerses.push(vaulted(CHAIN_A, verseId, vault));
+        world.graphA.vaults.push(
+          vaultRow({
+            chainId: CHAIN_A,
+            vault,
+            deployedAt: NOW - 30n * DAY,
+            lastRateAt: NOW,
+          }),
+        );
+      }
+      const original = world.pool.query.bind(world.pool);
+      let batchStatements = 0;
+      let singleStatements = 0;
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        const sql = String(text);
+        if (sql.includes('SET staking_apr = v.apr')) batchStatements += 1;
+        else if (sql.includes('SET staking_apr = $2::numeric')) singleStatements += 1;
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      const result = await world.run();
+
+      expect(result.written).toBe(vaultCount);
+      // 250 rows through three statements; no per-vault round trips.
+      expect(batchStatements).toBe(3);
+      expect(singleStatements).toBe(0);
     } finally {
       await world.pool.end();
     }

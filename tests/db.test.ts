@@ -6,7 +6,7 @@
 import { Client, type PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { createDatabasePool, queryLong } from '../src/db.ts';
+import { canRetryPerRow, createDatabasePool, isConnectionFailure, queryLong } from '../src/db.ts';
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
@@ -40,6 +40,47 @@ async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 2_000): Pr
   }
   throw new Error('condition not reached before the deadline');
 }
+
+describe('connection-failure classification', () => {
+  function coded(code: string, message = 'failure'): Error {
+    return Object.assign(new Error(message), { code });
+  }
+
+  it('classifies connection and shutdown failures as systemic', () => {
+    for (const error of [
+      coded('08006'), // connection_failure
+      coded('08003', 'connection does not exist'),
+      coded('57P01', 'terminating connection due to administrator command'),
+      coded('57P03', 'the database system is starting up'),
+      coded('ECONNREFUSED'),
+      coded('ECONNRESET'),
+      new Error('timeout exceeded when trying to connect'),
+      new Error('Connection terminated unexpectedly'),
+      new Error('Client has encountered a connection error and is not queryable'),
+    ]) {
+      expect(isConnectionFailure(error)).toBe(true);
+    }
+  });
+
+  it('classifies only connection and shutdown failures', () => {
+    expect(isConnectionFailure(coded('57014', 'canceling statement due to statement timeout'))).toBe(false);
+    expect(isConnectionFailure(coded('40P01', 'deadlock detected'))).toBe(false);
+    expect(isConnectionFailure(coded('22P02', 'invalid input syntax for type numeric'))).toBe(false);
+    expect(isConnectionFailure(new Error('boom'))).toBe(false);
+    expect(isConnectionFailure('not an error')).toBe(false);
+  });
+
+  it('retries a failed batch per row only for row-scoped errors', () => {
+    expect(canRetryPerRow(coded('22P02', 'invalid input syntax for type numeric'))).toBe(true);
+    expect(canRetryPerRow(coded('23502', 'null value in column violates not-null'))).toBe(true);
+    expect(canRetryPerRow(coded('57014', 'canceling statement due to statement timeout'))).toBe(false);
+    expect(canRetryPerRow(coded('40P01', 'deadlock detected'))).toBe(false);
+    expect(canRetryPerRow(coded('08006', 'connection failure'))).toBe(false);
+    expect(canRetryPerRow(coded('ECONNRESET'))).toBe(false);
+    expect(canRetryPerRow(new Error('boom'))).toBe(false);
+    expect(canRetryPerRow('not an error')).toBe(false);
+  });
+});
 
 describe.skipIf(databaseUrl === '')('database pool under a lost session', () => {
   let admin: Client;

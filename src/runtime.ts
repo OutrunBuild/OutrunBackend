@@ -52,8 +52,14 @@ import {
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const UASSET_CONTRACT_KEYS = ['UAsset.UUSD', 'UAsset.UETH', 'UAsset.UBNB'] as const;
 
-/** Worker pool size (`max=4`). */
-const WORKER_POOL_MAX = 4;
+/**
+ * Worker pool size (`max=8`). The five lanes plus the loopback recompute
+ * endpoint share this pool; reconcile/treasury long scans can hold a client
+ * for up to the elevated statement timeout, so four left too little headroom
+ * for the 1 s connection deadline. Eight keeps the steady state unchanged and
+ * does not add a Postgres backend cost worth accounting for on the 4C/8G box.
+ */
+const WORKER_POOL_MAX = 8;
 
 /** The per-chain lane wiring derived from config/chains.json. */
 export type LaneChain = {
