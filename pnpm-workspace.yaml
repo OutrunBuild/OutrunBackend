@@ -1,2 +1,4 @@
 patchedDependencies:
   node-pg-migrate@9.0.1: patches/node-pg-migrate@9.0.1.patch
+allowBuilds:
+  lefthook: true
