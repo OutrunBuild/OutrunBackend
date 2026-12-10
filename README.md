@@ -14,6 +14,14 @@ Responsibilities:
   omni totals, 24h volume, staking APR, size).
 - Expose a recompute trigger endpoint guarded by a shared token.
 
+## Documentation
+
+- `docs/spec.md` — current system specification: data model, lanes, read/write
+  paths, capacity and Graph cost model, operations.
+- `docs/validation-plan.md` — production measurements still pending, their
+  decision rules, and the benchmarks to write.
+- `bench/README.md` — how to run and interpret the target-machine benchmarks.
+
 ## Runtime shape
 
 - **Zero build**: Node 26 native type stripping runs `.ts` sources directly
@@ -36,7 +44,7 @@ Responsibilities:
 # 1. Postgres 16 on host port 5433 (user/db/password: outrun)
 docker compose up -d --wait
 
-# 2. Install (pnpm 11.24, Node >=26 <27)
+# 2. Install (pnpm 12.28, Node >=26 <27)
 pnpm install
 
 # 3. Configure
@@ -46,6 +54,21 @@ cp .env.example .env        # then fill SUBGRAPH_URL_* and RECOMPUTE_TOKEN
 pnpm migrate
 pnpm dev                    # node --watch src/worker.ts
 ```
+
+## Production Postgres
+
+The target box (4 vCPU / 8 GB) uses the override validated by `bench/`:
+
+```bash
+docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait
+```
+
+Stock `docker-compose.yml` keeps stock Postgres settings and stays the local
+dev default. The production override sets `shared_buffers=2GB`,
+`effective_cache_size=6GB`, `wal_compression=on`, `checkpoint_timeout=15min`,
+`max_wal_size=4GB`, `max_connections=50`, and `shm_size=1gb`. Per-table
+autovacuum for `verse_metrics`/`verse_totals`/`verse_volume_hour` is part of
+the migrations, so `pnpm migrate` applies it on a fresh or existing database.
 
 ## Scripts
 
@@ -65,11 +88,13 @@ All runtime scripts load `.env` when present via Node's
 ## Configuration
 
 `src/config.ts` validates ENV once at startup via zod (`ConfigError` on failure) and
-pins defaults: `priceLaneMs 600000` (10 min), `writeRate 500` (rows/second shared by
+pins defaults: `priceLaneMs 600000` (10 min), `writeRate 2000` (rows/second shared by
 every worker lane, treasury included; the treasury rotation budget sizes
 a pass while this limiter caps the process-wide rate; the backfill CLI has its own
-process-local limiter and `--rate`). The recompute trigger listens on the fixed
-loopback port 4176 (not configurable).
+process-local limiter and `--rate`). The worker pool is `max=8`; the five lanes
+and the loopback recompute endpoint share it, and reconcile/treasury long scans
+can hold a client up to the elevated statement timeout. The recompute trigger
+listens on the fixed loopback port 4176 (not configurable).
 
 **Required ENV** (see `.env.example`):
 
@@ -145,7 +170,8 @@ Local Postgres 16 via `docker-compose.yml` (host `5433:5432`, healthcheck on
 `pg_isready`). `verse_metrics` and `verse_totals` stay derived indexes of onchain
 reads — onchain RPC/subgraph remains the single source of truth; `verse_metrics`
 holds one row per chain (sort keys and per-chain inputs), `verse_totals` holds one
-row per verse (aggregate card values). `pnpm backfill` rebuilds the identity and
+row per verse (aggregate card values), and `verse_volume_hour` holds the local
+25 h bucket window the rollup sums. `pnpm backfill` rebuilds the identity and
 structural rows, writes the `verse_totals` identity/size row, and reads treasury
 balances (a failed treasury read enqueues `dirty(treasury)`); the price, omni,
 volume and APR columns are then filled by the worker lanes and the daily
@@ -192,11 +218,15 @@ A chain whose gate is closed stays closed until that run; the gate only opens,
 never closes. The gate is per chain and the site requires **every** configured
 chain to finish before it reads the derived tables.
 
-**Rebuilding the derived tables**: truncate `verse_metrics`/`verse_totals` and
-clear the whole `sync_state` row (or at least both `backfill_cursor` and
-`backfill_done`). Clearing only the cursor is **not** enough once the gate is
-open: the gate is open-only, so the site would keep reading the partially
-reloaded tables. After the reset, run `pnpm backfill` to reopen it.
+**Rebuilding the derived tables**: truncate `verse_metrics`/`verse_totals`/
+`verse_volume_hour`, clear `hour_bucket_state` (the 25h bucket cursor) and
+`rollup_apr_state` (APR watermark and sweep), clear the whole `sync_state`
+row (or at least both `backfill_cursor` and `backfill_done`), and delete the
+`reconcile-start`/`reconcile-lane` rows from `service_heartbeat` so the first
+reconcile is not gated by the previous day. Clearing only the cursor is **not**
+enough once the gate is open: the gate is open-only, so the site would keep
+reading the partially reloaded tables. After the reset, run `pnpm backfill` to
+reopen it.
 
 `pnpm health` also reports `lanes[]`: each lane's heartbeat age, cadence,
 `stale` flag and last round error. The worker-level 30 s beat only proves the
