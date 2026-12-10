@@ -11,7 +11,7 @@ SELECT json_build_object(
       'autovacuum_count', autovacuum_count
     ) ORDER BY relname)
     FROM pg_stat_user_tables
-    WHERE relname IN ('verse_metrics', 'verse_totals', 'dirty')
+    WHERE relname IN ('verse_metrics', 'verse_totals', 'verse_volume_hour', 'hour_bucket_state', 'dirty')
   ),
   'bgwriter', (
     SELECT json_build_object(

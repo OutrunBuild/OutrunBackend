@@ -65,7 +65,8 @@ for rate in $RATES; do
   if [ "$VACUUM_BETWEEN" = "1" ]; then
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
       -c "VACUUM (FULL, ANALYZE) verse_metrics" \
-      -c "VACUUM (FULL, ANALYZE) verse_totals"
+      -c "VACUUM (FULL, ANALYZE) verse_totals" \
+      -c "VACUUM (FULL, ANALYZE) verse_volume_hour"
   fi
   bash bench/collect-metrics.sh > "$OUT/metrics-$rate-before.json"
   node bench/bench-price-lane.mjs "$CANDIDATES" "$rate" "$BATCH" "$READERS" "$DURATION_SEC" \

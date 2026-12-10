@@ -1,7 +1,10 @@
 // End-to-end price-lane benchmark on seeded data. The Graph reader is faked:
-// every seeded verse is returned as an active candidate, and the seed is all
-// genesis-stage rows, so no pool read is needed. This isolates the database
-// write path (the lane's own SQL and pacer) from Graph/RPC latency.
+// every seeded verse is returned as a current-hour bucket with a volume that
+// changes each round, so the ingestion's value-guarded upsert and the price
+// writes both pay their real cost. The fake pool reader is empty;
+// genesis/refund rows are priced from their legs, locked/unlocked rows keep
+// their stored value. This isolates the database write path (the lane's own
+// SQL and pacer) from Graph/RPC latency.
 //
 // Usage: node bench/bench-price-lane.mjs <verses> <rate> <batchVerses> <readers> <durationSec>
 //   verses=0 runs only the read probe for durationSec (default 30).
@@ -34,9 +37,21 @@ const config = loadConfig({
 });
 
 const ids = Array.from({ length: verses }, (_, i) => BigInt(i + 1));
+const CHAIN = 421614;
+// Every round writes the current hour's buckets with a fresh volume, so the
+// ingestion's value-guarded upsert pays the real bucket-write cost; the pool
+// reader stays empty (genesis/refund rows price from their legs).
+let bucketTick = 0n;
 const reader = {
-  async fetchActiveVerseIds(chainId) {
-    return chainId === 421614 ? ids : [];
+  async fetchHourBuckets(chainId) {
+    if (chainId !== CHAIN) return [];
+    const hourStart = (BigInt(Math.floor(Date.now() / 1000)) / 3600n) * 3600n;
+    return ids.map((verseId) => ({
+      verseId,
+      chainId: CHAIN,
+      hourStart,
+      volumeUAsset: bucketTick,
+    }));
   },
   async fetchMainPools() {
     return new Map();
@@ -76,6 +91,7 @@ let runs = 0;
 if (verses === 0) {
   await new Promise((resolve) => setTimeout(resolve, (durationSec === 0 ? 30 : durationSec) * 1000));
 } else if (durationSec === 0) {
+  bucketTick += 1n;
   const one = await runPriceLane(deps);
   result.scanned += one.scanned;
   result.written += one.written;
@@ -83,6 +99,7 @@ if (verses === 0) {
   runs = 1;
 } else {
   while ((performance.now() - startedAt) / 1000 < durationSec) {
+    bucketTick += 1n;
     const one = await runPriceLane(deps);
     result.scanned += one.scanned;
     result.written += one.written;

@@ -39,9 +39,6 @@ DATABASE_URL="$DATABASE_URL" node node_modules/node-pg-migrate/bin/node-pg-migra
 echo "--- seeding $SEED_ROWS rows (1 verse = 3 rows)"
 DATABASE_URL="$DATABASE_URL" node src/seed.ts --synthetic="$SEED_ROWS"
 
-echo "--- bench table settings"
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$SCRIPT_DIR/sql/target-settings.sql"
-
 echo "--- vacuum/analyze after seed"
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -c "VACUUM (ANALYZE) verse_metrics" \

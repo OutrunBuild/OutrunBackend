@@ -1,0 +1,33 @@
+# Production override for the 4 vCPU / 8 GB target box. The bench matrix in
+# bench/ was run with these settings; stock Postgres defaults (128 MB
+# shared_buffers, 5 min checkpoints, 1 GB max_wal_size) are not the validated
+# configuration.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait
+#
+# Per-table autovacuum settings live in the migrations, so a fresh database
+# gets them from `pnpm migrate`; this file only carries the server settings.
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - max_connections=50
+      - -c
+      - wal_compression=on
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - min_wal_size=1GB
+    shm_size: 1gb
