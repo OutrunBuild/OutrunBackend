@@ -51,3 +51,12 @@ jobs:
           name: coverage
           path: coverage/
           retention-days: 7
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker build -t outrun-backend:ci .
+      - run: docker compose -f docker-compose.yml -f compose.prod.yml config
