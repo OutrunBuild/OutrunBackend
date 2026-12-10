@@ -276,7 +276,10 @@ function createGate(): { promise: Promise<void>; release: () => void } {
   return { promise, release };
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 2_000,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
@@ -432,7 +435,9 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       // The stopped worker must not come back to life through the lock that was
       // already on its way in.
       expect(worker.status().started).toBe(false);
-      expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
+      expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([
+        0, 0, 0, 0, 0,
+      ]);
       const holders = await pool.query(
         `SELECT 1 FROM pg_locks
           WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
@@ -463,8 +468,12 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       // worker may start nothing and write nothing.
       await new Promise((resolve) => setTimeout(resolve, 1_200));
       expect(worker.status().started).toBe(false);
-      expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
-      const beats = await pool.query<{ id: string }>('SELECT id FROM service_heartbeat ORDER BY id');
+      expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([
+        0, 0, 0, 0, 0,
+      ]);
+      const beats = await pool.query<{ id: string }>(
+        'SELECT id FROM service_heartbeat ORDER BY id',
+      );
       expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness', 'worker-start']);
     } finally {
       indexer.probeDelayMs = 0;
@@ -489,7 +498,9 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
         );
         expect(result.rows[0]?.rows).toBe('0');
       }
-      const beats = await pool.query<{ id: string }>('SELECT id FROM service_heartbeat ORDER BY id');
+      const beats = await pool.query<{ id: string }>(
+        'SELECT id FROM service_heartbeat ORDER BY id',
+      );
       expect(beats.rows.map((row) => row.id)).toEqual(['indexer-readiness', 'worker-start']);
 
       const report = await health({ pool, config });
@@ -1070,9 +1081,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
   it('opens the backfill gate when the drain clears the last retryable treasury row', async () => {
     // A CLI run finished the walk but exited with the gate closed (pending
     // retries); the cursor carries that fact so the drain can re-derive it.
-    await seedClosedGateRetry(
-      '{"lastActivityTs":"1000000","verseId":"1","finished":true}',
-    );
+    await seedClosedGateRetry('{"lastActivityTs":"1000000","verseId":"1","finished":true}');
     const worker = startWorker(
       baseDeps({
         treasury: drainingTreasury(),
@@ -1250,8 +1259,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       failing = false;
       await waitFor(
         () =>
-          worker.status().lanes.price.runs >= 2 &&
-          worker.status().lanes.price.lastError === null,
+          worker.status().lanes.price.runs >= 2 && worker.status().lanes.price.lastError === null,
       );
       await waitFor(async () => {
         const { rows } = await pool.query<{ note: string | null }>(
@@ -1386,7 +1394,7 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
     }
   }, 15_000);
 
-  it('stays stopped when the owner\'s onFatal itself throws', async () => {
+  it("stays stopped when the owner's onFatal itself throws", async () => {
     const uncaught: unknown[] = [];
     const listener = (error: unknown): void => {
       uncaught.push(error);

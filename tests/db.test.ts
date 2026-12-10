@@ -63,9 +63,13 @@ describe('connection-failure classification', () => {
   });
 
   it('classifies only connection and shutdown failures', () => {
-    expect(isConnectionFailure(coded('57014', 'canceling statement due to statement timeout'))).toBe(false);
+    expect(
+      isConnectionFailure(coded('57014', 'canceling statement due to statement timeout')),
+    ).toBe(false);
     expect(isConnectionFailure(coded('40P01', 'deadlock detected'))).toBe(false);
-    expect(isConnectionFailure(coded('22P02', 'invalid input syntax for type numeric'))).toBe(false);
+    expect(isConnectionFailure(coded('22P02', 'invalid input syntax for type numeric'))).toBe(
+      false,
+    );
     expect(isConnectionFailure(new Error('boom'))).toBe(false);
     expect(isConnectionFailure('not an error')).toBe(false);
   });
@@ -73,7 +77,9 @@ describe('connection-failure classification', () => {
   it('retries a failed batch per row only for row-scoped errors', () => {
     expect(canRetryPerRow(coded('22P02', 'invalid input syntax for type numeric'))).toBe(true);
     expect(canRetryPerRow(coded('23502', 'null value in column violates not-null'))).toBe(true);
-    expect(canRetryPerRow(coded('57014', 'canceling statement due to statement timeout'))).toBe(false);
+    expect(canRetryPerRow(coded('57014', 'canceling statement due to statement timeout'))).toBe(
+      false,
+    );
     expect(canRetryPerRow(coded('40P01', 'deadlock detected'))).toBe(false);
     expect(canRetryPerRow(coded('08006', 'connection failure'))).toBe(false);
     expect(canRetryPerRow(coded('ECONNRESET'))).toBe(false);

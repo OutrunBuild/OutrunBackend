@@ -39,14 +39,21 @@ const CHAIN_A = 421614;
 const CHAIN_B = 84532;
 const CHAIN_C = 11155111;
 // Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
-const chainsJson = JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
-  chains: Record<string, {
-    treasuryWhitelist: { symbol: string; address: string }[];
-    contracts: Record<string, string>;
-  }>;
+const chainsJson = JSON.parse(
+  readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8'),
+) as {
+  chains: Record<
+    string,
+    {
+      treasuryWhitelist: { symbol: string; address: string }[];
+      contracts: Record<string, string>;
+    }
+  >;
 };
 const whitelistAddr = (chainId: number, symbol: string): string =>
-  chainsJson.chains[String(chainId)].treasuryWhitelist.find((t) => t.symbol === symbol)!.address.toLowerCase();
+  chainsJson.chains[String(chainId)].treasuryWhitelist
+    .find((t) => t.symbol === symbol)!
+    .address.toLowerCase();
 const UUSD = whitelistAddr(CHAIN_A, 'UUSD') as Address;
 const UETH = whitelistAddr(CHAIN_A, 'UETH') as Address;
 // Synthetic per-chain launcher keys for the fake RPC stubs. NOT config values: the real
@@ -88,26 +95,24 @@ type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
 type GraphMode = 'ok' | 'probe-error' | 'probe-zeros' | 'probe-no-debt';
 
-function fakeVerse(
-  p: {
-    chainId: number;
-    verseId: bigint;
-    ts: bigint;
-    uAsset?: string;
-    stage?: string;
-    flash?: boolean;
-    normal?: bigint;
-    leverage?: bigint;
-    /** Borrowed principal; defaults to ten times the leverage (a 10% rate). */
-    debt?: bigint;
-    preorder?: bigint;
-    holders?: number;
-    end?: bigint;
-    unlock?: bigint;
-    registeredAt?: bigint;
-    landed?: number[];
-  },
-): FakeVerse {
+function fakeVerse(p: {
+  chainId: number;
+  verseId: bigint;
+  ts: bigint;
+  uAsset?: string;
+  stage?: string;
+  flash?: boolean;
+  normal?: bigint;
+  leverage?: bigint;
+  /** Borrowed principal; defaults to ten times the leverage (a 10% rate). */
+  debt?: bigint;
+  preorder?: bigint;
+  holders?: number;
+  end?: bigint;
+  unlock?: bigint;
+  registeredAt?: bigint;
+  landed?: number[];
+}): FakeVerse {
   return {
     id: `${p.chainId}-${p.verseId.toString()}`,
     chainId: p.chainId,
@@ -231,8 +236,12 @@ class FakeGraph {
       if (this.mode === 'probe-zeros' && this.rows.length > 0) {
         return { data: { verses: [{ lastActivityAt: '0' }] } };
       }
-      const top = [...this.rows].sort((a, b) => (BigInt(a.lastActivityAt) < BigInt(b.lastActivityAt) ? 1 : -1))[0];
-      return { data: { verses: top === undefined ? [] : [{ lastActivityAt: top.lastActivityAt }] } };
+      const top = [...this.rows].sort((a, b) =>
+        BigInt(a.lastActivityAt) < BigInt(b.lastActivityAt) ? 1 : -1,
+      )[0];
+      return {
+        data: { verses: top === undefined ? [] : [{ lastActivityAt: top.lastActivityAt }] },
+      };
     }
     if (query.includes('lastActivityAt_gte') || query.includes('lastActivityAt_gt')) {
       return {
@@ -349,9 +358,9 @@ class FakeRpc {
       throw new Error(`fake rpc: unexpected direct call to ${call.to}`);
     }
     const decoded = decodeFunctionData({ abi: multicall3Abi, data: call.data });
-    const inner = (decoded.args as unknown as readonly [
-      readonly { target: string; callData: `0x${string}` }[],
-    ])[0];
+    const inner = (
+      decoded.args as unknown as readonly [readonly { target: string; callData: `0x${string}` }[]]
+    )[0];
     const log: InnerCallLog[] = [];
     const responses = inner.map((one) => {
       const decodedInner = decodeInner(one.callData);
@@ -579,16 +588,25 @@ async function thresholdRows(pool: Pool): Promise<ThresholdRow[]> {
 }
 
 async function metricsCount(pool: Pool): Promise<number> {
-  const { rows } = await pool.query<{ count: string }>('SELECT count(*)::text AS count FROM verse_metrics');
+  const { rows } = await pool.query<{ count: string }>(
+    'SELECT count(*)::text AS count FROM verse_metrics',
+  );
   return Number(rows[0]?.count ?? '0');
 }
 
 async function syncStateCount(pool: Pool): Promise<number> {
-  const { rows } = await pool.query<{ count: string }>('SELECT count(*)::text AS count FROM sync_state');
+  const { rows } = await pool.query<{ count: string }>(
+    'SELECT count(*)::text AS count FROM sync_state',
+  );
   return Number(rows[0]?.count ?? '0');
 }
 
-function setThreshold(rpc: FakeRpc, launcher: string, uAsset: string, value: bigint | 'FAIL'): void {
+function setThreshold(
+  rpc: FakeRpc,
+  launcher: string,
+  uAsset: string,
+  value: bigint | 'FAIL',
+): void {
   const key = launcher.toLowerCase();
   const perLauncher = rpc.thresholds.get(key) ?? new Map<string, bigint | 'FAIL'>();
   perLauncher.set(uAsset.toLowerCase(), value);
@@ -615,7 +633,9 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
   });
 
   beforeEach(async () => {
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
+    );
   });
 
   afterAll(async () => {
@@ -623,9 +643,9 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
   });
 
   it('writes nothing when the indexer lacks lastActivityAt (probe errors)', async () => {
-    const world = await setupWorld(
-      [fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 })],
-    );
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ]);
     setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
     world.graphA.mode = 'probe-error';
     try {
@@ -638,7 +658,8 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
         notReady: [
           {
             chainId: CHAIN_A,
-            reason: 'indexer lacks lastActivityAt/totalLeveragedDebt: Cannot query field `lastActivityAt` on type `Verse`',
+            reason:
+              'indexer lacks lastActivityAt/totalLeveragedDebt: Cannot query field `lastActivityAt` on type `Verse`',
           },
         ],
       });
@@ -648,18 +669,16 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
       expect(await syncStateCount(pool)).toBe(0);
       expect(await thresholdRows(pool)).toEqual([]);
       expect(await dirtyRows(pool)).toEqual([]);
-      expect(world.rpc.calls.flat().map((call) => call.to)).not.toContain(
-        LAUNCHER_A.toLowerCase(),
-      );
+      expect(world.rpc.calls.flat().map((call) => call.to)).not.toContain(LAUNCHER_A.toLowerCase());
     } finally {
       await world.pool.end();
     }
   });
 
   it('writes nothing when the newest verse still reports lastActivityAt = 0', async () => {
-    const world = await setupWorld(
-      [fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 })],
-    );
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ]);
     world.graphA.mode = 'probe-zeros';
     try {
       const result = await world.run();
@@ -682,9 +701,9 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
     }
   });
   it('writes nothing when the indexer lacks totalLeveragedDebt', async () => {
-    const world = await setupWorld(
-      [fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 })],
-    );
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ]);
     world.graphA.mode = 'probe-no-debt';
     try {
       // The probe names the missing field, so the deploy order (subgraph, then
@@ -697,7 +716,8 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
         notReady: [
           {
             chainId: CHAIN_A,
-            reason: 'indexer lacks lastActivityAt/totalLeveragedDebt: Cannot query field `totalLeveragedDebt` on type `Verse`',
+            reason:
+              'indexer lacks lastActivityAt/totalLeveragedDebt: Cannot query field `totalLeveragedDebt` on type `Verse`',
           },
         ],
       });
@@ -734,7 +754,7 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
     }
   });
 
-  it('does not let an unready chain\'s dirty backlog starve the ready chains', async () => {
+  it("does not let an unready chain's dirty backlog starve the ready chains", async () => {
     const world = await setupWorld(
       [fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 })],
       [fakeVerse({ chainId: CHAIN_B, verseId: 9n, ts: 1_700_000_100n, normal: 10n * E18 })],
@@ -804,7 +824,8 @@ describe.skipIf(!databaseUrl)('structure lane: startup self-check', () => {
         [CHAIN_A]: /indexer lacks lastActivityAt\/totalLeveragedDebt/,
         [CHAIN_B]: /lastActivityAt = 0/,
       };
-      for (const chain of result.notReady ?? []) expect(chain.reason).toMatch(reasonOf[chain.chainId]!);
+      for (const chain of result.notReady ?? [])
+        expect(chain.reason).toMatch(reasonOf[chain.chainId]!);
       expect(await metricsCount(pool)).toBe(0);
     } finally {
       await world.pool.end();
@@ -828,7 +849,9 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
   });
 
   beforeEach(async () => {
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
+    );
   });
 
   afterAll(async () => {
@@ -850,7 +873,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         flash: true,
       }),
       // UETH is not among the configured threshold assets -> progress null
-      fakeVerse({ chainId: CHAIN_A, verseId: 11n, ts: 1_700_000_050n, uAsset: UETH, normal: 2n * E18, holders: 3 }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 11n,
+        ts: 1_700_000_050n,
+        uAsset: UETH,
+        normal: 2n * E18,
+        holders: 3,
+      }),
     ]);
     setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
     try {
@@ -1143,7 +1173,7 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     }
   });
 
-  it('keeps the skipped chain\'s stored legs in the omni sums and marks the as-of stale', async () => {
+  it("keeps the skipped chain's stored legs in the omni sums and marks the as-of stale", async () => {
     const world = await setupWorld(
       [
         fakeVerse({
@@ -1739,11 +1769,32 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       };
     };
     const pageOne = [
-      decoded({ chainId: CHAIN_A, verseId: 60n, ts: 1_700_001_000n, normal: 1n * E18, holders: 1, landed: [CHAIN_A] }),
-      decoded({ chainId: CHAIN_A, verseId: 61n, ts: 1_700_001_100n, normal: 2n * E18, holders: 2, landed: [CHAIN_A] }),
+      decoded({
+        chainId: CHAIN_A,
+        verseId: 60n,
+        ts: 1_700_001_000n,
+        normal: 1n * E18,
+        holders: 1,
+        landed: [CHAIN_A],
+      }),
+      decoded({
+        chainId: CHAIN_A,
+        verseId: 61n,
+        ts: 1_700_001_100n,
+        normal: 2n * E18,
+        holders: 2,
+        landed: [CHAIN_A],
+      }),
     ];
     const pageTwo = [
-      decoded({ chainId: CHAIN_A, verseId: 62n, ts: 1_700_001_200n, normal: 3n * E18, holders: 3, landed: [CHAIN_A] }),
+      decoded({
+        chainId: CHAIN_A,
+        verseId: 62n,
+        ts: 1_700_001_200n,
+        normal: 3n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
     ];
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => {
@@ -1764,13 +1815,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     try {
       // Page 1 is durable and the bookmark moved while page 2 is still gated.
       await waitFor(async () => {
-        const { rows } = await pool.query<{ last_activity_ts: string; last_activity_verse: string | null }>(
+        const { rows } = await pool.query<{
+          last_activity_ts: string;
+          last_activity_verse: string | null;
+        }>(
           'SELECT last_activity_ts::text AS last_activity_ts, last_activity_verse::text AS last_activity_verse FROM sync_state WHERE chain_id = $1',
           [CHAIN_A],
         );
-        return (
-          rows[0]?.last_activity_ts === '1700001100' && rows[0]?.last_activity_verse === '61'
-        );
+        return rows[0]?.last_activity_ts === '1700001100' && rows[0]?.last_activity_verse === '61';
       });
       expect(await metricsRow(pool, 60n, CHAIN_A)).toBeDefined();
       expect(await metricsRow(pool, 62n, CHAIN_A)).toBeUndefined();
@@ -1825,7 +1877,9 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         landed_chain_ids: [CHAIN_A],
         local_supply: (42n * E18).toString(), // locked transition read once
       });
-      expect(epochOf((await metricsRow(pool, 10n, CHAIN_A))?.created_at ?? null)).toBe(1_699_999_000);
+      expect(epochOf((await metricsRow(pool, 10n, CHAIN_A))?.created_at ?? null)).toBe(
+        1_699_999_000,
+      );
     } finally {
       await world.pool.end();
     }
@@ -1835,7 +1889,13 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     const world = await setupWorld([
       fakeVerse({ chainId: CHAIN_A, verseId: 20n, ts: 1_700_000_100n, normal: 3n * E18 }),
       // participantCount overflows integer on insert -> deterministic row failure
-      fakeVerse({ chainId: CHAIN_A, verseId: 21n, ts: 1_700_000_200n, normal: 4n * E18, holders: 5_000_000_000 }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 21n,
+        ts: 1_700_000_200n,
+        normal: 4n * E18,
+        holders: 5_000_000_000,
+      }),
     ]);
     try {
       const result = await world.run();
@@ -1851,10 +1911,12 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         { chain_id: CHAIN_A, verse_id: '20', lane: 'treasury', attempts: 0, last_error: null },
       ]);
       // watermark advanced past the poison row (single-row failure must not block it)
-      const { rows } = await pool.query<{ last_activity_ts: string; last_activity_verse: string | null }>(
-        'SELECT last_activity_ts, last_activity_verse FROM sync_state WHERE chain_id = $1',
-        [CHAIN_A],
-      );
+      const { rows } = await pool.query<{
+        last_activity_ts: string;
+        last_activity_verse: string | null;
+      }>('SELECT last_activity_ts, last_activity_verse FROM sync_state WHERE chain_id = $1', [
+        CHAIN_A,
+      ]);
       expect(rows[0]).toEqual({ last_activity_ts: '1700000200', last_activity_verse: '21' });
 
       // Next round the dirty row is retried via fetchVersesByIds and fails again:
@@ -1874,7 +1936,13 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
 
   it('drains dirty(structure) rows: reprocesses, clears on success, marks failure on missing verses', async () => {
     const world = await setupWorld([
-      fakeVerse({ chainId: CHAIN_A, verseId: 40n, ts: 1_700_000_500n, normal: 6n * E18, holders: 2 }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 40n,
+        ts: 1_700_000_500n,
+        normal: 6n * E18,
+        holders: 2,
+      }),
     ]);
     try {
       await pool.query(
@@ -1890,11 +1958,19 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         size_uasset: (6n * E18).toString(),
       });
       // the fetchVersesByIds re-read is a Graph by-id read, not a keyset scan
-      expect(world.graphA.requests.some((request) => request.query.includes('verseId_in'))).toBe(true);
+      expect(world.graphA.requests.some((request) => request.query.includes('verseId_in'))).toBe(
+        true,
+      );
 
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_A, verse_id: '40', lane: 'price', attempts: 0, last_error: null },
-        { chain_id: CHAIN_A, verse_id: '41', lane: 'structure', attempts: 1, last_error: expect.stringContaining('missing') },
+        {
+          chain_id: CHAIN_A,
+          verse_id: '41',
+          lane: 'structure',
+          attempts: 1,
+          last_error: expect.stringContaining('missing'),
+        },
         { chain_id: CHAIN_A, verse_id: '40', lane: 'treasury', attempts: 0, last_error: null },
       ]);
     } finally {
@@ -1905,7 +1981,15 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
   it('drains dirty(structure) past one batch inside a round when a drain budget is given', async () => {
     const rows: FakeVerse[] = [];
     for (let id = 1n; id <= 600n; id += 1n) {
-      rows.push(fakeVerse({ chainId: CHAIN_A, verseId: id, ts: 1_700_000_000n + id, normal: 1n * E18, holders: 1 }));
+      rows.push(
+        fakeVerse({
+          chainId: CHAIN_A,
+          verseId: id,
+          ts: 1_700_000_000n + id,
+          normal: 1n * E18,
+          holders: 1,
+        }),
+      );
     }
     const world = await setupWorld(rows);
     try {
@@ -2125,7 +2209,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
     // One Graph verse proves the per-combo catch does not skip the scan. Its
     // legs stay in base units to match the seeded rows and the base threshold.
     const world = await setupWorld([
-      fakeVerse({ chainId: CHAIN_A, verseId: 2000n, ts: 1_700_000_200n, normal: 10n, holders: 3, landed: [CHAIN_A] }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 2000n,
+        ts: 1_700_000_200n,
+        normal: 10n,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
     ]);
     try {
       // Two pages at the production 1,000-row bound: verse 1001 is the first
@@ -2274,7 +2365,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
 
   it('a deferred request keeps the applied threshold when the live value moves and reverts', async () => {
     const world = await setupWorld([
-      fakeVerse({ chainId: CHAIN_A, verseId: 1n, ts: 1_700_000_100n, normal: 10n * E18, holders: 3, landed: [CHAIN_A] }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 1n,
+        ts: 1_700_000_100n,
+        normal: 10n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
     ]);
     try {
       const readProgress = async (): Promise<string | null> => {
@@ -2314,7 +2412,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
 
   it('skips the round when threshold_state cannot be read', async () => {
     const world = await setupWorld([
-      fakeVerse({ chainId: CHAIN_A, verseId: 1n, ts: 1_700_000_100n, normal: 10n * E18, holders: 3, landed: [CHAIN_A] }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 1n,
+        ts: 1_700_000_100n,
+        normal: 10n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
     ]);
     try {
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
@@ -2349,7 +2454,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
 
   it('falls back to the applied marker when the threshold multicall fails', async () => {
     const world = await setupWorld([
-      fakeVerse({ chainId: CHAIN_A, verseId: 2000n, ts: 1_700_000_200n, normal: 10n * E18, holders: 3, landed: [CHAIN_A] }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 2000n,
+        ts: 1_700_000_200n,
+        normal: 10n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
     ]);
     try {
       const readProgress = async (): Promise<string | null> => {
@@ -2369,7 +2481,14 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       // The legs move while the chain-level threshold read is down: the applied
       // marker value (20e18) keeps the row consistent instead of nulling it.
       world.graphA.rows = [
-        fakeVerse({ chainId: CHAIN_A, verseId: 2000n, ts: 1_700_000_200n, normal: 20n * E18, holders: 3, landed: [CHAIN_A] }),
+        fakeVerse({
+          chainId: CHAIN_A,
+          verseId: 2000n,
+          ts: 1_700_000_200n,
+          normal: 20n * E18,
+          holders: 3,
+          landed: [CHAIN_A],
+        }),
       ];
       const originalRead = world.deps.ports.readThresholds.bind(world.deps.ports);
       let failed = false;
@@ -2392,19 +2511,40 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
 
   it('replaying a tie-group tail is idempotent (restart mid tie group)', async () => {
     const world = await setupWorld([
-      fakeVerse({ chainId: CHAIN_A, verseId: 30n, ts: 1_700_000_777n, normal: 30n * E18, holders: 3, landed: [CHAIN_A] }),
-      fakeVerse({ chainId: CHAIN_A, verseId: 31n, ts: 1_700_000_777n, normal: 31n * E18, holders: 4, landed: [CHAIN_A] }),
-      fakeVerse({ chainId: CHAIN_A, verseId: 32n, ts: 1_700_000_777n, normal: 32n * E18, holders: 5, landed: [CHAIN_A] }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 30n,
+        ts: 1_700_000_777n,
+        normal: 30n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 31n,
+        ts: 1_700_000_777n,
+        normal: 31n * E18,
+        holders: 4,
+        landed: [CHAIN_A],
+      }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 32n,
+        ts: 1_700_000_777n,
+        normal: 32n * E18,
+        holders: 5,
+        landed: [CHAIN_A],
+      }),
     ]);
     try {
       await world.run();
       const before = await metricsRow(pool, 31n, CHAIN_A);
 
       // Restart inside the tie group: the watermark sits at verse 31.
-      await pool.query(
-        'UPDATE sync_state SET last_activity_verse = $1 WHERE chain_id = $2',
-        ['31', CHAIN_A],
-      );
+      await pool.query('UPDATE sync_state SET last_activity_verse = $1 WHERE chain_id = $2', [
+        '31',
+        CHAIN_A,
+      ]);
       const result = await world.run();
       expect(result.scanned).toBe(3); // the lookback window replays the whole tie group
 

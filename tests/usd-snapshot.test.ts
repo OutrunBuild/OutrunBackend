@@ -64,7 +64,9 @@ type FeedWorld = {
   reader: ReturnType<typeof createUsdSnapshotReader>;
 };
 
-function createFeedWorld(overrides: Partial<Pick<FeedWorld, 'answer' | 'updatedAt' | 'decimals' | 'fail' | 'nowMs'>> = {}): FeedWorld {
+function createFeedWorld(
+  overrides: Partial<Pick<FeedWorld, 'answer' | 'updatedAt' | 'decimals' | 'fail' | 'nowMs'>> = {},
+): FeedWorld {
   const world: FeedWorld = {
     answer: 2_500n * USD_SCALE,
     updatedAt: BigInt(Math.floor(NOW_MS / 1_000) - 60),
@@ -353,7 +355,10 @@ describe('treasury valuation with a real snapshot', () => {
 
   it('prices UETH on a chain without its own feed off the Ethereum Sepolia feed', async () => {
     const world = createFeedWorld({ answer: 2_000n * USD_SCALE });
-    const prices = toTreasuryPriceSnapshot(await world.reader.read(), [BASE_SEPOLIA, FEED_CHAIN_ID]);
+    const prices = toTreasuryPriceSnapshot(await world.reader.read(), [
+      BASE_SEPOLIA,
+      FEED_CHAIN_ID,
+    ]);
     expect(prices[BASE_SEPOLIA]?.ETH).toBe(2_000n * USD_SCALE);
     expect(prices[FEED_CHAIN_ID]?.ETH).toBe(2_000n * USD_SCALE);
     expect(prices[BASE_SEPOLIA]?.BNB).toBeNull();
@@ -380,7 +385,9 @@ describe('config/chains.json nativeUsdFeed', () => {
   }
 
   it('carries the deployment manifest feed per chain', () => {
-    const byChain = new Map(readChainEntries().map((entry) => [entry.chainId, entry.nativeUsdFeed]));
+    const byChain = new Map(
+      readChainEntries().map((entry) => [entry.chainId, entry.nativeUsdFeed]),
+    );
     expect(NATIVE_FAMILY_CHAIN_ID).toBe(FEED_CHAIN_ID);
     expect(byChain.get(11155111)).toBe('0x694AA1769357215DE4FAC081bf1f309aDC325306');
     expect(byChain.get(421614)).toBe('0xd30e2101a97dcbAeBCBC04F14C3f624E67A35165');
@@ -406,6 +413,8 @@ describe('config/chains.json nativeUsdFeed', () => {
       SUBGRAPH_URL_11155111: 'https://api.thegraph.com/subgraphs/name/outrun-eth-sepolia',
     };
     expect(loadConfig(env).priceSnapshotTtlMs).toBe(USD_SNAPSHOT_TTL_MS);
-    expect(loadConfig({ ...env, PRICE_SNAPSHOT_TTL_MS: '120000' }).priceSnapshotTtlMs).toBe(120_000);
+    expect(loadConfig({ ...env, PRICE_SNAPSHOT_TTL_MS: '120000' }).priceSnapshotTtlMs).toBe(
+      120_000,
+    );
   });
 });

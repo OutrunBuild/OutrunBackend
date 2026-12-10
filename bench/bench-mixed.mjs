@@ -32,7 +32,9 @@ import { createSharedWritePacer } from '../src/pacing.ts';
 import { DATABASE_URL, RANK_SQL, quantiles } from './common.mjs';
 
 if (process.env.BENCH_ALLOW_DESTRUCTIVE !== '1') {
-  console.error('bench-mixed zeroes stored volumes and truncates APR state: set BENCH_ALLOW_DESTRUCTIVE=1');
+  console.error(
+    'bench-mixed zeroes stored volumes and truncates APR state: set BENCH_ALLOW_DESTRUCTIVE=1',
+  );
   process.exit(1);
 }
 
@@ -310,7 +312,8 @@ async function main() {
     (config.treasuryWhitelist[CHAIN] ?? []).map((asset) => [asset.symbol, asset.address]),
   );
   const structurePage = await loadStructurePage(pool, STRUCTURE_VERSES, raiseAssets);
-  if (structurePage.length === 0) throw new Error('structure page is empty; seed the bench database first');
+  if (structurePage.length === 0)
+    throw new Error('structure page is empty; seed the bench database first');
 
   const { rows: genesisRow } = await pool.query(
     `SELECT DISTINCT verse_id::text AS verse_id

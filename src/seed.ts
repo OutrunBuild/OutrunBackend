@@ -169,7 +169,10 @@ export function parseSeedArgs(argv: readonly string[]): {
 
 /** localhost, loopback IPv4/IPv6 and unix sockets; everything else needs the override. */
 function isLocalHost(host: string): boolean {
-  const candidate = host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const candidate = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1');
   if (candidate === '' || candidate === 'localhost') return true;
   if (candidate.startsWith('/')) return true; // unix socket path
   if (candidate === '::1') return true;

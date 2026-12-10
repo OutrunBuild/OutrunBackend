@@ -67,12 +67,7 @@ export const DEFAULT_LAG_SECONDS = 3_600;
 export const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
 
 /** Per-chain ranking keys stored on verse_metrics. */
-export const SORT_KEY_COLUMNS = [
-  'progress_sort',
-  'created_at',
-  'ends_at',
-  'unlocks_at',
-] as const;
+export const SORT_KEY_COLUMNS = ['progress_sort', 'created_at', 'ends_at', 'unlocks_at'] as const;
 
 /** Verse-level ranking keys stored once per verse in verse_totals. */
 export const VERSE_SORT_KEY_COLUMNS = [
@@ -253,7 +248,12 @@ export type TreasuryEventFeedState = {
   ageSeconds: number | null;
 };
 
-type HeartbeatRow = { id: string; beat_at: Date; note: string | null; age_seconds: string | number };
+type HeartbeatRow = {
+  id: string;
+  beat_at: Date;
+  note: string | null;
+  age_seconds: string | number;
+};
 
 type SyncStateRow = {
   chain_id: number;
@@ -326,9 +326,7 @@ export async function recordTreasurySummary(
       ...(result.targetCycleSeconds === undefined
         ? {}
         : { targetCycleSeconds: result.targetCycleSeconds }),
-      ...(result.budgetPerSecond === undefined
-        ? {}
-        : { budgetPerSecond: result.budgetPerSecond }),
+      ...(result.budgetPerSecond === undefined ? {} : { budgetPerSecond: result.budgetPerSecond }),
       ...(result.measuredCycleSeconds === undefined
         ? {}
         : { measuredCycleSeconds: result.measuredCycleSeconds }),
@@ -367,7 +365,8 @@ function parseWorkerLaneErrors(note: string | null): Map<string, string> {
   return out;
 }
 
-function parseReadiness(note: string | null): IndexerState {  if (note === null) return { ready: null, reason: null, chainId: null, checkedAt: null };
+function parseReadiness(note: string | null): IndexerState {
+  if (note === null) return { ready: null, reason: null, chainId: null, checkedAt: null };
   try {
     const parsed: unknown = JSON.parse(note);
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
@@ -622,10 +621,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   const indexer = parseReadiness(readinessRow?.note ?? null);
 
   const reconcileRow = heartbeats.rows.find((row) => row.id === RECONCILE_LANE_ID);
-  const reconcile = parseReconcile(
-    reconcileRow?.note ?? null,
-    reconcileRow?.beat_at ?? null,
-  );
+  const reconcile = parseReconcile(reconcileRow?.note ?? null, reconcileRow?.beat_at ?? null);
 
   const treasuryRow = heartbeats.rows.find((row) => row.id === TREASURY_LANE_ID);
   const treasuryNote = parseTreasurySummary(treasuryRow?.note ?? null);

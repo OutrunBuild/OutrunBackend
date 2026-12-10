@@ -227,7 +227,10 @@ function resolveSubgraphUrls(
 export function loadConfig(env: Env = process.env, entries?: readonly ChainConfigEntry[]): Config {
   const parsedEnv = envSchema.safeParse(env);
   if (!parsedEnv.success) {
-    throw new ConfigError('environment configuration failed validation', issueLines(parsedEnv.error));
+    throw new ConfigError(
+      'environment configuration failed validation',
+      issueLines(parsedEnv.error),
+    );
   }
   const chainsFile = entries === undefined ? loadChainsFile() : indexEntries(entries);
   const chains = Object.keys(chainsFile)
@@ -255,4 +258,3 @@ export function loadConfig(env: Env = process.env, entries?: readonly ChainConfi
     reconcileCoverageDays: parsedEnv.data.RECONCILE_COVERAGE_DAYS,
   };
 }
-

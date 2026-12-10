@@ -213,7 +213,9 @@ export function createDirtyStore(
         params,
       );
       const settled =
-        settledAt === undefined ? '' : ` AND d.invalidated_at <= $${params.length + 1}::timestamptz`;
+        settledAt === undefined
+          ? ''
+          : ` AND d.invalidated_at <= $${params.length + 1}::timestamptz`;
       if (settledAt !== undefined) params.push(settledAt);
       await pool.query(
         `DELETE FROM dirty d

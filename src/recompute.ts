@@ -197,7 +197,11 @@ function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): D
  * cap). Both runs are scoped to the requested verse; a run that processes
  * nothing is an error, never a silent ok.
  */
-async function recomputeVerse(deps: RecomputeDeps, chainId: number, verseId: bigint): Promise<void> {
+async function recomputeVerse(
+  deps: RecomputeDeps,
+  chainId: number,
+  verseId: bigint,
+): Promise<void> {
   const log = deps.logger ?? defaultLogger;
   const dirty = scopedDirtyStore(deps.structure.dirty, chainId, verseId);
   // Scope the structure lane to the requested chain: readiness/threshold work

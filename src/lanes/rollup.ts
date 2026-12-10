@@ -35,11 +35,7 @@ import type { Logger } from 'pino';
 
 import type { Config } from '../config.ts';
 import { chunked as chunkedBy } from '../chunk.ts';
-import {
-  canRetryPerRow,
-  isConnectionFailure,
-  queryWithRetry as query,
-} from '../db.ts';
+import { canRetryPerRow, isConnectionFailure, queryWithRetry as query } from '../db.ts';
 import { createSharedWritePacer } from '../pacing.ts';
 import { GRAPH_PAGE_MAX, GraphError, executeRaw } from '../ingest/graph.ts';
 import {
@@ -247,14 +243,14 @@ async function execute(
   return (data ?? {}) as RollupGraphData;
 }
 
-function parseVaultPageMeta(meta: RollupGraphData['_meta']): Pick<
-  RollupVaultPage,
-  'headTimestamp' | 'hasIndexingErrors'
-> {
+function parseVaultPageMeta(
+  meta: RollupGraphData['_meta'],
+): Pick<RollupVaultPage, 'headTimestamp' | 'hasIndexingErrors'> {
   const head = meta?.block?.timestamp;
   // Accept both wire shapes: graph-node returns Int, but a self-hosted
   // indexer may serialize the same field as a BigInt string.
-  const headSec = typeof head === 'number' ? head : typeof head === 'string' ? Number(head) : Number.NaN;
+  const headSec =
+    typeof head === 'number' ? head : typeof head === 'string' ? Number(head) : Number.NaN;
   return {
     headTimestamp: Number.isInteger(headSec) && headSec > 0 ? BigInt(headSec) : null,
     hasIndexingErrors: meta?.hasIndexingErrors === true,
@@ -617,7 +613,10 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     };
     if (vaults.length === 0) return outcome;
     const mapping = new Map<string, bigint>();
-    for (const batch of chunkedBy(vaults.map((vault) => vault.vault), VERSE_MAP_BATCH)) {
+    for (const batch of chunkedBy(
+      vaults.map((vault) => vault.vault),
+      VERSE_MAP_BATCH,
+    )) {
       try {
         const found = await deps.reader.fetchVerseIdsByVault(chainId, batch, deps.signal);
         for (const [vault, verseId] of found) mapping.set(vault, verseId);
@@ -855,7 +854,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     if (state === null) continue;
 
     let chainFailed = false;
-    const since = (state.changedThrough ?? now - APR_WATERMARK_OVERLAP_SECONDS) - APR_WATERMARK_OVERLAP_SECONDS;
+    const since =
+      (state.changedThrough ?? now - APR_WATERMARK_OVERLAP_SECONDS) - APR_WATERMARK_OVERLAP_SECONDS;
     let afterId = '';
     let incrementalOk = true;
     let pageSettled = true;
@@ -911,7 +911,11 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
           // re-reads from there, so the work advances without a long round.
           if (lastProcessedRateAt !== null) headTimestamp = lastProcessedRateAt;
           log.warn(
-            { chainId, pages: changedPages, throughRateAt: lastProcessedRateAt?.toString() ?? null },
+            {
+              chainId,
+              pages: changedPages,
+              throughRateAt: lastProcessedRateAt?.toString() ?? null,
+            },
             'rollup changed-vault page budget reached; continuing next round',
           );
           break;
@@ -945,7 +949,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       // later-visible accrual.
       let nextWatermark =
         headTimestamp === null
-          ? state.changedThrough ?? now - APR_WATERMARK_OVERLAP_SECONDS
+          ? (state.changedThrough ?? now - APR_WATERMARK_OVERLAP_SECONDS)
           : headTimestamp > now
             ? now
             : headTimestamp;
@@ -1111,11 +1115,10 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     // the chain's anchors fresh; the decay gate reads it.
     const nextFailures = chainFailed ? state.failures + 1 : 0;
     try {
-      await query(
-        deps.pool,
-        `UPDATE rollup_apr_state SET failures = $2::int WHERE chain_id = $1`,
-        [chainId, nextFailures],
-      );
+      await query(deps.pool, `UPDATE rollup_apr_state SET failures = $2::int WHERE chain_id = $1`, [
+        chainId,
+        nextFailures,
+      ]);
     } catch (error) {
       log.error(
         { chainId, error: errorMessage(error) },

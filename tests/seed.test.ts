@@ -61,7 +61,9 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
   });
 
   beforeEach(async () => {
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
+    );
   });
 
   afterAll(async () => {
@@ -89,7 +91,9 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
     // Replaying the seed is a no-op: the same row identity is skipped.
     const second = await seed(pool, { synthetic: 300, chains });
     expect(second.inserted).toBe(0);
-    const after = await pool.query<{ rows: string }>('SELECT count(*)::text AS rows FROM verse_metrics');
+    const after = await pool.query<{ rows: string }>(
+      'SELECT count(*)::text AS rows FROM verse_metrics',
+    );
     expect(after.rows[0]?.rows).toBe('300');
   });
 
@@ -139,7 +143,9 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
       // The synthetic principal is the interest at a 10% rate; never NULL (no pending re-read).
       expect(BigInt(row.debt)).toBe(BigInt(row.leverage) * 10n);
       // Every row carries a supply (0 before the chain locks) and every verse a sum.
-      expect(row.supply).toBe(row.stage === 'genesis' ? '0' : (BigInt(row.genesis) * 10n).toString());
+      expect(row.supply).toBe(
+        row.stage === 'genesis' ? '0' : (BigInt(row.genesis) * 10n).toString(),
+      );
       expect(row.omni_supply).not.toBeNull();
       expect(row.progress).not.toBeNull();
       const verseId = BigInt(row.verse_id);
@@ -184,7 +190,10 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
 // Argument parsing needs no database, so it stays outside the database-gated suite.
 describe('seed CLI arguments', () => {
   it('parses the CLI argument', () => {
-    expect(parseSeedArgs(['--synthetic=100000'])).toEqual({ synthetic: 100000, allowRemote: false });
+    expect(parseSeedArgs(['--synthetic=100000'])).toEqual({
+      synthetic: 100000,
+      allowRemote: false,
+    });
     expect(parseSeedArgs(['--synthetic=100000', '--allow-remote'])).toEqual({
       synthetic: 100000,
       allowRemote: true,
@@ -268,10 +277,9 @@ describe('seed CLI wiring', () => {
   });
 
   it('lets --allow-remote reach the connection layer', async () => {
-    const result = await runCliWith(
-      { DATABASE_URL: 'postgres://seed-test.invalid/outrun' },
-      ['--allow-remote'],
-    );
+    const result = await runCliWith({ DATABASE_URL: 'postgres://seed-test.invalid/outrun' }, [
+      '--allow-remote',
+    ]);
     expect(result.code).toBe(1);
     expect(result.stdout).toContain('ENOTFOUND');
     expect(result.stdout).not.toContain('not a local database');

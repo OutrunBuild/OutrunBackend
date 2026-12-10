@@ -7,17 +7,17 @@ import { errorMessageOf, redactUrl } from '../src/redact.ts';
 describe('redactUrl', () => {
   it('keeps the host and fixed path but redacts key-like path segments', () => {
     expect(
-      redactUrl('fetch failed for https://eth-mainnet.g.alchemy.com/v2/0123456789abcdef0123456789abcdef'),
+      redactUrl(
+        'fetch failed for https://eth-mainnet.g.alchemy.com/v2/0123456789abcdef0123456789abcdef',
+      ),
     ).toBe('fetch failed for https://eth-mainnet.g.alchemy.com/v2/<redacted>');
-    expect(redactUrl('https://rpc.example.com/graphql')).toBe(
-      'https://rpc.example.com/graphql',
-    );
+    expect(redactUrl('https://rpc.example.com/graphql')).toBe('https://rpc.example.com/graphql');
   });
 
   it('redacts every query value and drops credentials', () => {
-    expect(
-      redactUrl('boom https://user:s3cret@rpc.example.com/v1?apiKey=topsecret'),
-    ).toBe('boom https://rpc.example.com/v1?apiKey=<redacted>');
+    expect(redactUrl('boom https://user:s3cret@rpc.example.com/v1?apiKey=topsecret')).toBe(
+      'boom https://rpc.example.com/v1?apiKey=<redacted>',
+    );
   });
 
   it('handles several URLs in one viem-style message and leaves plain text alone', () => {
@@ -32,7 +32,9 @@ describe('redactUrl', () => {
   });
 
   it('redacts an Error message through the logging helper', () => {
-    const error = new Error('rpc https://rpc.example.com/v2/0123456789abcdef0123456789abcdef failed');
+    const error = new Error(
+      'rpc https://rpc.example.com/v2/0123456789abcdef0123456789abcdef failed',
+    );
     expect(errorMessageOf(error)).toBe('rpc https://rpc.example.com/v2/<redacted> failed');
     expect(errorMessageOf('string error https://x.example.com/v1?k=v')).toBe(
       'string error https://x.example.com/v1?k=<redacted>',

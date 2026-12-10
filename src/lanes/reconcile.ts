@@ -680,24 +680,20 @@ async function insertMissingRow(
   const threshold = thresholds.get(raiseAsset);
   const progress = progressOf(legs, threshold === undefined ? null : threshold);
   try {
-    const result = await query(
-      deps.pool,
-      INSERT_MISSING_SQL,
-      [
-        graphRow.verseId.toString(),
-        graphRow.chainId,
-        graphRow.stage,
-        graphRow.registeredAtTimestamp.toString(),
-        graphRow.genesisRaised.toString(),
-        graphRow.leverageInterest.toString(),
-        graphRow.preorderRaised.toString(),
-        graphRow.participantCount,
-        progress,
-        graphRow.endTime.toString(),
-        graphRow.unlockTime.toString(),
-        graphRow.leveragedDebt.toString(),
-      ],
-    );
+    const result = await query(deps.pool, INSERT_MISSING_SQL, [
+      graphRow.verseId.toString(),
+      graphRow.chainId,
+      graphRow.stage,
+      graphRow.registeredAtTimestamp.toString(),
+      graphRow.genesisRaised.toString(),
+      graphRow.leverageInterest.toString(),
+      graphRow.preorderRaised.toString(),
+      graphRow.participantCount,
+      progress,
+      graphRow.endTime.toString(),
+      graphRow.unlockTime.toString(),
+      graphRow.leveragedDebt.toString(),
+    ]);
     // Each payload insert bills the shared pacer its affected-row count (the
     // budget counts row versions); the dirty enqueues above are bookkeeping and
     // stay unbilled, as in the worker lanes. DO NOTHING reports 0 when a
@@ -1058,12 +1054,7 @@ async function reconcileHourBuckets(
       // A row-scoped data error leaves the other buckets repairable this
       // round; any other failure aborts it instead of retrying per row.
       if (!canRetryPerRow(error)) throw error;
-      fail(
-        state,
-        log,
-        'reconcile hour-bucket write failed; local volume rows stay stale',
-        error,
-      );
+      fail(state, log, 'reconcile hour-bucket write failed; local volume rows stay stale', error);
     }
   }
   if (repairedHere > 0) {
@@ -1103,9 +1094,7 @@ async function queueMissingTreasury(
   for (const candidate of candidates) {
     if (!treasuryMissing(candidate)) continue;
     const verseId = BigInt(candidate.verse_id);
-    const chains = [
-      ...new Set([candidate.chain_id, ...(candidate.landed_chain_ids ?? [])]),
-    ]
+    const chains = [...new Set([candidate.chain_id, ...(candidate.landed_chain_ids ?? [])])]
       .sort((a, b) => a - b)
       .filter((chainId) => (deps.config.treasuryWhitelist[chainId]?.length ?? 0) > 0);
     if (chains.length === 0) continue;
@@ -1257,11 +1246,7 @@ async function countChainRows(
  * non-positive floor disables sampling (reconcile rounds that only run the
  * omni-backfill channel).
  */
-export function reconcileSampleSize(
-  rows: number,
-  floor: number,
-  coverageDays: number,
-): number {
+export function reconcileSampleSize(rows: number, floor: number, coverageDays: number): number {
   if (floor <= 0) return floor;
   if (!Number.isFinite(rows) || rows <= 0 || coverageDays <= 0) return floor;
   return Math.max(floor, Math.ceil(rows / coverageDays));
@@ -1410,14 +1395,7 @@ async function reconcileChain(
 
   let omniCursor = cursor.omni;
   try {
-    omniCursor = await queueOmniPending(
-      deps,
-      log,
-      chainId,
-      omniCursor,
-      effectiveOmniLimit,
-      state,
-    );
+    omniCursor = await queueOmniPending(deps, log, chainId, omniCursor, effectiveOmniLimit, state);
   } catch (error) {
     fail(state, log, 'reconcile omni scan failed; chain report is partial', error);
   }
@@ -1596,11 +1574,11 @@ async function reconcileFromStart(
   if (landedDivergent !== null && landedDivergent > 0) {
     log.warn(
       { landedDivergent, missing },
-      'landed_chain_ids diverges from stored rows (request-set poison or a migration/write race). '
-        + 'A non-zero missing count this round means the divergence may be the missing-row '
-        + "repair's own transient (a row was inserted but its totals union lands next structure "
-        + 'round) — wait one round before running the 006 rebuild UPDATE playbook; when you do, '
-        + 'pause the lanes first',
+      'landed_chain_ids diverges from stored rows (request-set poison or a migration/write race). ' +
+        'A non-zero missing count this round means the divergence may be the missing-row ' +
+        "repair's own transient (a row was inserted but its totals union lands next structure " +
+        'round) — wait one round before running the 006 rebuild UPDATE playbook; when you do, ' +
+        'pause the lanes first',
     );
   }
   const supplyUpdated = sum((chain) => chain.supplyUpdated);

@@ -22,10 +22,7 @@ import type { WatermarkStore } from '../ingest/watermark.ts';
 import { logger as defaultLogger } from '../logger.ts';
 import { errorMessageOf, isAbortError } from '../redact.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../metrics/derive.ts';
-import {
-  createRaiseAssetResolver,
-  type RaiseAssetResolver,
-} from '../metrics/treasury-assets.ts';
+import { createRaiseAssetResolver, type RaiseAssetResolver } from '../metrics/treasury-assets.ts';
 
 /** Each round rescans "bookmark − 10 minutes". */
 export const STRUCTURE_LOOKBACK_SECONDS = 600n;
@@ -181,8 +178,7 @@ export function createViemStructurePorts(options: ViemStructurePortsOptions): St
         })),
         allowFailure: true,
       })) as unknown as Array<
-        | { status: 'success'; result: { memecoin: Address } }
-        | { status: 'failure'; result: null }
+        { status: 'success'; result: { memecoin: Address } } | { status: 'failure'; result: null }
       >;
       const resolved: Array<{ verseId: bigint; memecoin: Address }> = [];
       verses.forEach((entry, index) => {
@@ -346,7 +342,6 @@ export async function probeIndexerReadiness(
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);
 }
-
 
 function byVerseId(a: VerseRow, b: VerseRow): number {
   return a.verseId < b.verseId ? -1 : a.verseId > b.verseId ? 1 : 0;
@@ -755,11 +750,11 @@ async function processVerses(
 /** threshold_state sync: read the 9 combos, batch-refresh progress on change. */
 async function syncThresholds(ctx: RoundContext): Promise<void> {
   const pool = ctx.deps.pool;
-  const storedRows = await query<{ chain_id: number; u_asset: string; min_total_fund: string | null }>(
-    pool,
-    'SELECT chain_id, u_asset, min_total_fund FROM threshold_state',
-    [],
-  );
+  const storedRows = await query<{
+    chain_id: number;
+    u_asset: string;
+    min_total_fund: string | null;
+  }>(pool, 'SELECT chain_id, u_asset, min_total_fund FROM threshold_state', []);
   const stored = new Map(
     storedRows.rows.map((row) => [`${row.chain_id}:${row.u_asset}`, row.min_total_fund]),
   );
@@ -807,11 +802,10 @@ async function syncThresholds(ctx: RoundContext): Promise<void> {
         // Pending: the marker is absent while the rows are rewritten, so a
         // failure or crash — or an owner reverting the threshold — always makes
         // the next round retry instead of trusting a stale "synced" value.
-        await query(
-          pool,
-          'DELETE FROM threshold_state WHERE chain_id = $1 AND u_asset = $2',
-          [chainId, asset],
-        );
+        await query(pool, 'DELETE FROM threshold_state WHERE chain_id = $1 AND u_asset = $2', [
+          chainId,
+          asset,
+        ]);
         let cursor = '-1';
         for (;;) {
           ctx.deps.signal?.throwIfAborted();
@@ -1049,11 +1043,7 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
     const reason =
       endpoint === undefined
         ? 'no subgraph endpoint configured'
-        : await probeIndexerReadiness(
-            endpoint,
-            deps.config.graphRequestTimeoutMs,
-            deps.signal,
-          );
+        : await probeIndexerReadiness(endpoint, deps.config.graphRequestTimeoutMs, deps.signal);
     if (reason !== null) {
       log.error(
         { chainId, indexerNotReady: true, reason },

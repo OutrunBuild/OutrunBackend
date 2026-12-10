@@ -89,7 +89,9 @@ const result = { scanned: 0, written: 0, staleKept: 0 };
 let runs = 0;
 
 if (verses === 0) {
-  await new Promise((resolve) => setTimeout(resolve, (durationSec === 0 ? 30 : durationSec) * 1000));
+  await new Promise((resolve) =>
+    setTimeout(resolve, (durationSec === 0 ? 30 : durationSec) * 1000),
+  );
 } else if (durationSec === 0) {
   bucketTick += 1n;
   const one = await runPriceLane(deps);

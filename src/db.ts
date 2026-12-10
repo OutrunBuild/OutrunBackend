@@ -5,13 +5,7 @@
 // divergence probe) and treasury's two (row count, revaluation pass) — opt into
 // a higher timeout per query via queryLong; every other query keeps the 5 s
 // default.
-import {
-  DatabaseError,
-  Pool,
-  type PoolConfig,
-  type QueryResult,
-  type QueryResultRow,
-} from 'pg';
+import { DatabaseError, Pool, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 
 /** statement_timeout = 5s. */
 export const DB_STATEMENT_TIMEOUT_MS = 5_000;
@@ -53,9 +47,7 @@ export function createDatabasePool(
   // Every checkout gets its error answered, whoever called pool.connect();
   // release hands the client back to the pool's own listener.
   pool.on('acquire', (client) => client.on('error', answerConnectionError));
-  pool.on('release', (_error, client) =>
-    client.removeListener('error', answerConnectionError),
-  );
+  pool.on('release', (_error, client) => client.removeListener('error', answerConnectionError));
   return pool;
 }
 

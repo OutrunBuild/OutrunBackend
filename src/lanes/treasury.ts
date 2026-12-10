@@ -23,7 +23,11 @@ import type { Logger } from 'pino';
 import { erc20Abi, type Address, type PublicClient } from 'viem';
 
 import { TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID, recordTreasurySummary } from '../health.ts';
-import { queryLongWithRetry as queryLongOnce, queryWithRetry as query, readDatabaseNowPrecise as readDatabaseNow } from '../db.ts';
+import {
+  queryLongWithRetry as queryLongOnce,
+  queryWithRetry as query,
+  readDatabaseNowPrecise as readDatabaseNow,
+} from '../db.ts';
 import { createOutrunClient } from '../rpc.ts';
 import type { DirtyRef, DirtyStore } from '../ingest/dirty.ts';
 import {
@@ -571,7 +575,10 @@ function pricesJson(prices: TreasuryPriceSnapshot): string {
 
 /** Per-chain whitelist facts the SQL valuation needs (decimals + price family). */
 function whitelistJson(whitelist: TreasuryLaneDeps['whitelist']): string {
-  const out: Record<string, Array<{ symbol: string; decimals: number | null; family: string }>> = {};
+  const out: Record<
+    string,
+    Array<{ symbol: string; decimals: number | null; family: string }>
+  > = {};
   for (const [chainId, assets] of Object.entries(whitelist)) {
     out[chainId] = (assets ?? []).map((asset) => ({
       symbol: asset.symbol,
@@ -781,14 +788,8 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
     1,
     Math.floor(deps.targetCycleSeconds ?? DEFAULT_TARGET_CYCLE_SECONDS),
   );
-  const roundSeconds = Math.max(
-    1,
-    Math.floor(deps.roundSeconds ?? configuredIntervalMs / 1000),
-  );
-  const maxWindowRows = Math.max(
-    1,
-    Math.floor(deps.maxWindowRows ?? TREASURY_MAX_WINDOW_ROWS),
-  );
+  const roundSeconds = Math.max(1, Math.floor(deps.roundSeconds ?? configuredIntervalMs / 1000));
+  const maxWindowRows = Math.max(1, Math.floor(deps.maxWindowRows ?? TREASURY_MAX_WINDOW_ROWS));
   const now = deps.now ?? (() => Date.now());
 
   // The note is this lane's own state: the price hash decides whether the next
@@ -1203,9 +1204,7 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         ]);
         const passRow = pass.rows[0];
         candidates += Number(passRow?.candidates ?? 0);
-        for (const [symbol, count] of Object.entries(
-          parseUnpricedAssets(passRow?.unpriced),
-        )) {
+        for (const [symbol, count] of Object.entries(parseUnpricedAssets(passRow?.unpriced))) {
           unpricedAssets[symbol as TreasurySymbol] =
             (unpricedAssets[symbol as TreasurySymbol] ?? 0) + count;
         }
@@ -1240,29 +1239,33 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
             Math.round(((startedAt - previous.previousRoundAt) / 1000) * passesPerCycle),
           );
         }
-        await recordPass({
-          candidates,
-          written,
-          // Same unit on both sides: candidates counts verses, written is the
-          // pass statement's RETURNING count, so the remainder is
-          // stable/corrupt/NULL-skip.
-          skippedStable: Math.max(0, candidates - written),
-          skippedUnchangedPrices: false,
-          durationMs: elapsedMs,
-          unpricedAssets,
-          // An interrupted round must never arm the whole-pass skip: only the
-          // sub-batch that completes (or wraps) the round records this round's
-          // price vector, so a mid-round crash — or a swallowed note write —
-          // leaves a null hash and the next tick re-runs from the committed
-          // boundary instead of freezing the unvalued tail at stale prices.
-          priceHash: roundComplete ? priceHash : null,
-          intervalMs: Math.max(configuredIntervalMs, elapsedMs * 2),
-          lastDurationMs: elapsedMs,
-          targetCycleSeconds,
-          budgetPerSecond,
-          measuredCycleSeconds,
-          cursor: cursor.toString(),
-        }, startedAt, priceSnapshotAgeSeconds);
+        await recordPass(
+          {
+            candidates,
+            written,
+            // Same unit on both sides: candidates counts verses, written is the
+            // pass statement's RETURNING count, so the remainder is
+            // stable/corrupt/NULL-skip.
+            skippedStable: Math.max(0, candidates - written),
+            skippedUnchangedPrices: false,
+            durationMs: elapsedMs,
+            unpricedAssets,
+            // An interrupted round must never arm the whole-pass skip: only the
+            // sub-batch that completes (or wraps) the round records this round's
+            // price vector, so a mid-round crash — or a swallowed note write —
+            // leaves a null hash and the next tick re-runs from the committed
+            // boundary instead of freezing the unvalued tail at stale prices.
+            priceHash: roundComplete ? priceHash : null,
+            intervalMs: Math.max(configuredIntervalMs, elapsedMs * 2),
+            lastDurationMs: elapsedMs,
+            targetCycleSeconds,
+            budgetPerSecond,
+            measuredCycleSeconds,
+            cursor: cursor.toString(),
+          },
+          startedAt,
+          priceSnapshotAgeSeconds,
+        );
         if (cursor === 0n) break; // wrapped past the end of the table
       }
 
@@ -1400,7 +1403,10 @@ export function createTreasuryLane(deps: TreasuryLaneDeps): TreasuryLane {
         if (governor === null || treasuryChainId === null) {
           out.set(key, await syncWithoutGovernor(verseId, rows, options));
         } else {
-          out.set(key, await syncWithGovernor(verseId, treasuryChainId, governor, rows[0]?.treasury_assets));
+          out.set(
+            key,
+            await syncWithGovernor(verseId, treasuryChainId, governor, rows[0]?.treasury_assets),
+          );
         }
       }
       return out;
@@ -1448,10 +1454,7 @@ export function createViemTreasuryBalanceReader(
       >;
       tokens.forEach((token, index) => {
         const entry = results[index]!;
-        out.set(
-          token.address.toLowerCase(),
-          entry.status === 'success' ? entry.result : null,
-        );
+        out.set(token.address.toLowerCase(), entry.status === 'success' ? entry.result : null);
       });
       return out;
     },

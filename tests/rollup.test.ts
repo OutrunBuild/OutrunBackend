@@ -62,7 +62,11 @@ type FakeVault = {
 
 type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
-function page<T extends { id: string }>(rows: T[], variables: Record<string, unknown>, keep: (row: T) => boolean): T[] {
+function page<T extends { id: string }>(
+  rows: T[],
+  variables: Record<string, unknown>,
+  keep: (row: T) => boolean,
+): T[] {
   const afterId = String(variables.afterId ?? '');
   const first = Number(variables.first);
   return rows
@@ -236,7 +240,11 @@ async function setupWorld(startAt: bigint = NOW): Promise<World> {
 
 type MetricRow = { volume_uasset_24h: string | null; staking_apr: string | null };
 
-async function metricRow(pool: Pool, verseId: bigint, chainId: number): Promise<MetricRow | undefined> {
+async function metricRow(
+  pool: Pool,
+  verseId: bigint,
+  chainId: number,
+): Promise<MetricRow | undefined> {
   const { rows } = await pool.query<MetricRow>(
     `SELECT t.volume_uasset_24h::text AS volume_uasset_24h, t.staking_apr::text AS staking_apr
      FROM verse_metrics m
@@ -391,9 +399,9 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
 
       const result = await world.run();
 
-      expect(world.graphA.requests.some((request) => request.query.includes('verseHourDatas'))).toBe(
-        false,
-      );
+      expect(
+        world.graphA.requests.some((request) => request.query.includes('verseHourDatas')),
+      ).toBe(false);
       expect(result.upsertedBuckets).toBe(0);
       expect((await metricRow(pool, 7n, CHAIN_A))?.volume_uasset_24h).toBe((5n * E18).toString());
     } finally {
@@ -416,9 +424,9 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
 
       const result = await world.run();
 
-      expect(world.graphA.requests.some((request) => request.query.includes('verseHourDatas'))).toBe(
-        false,
-      );
+      expect(
+        world.graphA.requests.some((request) => request.query.includes('verseHourDatas')),
+      ).toBe(false);
       expect(result.upsertedBuckets).toBe(0);
     } finally {
       await world.pool.end();
@@ -480,11 +488,9 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
         });
       }
       expect(await bucketHours(pool)).toEqual(
-        [
-          hourStart - 3n * HOUR,
-          hourStart - 2n * HOUR,
-          hourStart - 1n * HOUR,
-        ].map((sec) => sec.toString()),
+        [hourStart - 3n * HOUR, hourStart - 2n * HOUR, hourStart - 1n * HOUR].map((sec) =>
+          sec.toString(),
+        ),
       );
 
       const replay = await world.run();
@@ -500,7 +506,12 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       expect((await metricRow(pool, 7n, CHAIN_A))?.volume_uasset_24h).toBe(expected);
 
       // A bucket older than the retention cutoff is pruned, in-window buckets survive.
-      await seedBucket(pool, { verseId: 7n, chainId: CHAIN_A, hourStart: NOW - 30n * HOUR, volume: 1n * E18 });
+      await seedBucket(pool, {
+        verseId: 7n,
+        chainId: CHAIN_A,
+        hourStart: NOW - 30n * HOUR,
+        volume: 1n * E18,
+      });
       const pruned = await world.run();
       expect(pruned.deletedBuckets).toBe(1);
       expect(await bucketHours(pool)).toHaveLength(3);
@@ -1217,10 +1228,9 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
     try {
       world.graphA.headTimestamp = NOW;
       await world.run(); // completed sweep at NOW
-      await pool.query(
-        `UPDATE rollup_apr_state SET swept_head = NULL WHERE chain_id = $1`,
-        [CHAIN_A],
-      );
+      await pool.query(`UPDATE rollup_apr_state SET swept_head = NULL WHERE chain_id = $1`, [
+        CHAIN_A,
+      ]);
       await seedVerse(pool, { verseId: 171n, chainId: CHAIN_A, landed: [CHAIN_A] });
       await pool.query(
         `UPDATE verse_totals
@@ -1248,10 +1258,9 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
     try {
       world.graphA.headTimestamp = NOW;
       await world.run(); // completed empty sweep at NOW
-      await pool.query(
-        `UPDATE rollup_apr_state SET swept_head = NULL WHERE chain_id = $1`,
-        [CHAIN_A],
-      );
+      await pool.query(`UPDATE rollup_apr_state SET swept_head = NULL WHERE chain_id = $1`, [
+        CHAIN_A,
+      ]);
       for (let i = 0; i < 1_500; i += 1) {
         const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
         world.graphA.vaults.push(
@@ -1458,9 +1467,7 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
 
       const result = await world.run();
       // One empty watermark probe, not a vault walk: the decay itself is local.
-      const probes = world.graphA.requests.filter((request) =>
-        request.query.includes('vaults('),
-      );
+      const probes = world.graphA.requests.filter((request) => request.query.includes('vaults('));
       expect(probes).toHaveLength(1);
       expect(probes[0]?.variables.since).not.toBeUndefined();
       expect(
@@ -1584,11 +1591,7 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       let failStateRead = true;
       const flakyPool = {
         query: (text: string, params?: unknown[]) => {
-          if (
-            failStateRead &&
-            text.includes('FROM rollup_apr_state') &&
-            params?.[0] === CHAIN_A
-          ) {
+          if (failStateRead && text.includes('FROM rollup_apr_state') && params?.[0] === CHAIN_A) {
             failStateRead = false;
             throw new Error('state read failed (test)');
           }
@@ -1625,7 +1628,12 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
     try {
       await seedVerse(pool, { verseId: 21n, chainId: CHAIN_A, landed: [CHAIN_A] });
       world.graphA.hours.push(bucket(CHAIN_A, 21n, hourStart - 2n * HOUR, 2n * E18));
-      await seedBucket(pool, { verseId: 21n, chainId: CHAIN_A, hourStart: NOW - 30n * HOUR, volume: 9n * E18 });
+      await seedBucket(pool, {
+        verseId: 21n,
+        chainId: CHAIN_A,
+        hourStart: NOW - 30n * HOUR,
+        volume: 9n * E18,
+      });
 
       const observations: Array<{ volume: string | null; staleBuckets: number }> = [];
       world.deps.hooks = {

@@ -455,16 +455,12 @@ function computeVerse(
     let localValue: bigint | null = null;
     if (stage === 'locked' || stage === 'unlocked') {
       const configured = configuredChains.includes(chainId);
-      const pool = configured
-        ? poolsByChain.get(chainId)?.get(verseId.toString())
-        : undefined;
-      const assetAddress =
-        row.raise_asset === null ? null : uAssetOf(chainId, row.raise_asset);
+      const pool = configured ? poolsByChain.get(chainId)?.get(verseId.toString()) : undefined;
+      const assetAddress = row.raise_asset === null ? null : uAssetOf(chainId, row.raise_asset);
       const uAssetDecimals =
         row.raise_asset === null ? null : uAssetDecimalsOf(chainId, row.raise_asset);
-      const order = pool === undefined || assetAddress === null
-        ? null
-        : memecoinOrderOf(pool, assetAddress);
+      const order =
+        pool === undefined || assetAddress === null ? null : memecoinOrderOf(pool, assetAddress);
       // Classify the missing value: only a deterministic conclusion may settle
       // a one-shot dirty nudge; a read that can heal must keep it for a retry.
       let chainTransient = false;
@@ -691,8 +687,7 @@ async function runPriceBatch(
         deps.config.chains,
         (chainId, raiseAsset) =>
           raiseAssetAddress(deps.config.treasuryWhitelist, chainId, raiseAsset),
-        (chainId, raiseAsset) =>
-          uAssetDecimals(deps.config.treasuryWhitelist, chainId, raiseAsset),
+        (chainId, raiseAsset) => uAssetDecimals(deps.config.treasuryWhitelist, chainId, raiseAsset),
       );
       if (write.readableChains === 0) {
         // A verse with NO readable chain this round has no aggregate to

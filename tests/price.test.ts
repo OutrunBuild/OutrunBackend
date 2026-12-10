@@ -28,7 +28,9 @@ const UUSD = (
   JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
     chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
   }
-).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address.toLowerCase();
+).chains[String(CHAIN_A)].treasuryWhitelist
+  .find((t) => t.symbol === 'UUSD')!
+  .address.toLowerCase();
 const MEMECOIN = '0x00000000000000000000000000000000000000aa';
 const OTHER_A = '0x00000000000000000000000000000000000000b1';
 const OTHER_B = '0x00000000000000000000000000000000000000b2';
@@ -197,7 +199,11 @@ type MarketRow = {
   market_cap_uasset: string | null;
 };
 
-async function marketRow(pool: Pool, verseId: bigint, chainId: number): Promise<MarketRow | undefined> {
+async function marketRow(
+  pool: Pool,
+  verseId: bigint,
+  chainId: number,
+): Promise<MarketRow | undefined> {
   const { rows } = await pool.query<MarketRow>(
     `SELECT m.local_market_value_uasset::text AS local_market_value_uasset,
             m.chain_market_cap_uasset::text AS chain_market_cap_uasset,
@@ -244,7 +250,11 @@ async function seedStoredMarket(
   );
 }
 
-async function updatedAtOf(pool: Pool, verseId: bigint, chainId: number): Promise<string | undefined> {
+async function updatedAtOf(
+  pool: Pool,
+  verseId: bigint,
+  chainId: number,
+): Promise<string | undefined> {
   const { rows } = await pool.query<{ updated_at: string }>(
     `SELECT updated_at::text AS updated_at FROM verse_metrics
      WHERE verse_id = $1::numeric AND chain_id = $2`,
@@ -329,7 +339,13 @@ function poolMemecoin0(chainId: number, verseId: bigint, sqrt: bigint | null): F
   };
 }
 
-type DirtyStateRow = { chain_id: number; verse_id: string; lane: string; attempts: number; last_error: string | null };
+type DirtyStateRow = {
+  chain_id: number;
+  verse_id: string;
+  lane: string;
+  attempts: number;
+  last_error: string | null;
+};
 
 async function dirtyState(pool: Pool): Promise<DirtyStateRow[]> {
   const { rows } = await pool.query<DirtyStateRow>(
@@ -382,20 +398,54 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       // Verse 7 landed on A+B+C: A and B locked with pools at price 4 (one on
       // each token-order branch), C still genesis contributing 0.7 × (6 + 40): the
       // 4 of interest borrows 40 of principal, and the principal funds the pool.
-      await seedVerse(pool, { verseId: 7n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 7n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], leverage: 5n * E18, supply: 25n * E18 });
-      await seedVerse(pool, { verseId: 7n, chainId: CHAIN_C, stage: 'genesis', landed: [CHAIN_A, CHAIN_B, CHAIN_C], normal: 6n * E18, leverage: 4n * E18 });
+      await seedVerse(pool, {
+        verseId: 7n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 7n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        leverage: 5n * E18,
+        supply: 25n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 7n,
+        chainId: CHAIN_C,
+        stage: 'genesis',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        normal: 6n * E18,
+        leverage: 4n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 7n, Q97)); // 400 / 4 = 100
       world.graphB.pools.push(poolMemecoin0(CHAIN_B, 7n, Q97)); // 25 x 4 = 100
       // Two in-window buckets for verse 7 on A: one candidate, not two.
       world.graphA.hours.push(hour(CHAIN_A, 7n, now - 60n), hour(CHAIN_A, 7n, now - 3500n));
       // A stale bucket must not surface its verse this round.
       world.graphA.hours.push(hour(CHAIN_A, 33n, now - 7200n));
-      await seedVerse(pool, { verseId: 33n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 1n * E18 });
+      await seedVerse(pool, {
+        verseId: 33n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 1n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 33n, Q96));
 
       // Verse 9: dirty(price), no trades at all — still recomputed this round.
-      await seedVerse(pool, { verseId: 9n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], normal: 3n * E18, supply: 10n * E18 });
+      await seedVerse(pool, {
+        verseId: 9n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        normal: 3n * E18,
+        supply: 10n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 9n, Q96)); // 10 x 1 = 10
       await seedDirty(pool, CHAIN_A, 9n);
       // Verse 99: dirty(price) but no verse_metrics rows yet — vacuously done.
@@ -453,37 +503,67 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       expect(poolsQueries(world.graphB)[0]!.variables.ids).toEqual(['7']);
       expect(poolsQueries(world.graphC)).toEqual([]);
       // Chain C saw the rolling-window query (its verses simply had no buckets).
-      expect(world.graphC.requests.some((request) => request.query.includes('verseHourDatas'))).toBe(true);
+      expect(
+        world.graphC.requests.some((request) => request.query.includes('verseHourDatas')),
+      ).toBe(true);
     } finally {
       await world.pool.end();
     }
   });
 
-  it('publishes the readable chains\' partial sum; a verse with no readable chain is skipped', async () => {
+  it("publishes the readable chains' partial sum; a verse with no readable chain is skipped", async () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
       // Verse 12 landed on A+B but B has no row yet: A's contribution stands as
       // the verse-level partial sum (never null for one missing chain).
-      await seedVerse(pool, { verseId: 12n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], supply: 50n * E18 });
+      await seedVerse(pool, {
+        verseId: 12n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        supply: 50n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 12n, Q96));
       world.graphA.hours.push(hour(CHAIN_A, 12n, now - 60n));
 
       // Verse 15: pool currencies match neither side of the raise asset.
-      await seedVerse(pool, { verseId: 15n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 7n * E18 });
+      await seedVerse(pool, {
+        verseId: 15n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 7n * E18,
+      });
       world.graphA.pools.push({
-        id: `${CHAIN_A}-pool-15`, chainId: CHAIN_A, verseId: '15',
-        currency0: OTHER_A, currency1: OTHER_B, lastSqrtPriceX96: Q96.toString(),
+        id: `${CHAIN_A}-pool-15`,
+        chainId: CHAIN_A,
+        verseId: '15',
+        currency0: OTHER_A,
+        currency1: OTHER_B,
+        lastSqrtPriceX96: Q96.toString(),
       });
       world.graphA.hours.push(hour(CHAIN_A, 15n, now - 60n));
 
       // Verse 16: pool exists but never reported a price.
-      await seedVerse(pool, { verseId: 16n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 7n * E18 });
+      await seedVerse(pool, {
+        verseId: 16n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 7n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 16n, null));
       world.graphA.hours.push(hour(CHAIN_A, 16n, now - 60n));
 
       // Verse 17: locked but local_supply was never read.
-      await seedVerse(pool, { verseId: 17n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: null });
+      await seedVerse(pool, {
+        verseId: 17n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: null,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 17n, Q96));
       world.graphA.hours.push(hour(CHAIN_A, 17n, now - 60n));
 
@@ -513,8 +593,22 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      await seedVerse(pool, { verseId: 7n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_C], normal: 2n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 7n, chainId: CHAIN_C, stage: 'genesis', landed: [CHAIN_A, CHAIN_C], normal: 6n * E18, leverage: 4n * E18 });
+      await seedVerse(pool, {
+        verseId: 7n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_C],
+        normal: 2n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 7n,
+        chainId: CHAIN_C,
+        stage: 'genesis',
+        landed: [CHAIN_A, CHAIN_C],
+        normal: 6n * E18,
+        leverage: 4n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 7n, Q97));
       world.graphA.hours.push(hour(CHAIN_A, 7n, now - 60n));
 
@@ -537,17 +631,49 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const world = await setupWorld();
     try {
       // Verse 1 = 3 chain rows + 1 verse_totals upsert, verse 2 = 1 chain row + 1 upsert.
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_C, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 2n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 1n * E18 });
-      for (const [graph, chainId] of [[world.graphA, CHAIN_A], [world.graphB, CHAIN_B], [world.graphC, CHAIN_C]] as const) {
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_C,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 2n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 1n * E18,
+      });
+      for (const [graph, chainId] of [
+        [world.graphA, CHAIN_A],
+        [world.graphB, CHAIN_B],
+        [world.graphC, CHAIN_C],
+      ] as const) {
         graph.pools.push(poolUAsset0(chainId, 1n, Q96));
       }
       world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
 
       const charges: number[] = [];
-      world.deps.pacer = { pace: async (rows: number) => { charges.push(rows); } };
+      world.deps.pacer = {
+        pace: async (rows: number) => {
+          charges.push(rows);
+        },
+      };
       const spy = vi.spyOn(world.pool, 'query');
 
       const result = await world.run();
@@ -590,7 +716,11 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       }
 
       const charges: number[] = [];
-      world.deps.pacer = { pace: async (rows: number) => { charges.push(rows); } };
+      world.deps.pacer = {
+        pace: async (rows: number) => {
+          charges.push(rows);
+        },
+      };
 
       const result = await world.run();
 
@@ -649,9 +779,9 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       await runPriceLane({ ...world.deps, ingestHourBuckets: false });
 
       // The reader would return a bucket, so any request proves the gate failed.
-      expect(
-        world.graphA.requests.some((request) => request.query.includes('HourBuckets')),
-      ).toBe(false);
+      expect(world.graphA.requests.some((request) => request.query.includes('HourBuckets'))).toBe(
+        false,
+      );
       const { rows: buckets } = await pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM verse_volume_hour',
       );
@@ -716,23 +846,52 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_C, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 2n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 1n * E18 });
-      for (const [graph, chainId] of [[world.graphA, CHAIN_A], [world.graphB, CHAIN_B], [world.graphC, CHAIN_C]] as const) {
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_C,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 2n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 1n * E18,
+      });
+      for (const [graph, chainId] of [
+        [world.graphA, CHAIN_A],
+        [world.graphB, CHAIN_B],
+        [world.graphC, CHAIN_C],
+      ] as const) {
         graph.pools.push(poolUAsset0(chainId, 1n, Q96));
       }
       world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
 
       const charges: number[] = [];
-      world.deps.pacer = { pace: async (rows: number) => { charges.push(rows); } };
+      world.deps.pacer = {
+        pace: async (rows: number) => {
+          charges.push(rows);
+        },
+      };
       const originalQuery = world.pool.query.bind(world.pool);
       let failedBatch = false;
-      vi.spyOn(world.pool, 'query').mockImplementation(((
-        text: string,
-        params?: unknown[],
-      ) => {
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
         // The batched UPDATE carries 4 params per row version (16 for this
         // batch); the per-verse retry carries at most 10. Fail only the batch.
         if (!failedBatch && text.includes('UPDATE verse_metrics') && (params?.length ?? 0) > 10) {
@@ -758,11 +917,39 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 1n, chainId: CHAIN_C, stage: 'locked', landed: [CHAIN_A, CHAIN_B, CHAIN_C], supply: 10n * E18 });
-      await seedVerse(pool, { verseId: 2n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 1n * E18 });
-      for (const [graph, chainId] of [[world.graphA, CHAIN_A], [world.graphB, CHAIN_B], [world.graphC, CHAIN_C]] as const) {
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_C,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+        supply: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 2n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 1n * E18,
+      });
+      for (const [graph, chainId] of [
+        [world.graphA, CHAIN_A],
+        [world.graphB, CHAIN_B],
+        [world.graphC, CHAIN_C],
+      ] as const) {
         graph.pools.push(poolUAsset0(chainId, 1n, Q96));
       }
       world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
@@ -868,11 +1055,23 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       // sqrtPriceX96 = 0 is "no price yet", not "price zero": the reciprocal
       // branch would divide by zero every round until the retry cap. The verse
       // must price as missing and leave the queue.
-      await seedVerse(pool, { verseId: 25n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      await seedVerse(pool, {
+        verseId: 25n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 5n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 25n, 0n));
       await seedDirty(pool, CHAIN_A, 25n);
       // Verse 26 shares the round and must still be written.
-      await seedVerse(pool, { verseId: 26n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      await seedVerse(pool, {
+        verseId: 26n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 5n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 26n, Q96));
       world.graphA.hours.push(hour(CHAIN_A, 26n, now - 60n));
 
@@ -900,7 +1099,13 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     try {
       // Locked, but the main pool has not been indexed yet: a retryable read,
       // so the one-shot dirty nudge must survive the round.
-      await seedVerse(pool, { verseId: 29n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      await seedVerse(pool, {
+        verseId: 29n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 5n * E18,
+      });
       await seedDirty(pool, CHAIN_A, 29n);
 
       const result = await world.run();
@@ -924,7 +1129,13 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      await seedVerse(pool, { verseId: 28n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      await seedVerse(pool, {
+        verseId: 28n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 5n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 28n, Q96));
       world.graphA.hours.push(hour(CHAIN_A, 28n, now - 60n));
       await seedDirty(pool, CHAIN_A, 28n);
@@ -932,9 +1143,7 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       const fetchMainPools = world.deps.reader.fetchMainPools.bind(world.deps.reader);
       world.deps.reader.fetchMainPools = async (chainId, verseIds) => {
         // A new upstream invalidation lands while the batch is reading.
-        await world.deps.dirty.invalidateDirty([
-          { chainId: CHAIN_A, verseId: 28n, lane: 'price' },
-        ]);
+        await world.deps.dirty.invalidateDirty([{ chainId: CHAIN_A, verseId: 28n, lane: 'price' }]);
         return fetchMainPools(chainId, verseIds);
       };
 
@@ -955,7 +1164,13 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
-      await seedVerse(pool, { verseId: 30n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], supply: 5n * E18 });
+      await seedVerse(pool, {
+        verseId: 30n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        supply: 5n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 30n, Q96));
       world.graphA.hours.push(hour(CHAIN_A, 30n, now - 60n));
 
@@ -993,8 +1208,22 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       // earlier round. B's Graph is down: the round publishes A's readable
       // contribution (400 supply at Q97 → 100) as the partial sum — the verse
       // never leaves the ranking and never shows null.
-      await seedVerse(pool, { verseId: 40n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 40n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B], leverage: 5n * E18, supply: 25n * E18 });
+      await seedVerse(pool, {
+        verseId: 40n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 40n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        leverage: 5n * E18,
+        supply: 25n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 40n, Q97));
       world.graphA.hours.push(hour(CHAIN_A, 40n, now - 60n));
       const stored: StoredMarket = {
@@ -1027,15 +1256,29 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     }
   });
 
-  it('publishes the readable chain\'s sum on a first computation with one chain down', async () => {
+  it("publishes the readable chain's sum on a first computation with one chain down", async () => {
     const now = BigInt(Math.floor(Date.now() / 1000));
     const world = await setupWorld();
     try {
       // Verse 41 landed on A+B and has never been computed: A is readable,
       // B's Graph is down. A's contribution (400 at Q97 → 100) is published —
       // a cold-start verse enters the ranking on its first readable round.
-      await seedVerse(pool, { verseId: 41n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 41n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B], leverage: 5n * E18, supply: 25n * E18 });
+      await seedVerse(pool, {
+        verseId: 41n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 41n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        leverage: 5n * E18,
+        supply: 25n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 41n, Q97));
       world.graphA.hours.push(hour(CHAIN_A, 41n, now - 60n));
 
@@ -1064,8 +1307,22 @@ describe.skipIf(!databaseUrl)('price lane', () => {
     try {
       // Verse 42 holds an outdated stored sum; with both chains readable the
       // round replaces it everywhere instead of keeping it.
-      await seedVerse(pool, { verseId: 42n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 42n, chainId: CHAIN_B, stage: 'genesis', landed: [CHAIN_A, CHAIN_B], normal: 6n * E18, leverage: 4n * E18 });
+      await seedVerse(pool, {
+        verseId: 42n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 42n,
+        chainId: CHAIN_B,
+        stage: 'genesis',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 6n * E18,
+        leverage: 4n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 42n, Q97));
       world.graphA.hours.push(hour(CHAIN_A, 42n, now - 60n));
       const staleStored: StoredMarket = {
@@ -1103,19 +1360,49 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       // Verse 60: A locked and priced (100); B is genesis with leveraged interest but
       // no stored principal yet (the debt is unknown). B
       // contributes nothing and A's value is published alone.
-      await seedVerse(pool, { verseId: 60n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 60n, chainId: CHAIN_B, stage: 'genesis', landed: [CHAIN_A, CHAIN_B], normal: 6n * E18, leverage: 4n * E18, debt: null });
+      await seedVerse(pool, {
+        verseId: 60n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 60n,
+        chainId: CHAIN_B,
+        stage: 'genesis',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 6n * E18,
+        leverage: 4n * E18,
+        debt: null,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 60n, Q97));
       world.graphA.hours.push(hour(CHAIN_A, 60n, now - 60n));
 
       // Verse 61: the same genesis row alone — no readable chain, nothing published
       // (the interest-based 7e18 is not written as a stand-in).
-      await seedVerse(pool, { verseId: 61n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 6n * E18, leverage: 4n * E18, debt: null });
+      await seedVerse(pool, {
+        verseId: 61n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 6n * E18,
+        leverage: 4n * E18,
+        debt: null,
+      });
       await seedDirty(pool, CHAIN_A, 61n);
 
       // Verse 62: no leveraged interest and no stored principal — nothing was
       // borrowed, so the unknown debt is exactly 0: 6 × 7/10 = 4.2.
-      await seedVerse(pool, { verseId: 62n, chainId: CHAIN_A, stage: 'genesis', landed: [CHAIN_A], normal: 6n * E18, debt: null });
+      await seedVerse(pool, {
+        verseId: 62n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 6n * E18,
+        debt: null,
+      });
       await seedDirty(pool, CHAIN_A, 62n);
 
       const result = await world.run();
@@ -1153,13 +1440,42 @@ describe.skipIf(!databaseUrl)('price lane', () => {
       // Verse 50 lives only on A: readable, so it refreshes. Verse 51 also
       // landed on B, whose Graph is down: its total shrinks to A's readable
       // contribution — published, not kept stale, not nulled.
-      await seedVerse(pool, { verseId: 50n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 51n, chainId: CHAIN_A, stage: 'locked', landed: [CHAIN_A, CHAIN_B], normal: 5n * E18, supply: 400n * E18 });
-      await seedVerse(pool, { verseId: 51n, chainId: CHAIN_B, stage: 'locked', landed: [CHAIN_A, CHAIN_B], leverage: 5n * E18, supply: 25n * E18 });
+      await seedVerse(pool, {
+        verseId: 50n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 51n,
+        chainId: CHAIN_A,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        normal: 5n * E18,
+        supply: 400n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 51n,
+        chainId: CHAIN_B,
+        stage: 'locked',
+        landed: [CHAIN_A, CHAIN_B],
+        leverage: 5n * E18,
+        supply: 25n * E18,
+      });
       world.graphA.pools.push(poolUAsset0(CHAIN_A, 50n, Q97), poolUAsset0(CHAIN_A, 51n, Q97));
       world.graphA.hours.push(hour(CHAIN_A, 50n, now - 60n), hour(CHAIN_A, 51n, now - 60n));
-      const stored50: StoredMarket = { local: 500n * E18, chainCap: 500n * E18, marketCap: 500n * E18 };
-      const stored51: StoredMarket = { local: 600n * E18, chainCap: 600n * E18, marketCap: 700n * E18 };
+      const stored50: StoredMarket = {
+        local: 500n * E18,
+        chainCap: 500n * E18,
+        marketCap: 500n * E18,
+      };
+      const stored51: StoredMarket = {
+        local: 600n * E18,
+        chainCap: 600n * E18,
+        marketCap: 700n * E18,
+      };
       await seedStoredMarket(pool, 50n, CHAIN_A, stored50);
       await seedStoredMarket(pool, 51n, CHAIN_A, stored51);
       await seedStoredMarket(pool, 51n, CHAIN_B, stored51);

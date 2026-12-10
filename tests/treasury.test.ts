@@ -309,7 +309,9 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
   });
 
   beforeEach(async () => {
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
+    );
   });
 
   afterEach(() => {
@@ -707,9 +709,7 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
         landed: [CHAIN_A],
         assets: { UUSD: (7n * 10n ** 18n).toString() },
       });
-      await pool.query(
-        `UPDATE verse_totals SET treasury_usd = 7 WHERE verse_id = '23'::numeric`,
-      );
+      await pool.query(`UPDATE verse_totals SET treasury_usd = 7 WHERE verse_id = '23'::numeric`);
 
       const result = await world.lane.syncBalances(23n);
       expect(result).toEqual({
@@ -898,7 +898,8 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
       async query(text: string, params: unknown[] = []) {
         recorded.push({ text, params });
         if (text.includes('service_heartbeat')) return { rows: [], rowCount: 0 };
-        if (text.includes('SELECT now() AS now')) return { rows: [{ now: new Date() }], rowCount: 1 };
+        if (text.includes('SELECT now() AS now'))
+          return { rows: [{ now: new Date() }], rowCount: 1 };
         if (text.includes('to_char(now()')) {
           return { rows: [{ now: new Date().toISOString() }], rowCount: 1 };
         }
@@ -1196,36 +1197,36 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
       logger: silentLogger,
     });
     let writtenTotal = 0;
-      for (let index = 0; index < rows / budget; index += 1) {
-        round += 1;
-        const result = await lane.refreshValuation();
-        expect(result.budgetPerSecond).toBe(budget);
-        // Nothing to measure before the second pass; at nominal cadence the
-        // measured cycle lands on the target.
-        expect(result.measuredCycleSeconds).toBe(index === 0 ? null : rows / budget);
-        expect(result.targetCycleSeconds).toBe(targetCycleSeconds);
-        expect(result.written).toBe(budget);
-        writtenTotal += result.written;
-        const expectedCursor = index === rows / budget - 1 ? '0' : String((index + 1) * budget + 1);
-        expect(result.cursor).toBe(expectedCursor);
-        clockMs += 1_000;
-      }
-      expect(writtenTotal).toBe(rows);
-      const { rows: nullRows } = await pool.query<{ count: string }>(
-        'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
-      );
-      expect(nullRows[0]?.count).toBe('0');
+    for (let index = 0; index < rows / budget; index += 1) {
+      round += 1;
+      const result = await lane.refreshValuation();
+      expect(result.budgetPerSecond).toBe(budget);
+      // Nothing to measure before the second pass; at nominal cadence the
+      // measured cycle lands on the target.
+      expect(result.measuredCycleSeconds).toBe(index === 0 ? null : rows / budget);
+      expect(result.targetCycleSeconds).toBe(targetCycleSeconds);
+      expect(result.written).toBe(budget);
+      writtenTotal += result.written;
+      const expectedCursor = index === rows / budget - 1 ? '0' : String((index + 1) * budget + 1);
+      expect(result.cursor).toBe(expectedCursor);
+      clockMs += 1_000;
+    }
+    expect(writtenTotal).toBe(rows);
+    const { rows: nullRows } = await pool.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM verse_totals WHERE treasury_usd IS NULL',
+    );
+    expect(nullRows[0]?.count).toBe('0');
 
-      const report = await health({
-        pool,
-        config: { chains: [CHAIN_A, CHAIN_B, CHAIN_C] },
-      });
-      expect(report.treasury).toMatchObject({
-        targetCycleSeconds,
-        budgetPerSecond: budget,
-        measuredCycleSeconds: rows / budget,
-        cursor: '0',
-      });
+    const report = await health({
+      pool,
+      config: { chains: [CHAIN_A, CHAIN_B, CHAIN_C] },
+    });
+    expect(report.treasury).toMatchObject({
+      targetCycleSeconds,
+      budgetPerSecond: budget,
+      measuredCycleSeconds: rows / budget,
+      cursor: '0',
+    });
     // Ten 100-row passes over a 10k-row table: ~3 s on an idle database and well
     // past the 5 s default once the rest of the suite runs beside it.
   }, 30_000);
@@ -1852,9 +1853,9 @@ describe('config/chains.json treasury whitelist validation', () => {
   });
 
   it('rejects a malformed address', () => {
-    expect(() =>
-      parseChainsConfig(chainsDocument([{ ...UUSD_ENTRY, address: '0x1234' }])),
-    ).toThrow(ConfigError);
+    expect(() => parseChainsConfig(chainsDocument([{ ...UUSD_ENTRY, address: '0x1234' }]))).toThrow(
+      ConfigError,
+    );
   });
 
   it('rejects an unknown priceFamily', () => {
@@ -1870,8 +1871,8 @@ describe('config/chains.json treasury whitelist validation', () => {
   });
 
   it('rejects non-integer decimals', () => {
-    expect(() =>
-      parseChainsConfig(chainsDocument([{ ...UUSD_ENTRY, decimals: 18.5 }])),
-    ).toThrow(ConfigError);
+    expect(() => parseChainsConfig(chainsDocument([{ ...UUSD_ENTRY, decimals: 18.5 }]))).toThrow(
+      ConfigError,
+    );
   });
 });

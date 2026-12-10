@@ -265,10 +265,7 @@ class FakeIndexer {
   }
 }
 
-async function waitFor(
-  predicate: () => boolean,
-  timeoutMs = 2_000,
-): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -565,10 +562,7 @@ type ReconcileNote = {
     nextOmniVerseId: string;
   }>;
   mismatches: Array<{ chainId: number; verseId: string; fields: string[]; dormant: boolean }>;
-  cursors: Record<
-    string,
-    { sampleVerseId: string; omniVerseId: string; sampleHoldRounds: number }
-  >;
+  cursors: Record<string, { sampleVerseId: string; omniVerseId: string; sampleHoldRounds: number }>;
 };
 
 async function reconcileNote(pool: Pool): Promise<ReconcileNote | undefined> {
@@ -619,10 +613,7 @@ type World = {
   run: () => Promise<ReconcileResult>;
 };
 
-async function setupWorld(
-  graphRows: VerseRow[],
-  options: WorldOptions = {},
-): Promise<World> {
+async function setupWorld(graphRows: VerseRow[], options: WorldOptions = {}): Promise<World> {
   const pool = new Pool({ connectionString: databaseUrl });
   const rowsByChain = new Map<number, VerseRow[]>();
   for (const row of graphRows) {
@@ -962,7 +953,12 @@ describe.skipIf(!databaseUrl)('reconcile lane', () => {
   });
 
   it('flags a stored NULL leveraged principal and queues it', async () => {
-    const graphRow = verse({ chainId: CHAIN_A, verseId: 10n, normal: 10n * E18, leverage: 4n * E18 });
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 10n,
+      normal: 10n * E18,
+      leverage: 4n * E18,
+    });
     const world = await setupWorld([graphRow], { omniLimit: 0 });
     try {
       await insertFromVerse(pool, graphRow, { debt: null });

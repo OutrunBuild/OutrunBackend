@@ -64,8 +64,7 @@ export function createWatermarkStore(pool: Pool): WatermarkStore {
     if (row === undefined) return null;
     return {
       lastActivityTs: BigInt(row.last_activity_ts),
-      lastActivityVerse:
-        row.last_activity_verse === null ? null : BigInt(row.last_activity_verse),
+      lastActivityVerse: row.last_activity_verse === null ? null : BigInt(row.last_activity_verse),
     };
   };
 
@@ -95,10 +94,7 @@ export type HeartbeatOptions = {
 };
 
 /** Upsert one heartbeat row: first beat inserts, later beats refresh beat_at. */
-export async function beatHeartbeat(
-  pool: Pool,
-  options: HeartbeatOptions = {},
-): Promise<void> {
+export async function beatHeartbeat(pool: Pool, options: HeartbeatOptions = {}): Promise<void> {
   await pool.query(
     `INSERT INTO service_heartbeat (id, beat_at, note)
      VALUES ($1, now(), $2)

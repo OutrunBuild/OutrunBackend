@@ -45,7 +45,12 @@ import { beatHeartbeat } from './ingest/watermark.ts';
 import { runPriceLane, type PriceGraphReader } from './lanes/price.ts';
 import { RECONCILE_LANE_MS, runReconcile } from './lanes/reconcile.ts';
 import { createRollupGraphReader, runRollupLane } from './lanes/rollup.ts';
-import { probeIndexerReadiness, runStructureLane, type StructureLanePorts, type StructureLaneResult } from './lanes/structure.ts';
+import {
+  probeIndexerReadiness,
+  runStructureLane,
+  type StructureLanePorts,
+  type StructureLaneResult,
+} from './lanes/structure.ts';
 import {
   createTreasuryLane,
   type TreasuryBalanceReader,
@@ -55,7 +60,11 @@ import {
 } from './lanes/treasury.ts';
 import { logger as defaultLogger } from './logger.ts';
 import { errorMessageOf } from './redact.ts';
-import { buildWhitelistByChain as treasuryWhitelist, type TreasuryAsset, type TreasuryPriceSnapshot } from './metrics/treasury-assets.ts';
+import {
+  buildWhitelistByChain as treasuryWhitelist,
+  type TreasuryAsset,
+  type TreasuryPriceSnapshot,
+} from './metrics/treasury-assets.ts';
 import type { UsdSnapshotReader } from './prices/usd-snapshot.ts';
 import { createRecomputeServer, RECOMPUTE_PORT, type RecomputeServer } from './recompute.ts';
 import { createRuntime } from './runtime.ts';
@@ -930,15 +939,17 @@ export function startWorker(deps: WorkerDeps): Worker {
   async function start(): Promise<WorkerStatus> {
     if (started) return status();
 
-    const client = deps.createLockClient?.() ?? new Client({
-      connectionString: deps.config.databaseUrl,
-      connectionTimeoutMillis: DB_CONNECTION_TIMEOUT_MS,
-      keepAlive: true,
-      keepAliveInitialDelayMillis: LOCK_KEEPALIVE_DELAY_MS,
-      // Bounds the probe (and the lock/unlock statements) independently of the
-      // kernel's retransmit schedule; a slow answer is treated as a lost lock.
-      query_timeout: deps.lockProbeTimeoutMs ?? LOCK_PROBE_TIMEOUT_MS,
-    });
+    const client =
+      deps.createLockClient?.() ??
+      new Client({
+        connectionString: deps.config.databaseUrl,
+        connectionTimeoutMillis: DB_CONNECTION_TIMEOUT_MS,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: LOCK_KEEPALIVE_DELAY_MS,
+        // Bounds the probe (and the lock/unlock statements) independently of the
+        // kernel's retransmit schedule; a slow answer is treated as a lost lock.
+        query_timeout: deps.lockProbeTimeoutMs ?? LOCK_PROBE_TIMEOUT_MS,
+      });
     // The lock session sits idle for the worker's whole life, so the only way
     // it reports a lost connection is an `error` event, which Node treats as an
     // uncaught exception when nothing listens. Listen from construction on: a

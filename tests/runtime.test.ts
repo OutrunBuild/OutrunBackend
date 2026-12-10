@@ -15,11 +15,7 @@ import {
   createDatabasePool,
   queryLong,
 } from '../src/db.ts';
-import {
-  createGraphGovernorReader,
-  laneChainOptions,
-  readChainEntries,
-} from '../src/runtime.ts';
+import { createGraphGovernorReader, laneChainOptions, readChainEntries } from '../src/runtime.ts';
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 const CHAIN_A = 421614;
@@ -28,10 +24,7 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 
 type Captured = { query: string; variables: Record<string, unknown> };
 
-type FakeResponse =
-  | { data: unknown }
-  | { errors: { message: string }[] }
-  | { hang: true };
+type FakeResponse = { data: unknown } | { errors: { message: string }[] } | { hang: true };
 
 type FakeGraph = {
   url: string;
@@ -334,30 +327,33 @@ describe('database pool timeouts', () => {
     }
   });
 
-  it.skipIf(!databaseUrl)('grants the elevated timeout and JIT off only inside the long-query helper', async () => {
-    const pool = new Pool({ connectionString: databaseUrl });
-    try {
-      const before = await pool.query<{ jit: string }>(`SELECT current_setting('jit') AS jit`);
-      const during = await queryLong<{ timeout: string; jit: string }>(
-        pool,
-        `SELECT current_setting('statement_timeout') AS timeout,
+  it.skipIf(!databaseUrl)(
+    'grants the elevated timeout and JIT off only inside the long-query helper',
+    async () => {
+      const pool = new Pool({ connectionString: databaseUrl });
+      try {
+        const before = await pool.query<{ jit: string }>(`SELECT current_setting('jit') AS jit`);
+        const during = await queryLong<{ timeout: string; jit: string }>(
+          pool,
+          `SELECT current_setting('statement_timeout') AS timeout,
                 current_setting('jit') AS jit`,
-        [],
-      );
-      // 120000 ms is rendered by Postgres as its canonical "2min" unit.
-      expect(DB_LONG_STATEMENT_TIMEOUT_MS).toBe(120_000);
-      expect(during.rows[0]?.timeout).toBe('2min');
-      expect(during.rows[0]?.jit).toBe('off');
-      // SET LOCAL is transaction-scoped: the pooled session reverts.
-      const after = await pool.query<{ timeout: string; jit: string }>(
-        `SELECT current_setting('statement_timeout') AS timeout,
+          [],
+        );
+        // 120000 ms is rendered by Postgres as its canonical "2min" unit.
+        expect(DB_LONG_STATEMENT_TIMEOUT_MS).toBe(120_000);
+        expect(during.rows[0]?.timeout).toBe('2min');
+        expect(during.rows[0]?.jit).toBe('off');
+        // SET LOCAL is transaction-scoped: the pooled session reverts.
+        const after = await pool.query<{ timeout: string; jit: string }>(
+          `SELECT current_setting('statement_timeout') AS timeout,
                 current_setting('jit') AS jit`,
-      );
-      expect(after.rows[0]?.timeout).toBe('0');
-      // The server's own default, whatever it is: the helper must not leak off.
-      expect(after.rows[0]?.jit).toBe(before.rows[0]?.jit);
-    } finally {
-      await pool.end();
-    }
-  });
+        );
+        expect(after.rows[0]?.timeout).toBe('0');
+        // The server's own default, whatever it is: the helper must not leak off.
+        expect(after.rows[0]?.jit).toBe(before.rows[0]?.jit);
+      } finally {
+        await pool.end();
+      }
+    },
+  );
 });

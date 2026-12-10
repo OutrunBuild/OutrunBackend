@@ -92,7 +92,9 @@ export function buildWhitelist(
   const seen = new Set<string>();
   for (const entry of entries) {
     if (!isKnownSymbol(entry.symbol)) {
-      throw new Error(`treasury whitelist symbol is not part of the 7-asset universe: ${entry.symbol}`);
+      throw new Error(
+        `treasury whitelist symbol is not part of the 7-asset universe: ${entry.symbol}`,
+      );
     }
     if (seen.has(entry.symbol)) {
       throw new Error(`duplicate treasury whitelist symbol on chain ${chainId}: ${entry.symbol}`);
@@ -112,7 +114,9 @@ export function buildWhitelist(
       throw new Error(`treasury whitelist decimals for ${entry.symbol} is not an integer 0..36`);
     }
     if (!isAddress(entry.address)) {
-      throw new Error(`treasury whitelist address for ${entry.symbol} is not a hex address: ${entry.address}`);
+      throw new Error(
+        `treasury whitelist address for ${entry.symbol} is not a hex address: ${entry.address}`,
+      );
     }
     out.push({
       symbol: entry.symbol,
