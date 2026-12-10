@@ -812,7 +812,10 @@ export function startWorker(deps: WorkerDeps): Worker {
         priceReader: deps.priceReader,
         logger: log,
       });
-      recomputePort = await server.start(deps.recomputePort ?? RECOMPUTE_PORT);
+      recomputePort = await server.start(
+        deps.recomputePort ?? RECOMPUTE_PORT,
+        deps.config.recomputeHost,
+      );
       recomputeServer = server;
       log.info({ port: recomputePort }, 'recompute endpoint listening');
     }

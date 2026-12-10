@@ -135,6 +135,18 @@ describe('loadConfig', () => {
       ConfigError,
     );
   });
+
+  it('defaults the recompute bind host to loopback', () => {
+    const config = loadConfig({ ...fullEnv });
+
+    expect(config.recomputeHost).toBe('127.0.0.1');
+  });
+
+  it('accepts an explicit recompute bind host', () => {
+    const config = loadConfig({ ...fullEnv, RECOMPUTE_HOST: '0.0.0.0' });
+
+    expect(config.recomputeHost).toBe('0.0.0.0');
+  });
 });
 
 describe('parseChainsConfig', () => {

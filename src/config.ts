@@ -29,6 +29,8 @@ export type Config = {
   writeRate: number;
   /** Per-request deadline for POST /recompute; the site awaits it after a write. */
   recomputeTimeoutMs: number;
+  /** Recompute listener bind address; loopback unless a container overrides it. */
+  recomputeHost: string;
   /** Per-request deadline for every subgraph fetch; a hung endpoint fails the round instead of pinning a lane. */
   graphRequestTimeoutMs: number;
   recomputeToken: string;
@@ -125,6 +127,9 @@ const envSchema = z.object({
   // A site write awaits the recompute call; cap the request well below the
   // structure lane's 5-minute round so a slow batch can never pin the caller.
   RECOMPUTE_TIMEOUT_MS: z.coerce.number().int().positive().max(120_000).default(10_000),
+  // Loopback by default: the site calls the endpoint on the same host. A
+  // container override widens the bind without changing the wire contract.
+  RECOMPUTE_HOST: z.string().min(1).default('127.0.0.1'),
   // A hung subgraph (connection accepted, no answer) would otherwise pin each
   // lane request for undici's 300 s default; 15 s matches the site's graph port.
   GRAPH_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
@@ -251,6 +256,7 @@ export function loadConfig(env: Env = process.env, entries?: readonly ChainConfi
     priceLaneMs: parsedEnv.data.PRICE_LANE_MS,
     writeRate: parsedEnv.data.WRITE_RATE,
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,
+    recomputeHost: parsedEnv.data.RECOMPUTE_HOST,
     graphRequestTimeoutMs: parsedEnv.data.GRAPH_REQUEST_TIMEOUT_MS,
     priceSnapshotTtlMs: parsedEnv.data.PRICE_SNAPSHOT_TTL_MS,
     treasuryRevalueThresholdBps: parsedEnv.data.TREASURY_REVALUE_THRESHOLD_BPS,

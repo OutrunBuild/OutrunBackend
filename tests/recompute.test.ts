@@ -667,4 +667,15 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(address?.address).toBe('127.0.0.1');
     expect(address?.port).toBeGreaterThan(0);
   });
+
+  it('binds to an explicit host', async () => {
+    const world = await setupWorld();
+    const other = createRecomputeServer(world.deps);
+    try {
+      const port = await other.start(0, '127.0.0.2');
+      expect(other.address()).toEqual({ address: '127.0.0.2', port });
+    } finally {
+      await other.close();
+    }
+  });
 });

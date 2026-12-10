@@ -5,7 +5,8 @@
 // dirty(structure) entry through the REAL structure lane (its upsert arm is the
 // insert-if-missing path) and then the price lane for the market cap. No metric
 // math lives here; the lanes and the derive layer stay the single writers.
-// The listener is loopback-only by design; the token never reaches the logs.
+// The listener binds loopback by default (RECOMPUTE_HOST widens it for a
+// container); the token never reaches the logs.
 //
 // WIRE CONTRACT (site -> worker), pinned here because it is the only source:
 //   POST http://127.0.0.1:4176/recompute
@@ -38,7 +39,7 @@ export const RECOMPUTE_PATH = '/recompute';
 /** The site pins this exact URL; it is a fixed wire-contract value, not config. */
 export const RECOMPUTE_PORT = 4176;
 
-/** Loopback only — the endpoint is an internal same-host trigger. */
+/** Default bind address — the endpoint is an internal same-host trigger. */
 const LOOPBACK_HOST = '127.0.0.1';
 
 /** A recompute body is two short fields; anything larger is not our client. */
@@ -66,8 +67,8 @@ export type RecomputeDeps = {
 };
 
 export type RecomputeServer = {
-  /** Listen on 127.0.0.1. Defaults to RECOMPUTE_PORT; resolves the bound port. */
-  start(port?: number): Promise<number>;
+  /** Listen on `host` (loopback by default) and `port` (RECOMPUTE_PORT by default); resolves the bound port. */
+  start(port?: number, host?: string): Promise<number>;
   /** Stop accepting work and drop open connections. */
   close(): Promise<void>;
   /** Bound address while listening, null otherwise. */
@@ -398,7 +399,7 @@ export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {
   });
 
   return {
-    async start(port = RECOMPUTE_PORT) {
+    async start(port = RECOMPUTE_PORT, host = LOOPBACK_HOST) {
       if (server.listening) {
         const current = server.address();
         if (current !== null && typeof current !== 'string') return current.port;
@@ -415,7 +416,7 @@ export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {
         };
         server.once('error', onError);
         server.once('listening', onListening);
-        server.listen(port, LOOPBACK_HOST);
+        server.listen(port, host);
       });
       const address = server.address();
       if (address === null || typeof address === 'string') {
