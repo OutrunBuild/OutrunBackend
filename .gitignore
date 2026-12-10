@@ -3,7 +3,8 @@ coverage/
 .env*
 !.env.example
 
-docs/review
+docs/review/
+docs/superpowers/
 .vitest/
 .worktrees/
 .superpowers/
