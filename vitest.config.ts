@@ -8,5 +8,10 @@ export default defineConfig({
   test: {
     setupFiles: ['tests/setup.ts'],
     fileParallelism: false,
+    coverage: {
+      provider: 'v8',
+      reporter: ['text-summary', 'json-summary', 'html'],
+      include: ['src/**/*.ts'],
+    },
   },
 });
