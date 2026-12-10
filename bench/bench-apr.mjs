@@ -8,7 +8,7 @@
 // Usage: RATE=1000000 H=50000 node bench/bench-apr.mjs
 //   RATE=2000 (production) makes the round pacer-bound: H rows = H/2000 s.
 //   RATE=1000000 disables pacing and isolates the statement cost.
-import { Pool, DATABASE_URL } from './common.mjs';
+import { DATABASE_URL } from './common.mjs';
 import { loadConfig } from '../src/config.ts';
 import { createDatabasePool, queryLong } from '../src/db.ts';
 import { runRollupLane } from '../src/lanes/rollup.ts';

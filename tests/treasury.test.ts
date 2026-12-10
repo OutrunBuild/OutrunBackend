@@ -53,8 +53,6 @@ const UETH = '0x111644088892a3475920f34197413DF4e5330571';
 const UBNB = '0xb8dD7f57bfBd59BaBa3786b0CBA2344CC832347C';
 // Synthetic entries for the families this testnet chain set does not carry.
 const USDC = '0x00000000000000000000000000000000000000c1';
-// Deliberately outside the whitelist universe: must never be read or counted.
-const DOGE = '0x00000000000000000000000000000000000000d1';
 const GOVERNOR = '0x00000000000000000000000000000000000000e0';
 
 const UUSD_ENTRY: TreasuryAssetEntry = {
