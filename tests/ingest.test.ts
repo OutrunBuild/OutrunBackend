@@ -13,6 +13,7 @@ import { loadConfig } from '../src/config.ts';
 import { createGraphReader, GraphError } from '../src/ingest/graph.ts';
 import { createDirtyStore, requeueDirty } from '../src/ingest/dirty.ts';
 import { beatHeartbeat, createWatermarkStore } from '../src/ingest/watermark.ts';
+import { byKeyset, keysetPage, pickRequested } from './helpers/graph.ts';
 
 // ---------------------------------------------------------------------------
 // Fake Graph port
@@ -124,56 +125,6 @@ function buildDataset(): FakeVerse[] {
     });
   }
   return rows;
-}
-
-/** Deterministic order the fake endpoint returns: (lastActivityAt asc, id asc).
- *  The reader must not require the activity page's tie order; it re-reads a
- *  held-back timestamp group by id. */
-function byKeyset(a: FakeVerse, b: FakeVerse): number {
-  const tsA = BigInt(a.lastActivityAt);
-  const tsB = BigInt(b.lastActivityAt);
-  if (tsA !== tsB) return tsA < tsB ? -1 : 1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-/** Faithful graph-node semantics for the three reader documents. */
-function keysetPage(dataset: FakeVerse[], variables: Record<string, unknown>): FakeVerse[] {
-  const first = Number(variables.first);
-  if (variables.afterTs !== undefined) {
-    const afterTs = BigInt(String(variables.afterTs));
-    return dataset
-      .filter((row) => BigInt(row.lastActivityAt) > afterTs)
-      .sort(byKeyset)
-      .slice(0, first);
-  }
-  if (variables.ts !== undefined) {
-    const ts = BigInt(String(variables.ts));
-    const afterId = String(variables.afterId ?? '');
-    return dataset
-      .filter((row) => BigInt(row.lastActivityAt) === ts && row.id > afterId)
-      .sort(byKeyset)
-      .slice(0, first);
-  }
-  const since = BigInt(String(variables.since));
-  const afterId = String(variables.afterId ?? '');
-  return dataset
-    .filter((row) => BigInt(row.lastActivityAt) >= since && row.id > afterId)
-    .sort(byKeyset)
-    .slice(0, first);
-}
-
-/**
- * Answer only what the document asked for, as a real GraphQL server does. The
- * verses block of every reader document is a flat field list, so its identifiers
- * are exactly the fields a row may carry: a fixture key no document requests is
- * dropped, and a decoder that still reads it fails the way it would in production
- * (BigInt and list fields throw inside the reader; plain fields come back undefined).
- */
-function pickRequested(query: string, row: FakeVerse): Partial<FakeVerse> {
-  const block = /verses\([^)]*\)\s*\{([^}]*)\}/.exec(query);
-  if (block === null) throw new Error('fake graph: the document selects no verses { ... } block');
-  const requested = new Set(block[1]!.trim().split(/\s+/));
-  return Object.fromEntries(Object.entries(row).filter(([key]) => requested.has(key)));
 }
 
 function keysetHandler(dataset: FakeVerse[]): GraphHandler {
@@ -398,7 +349,7 @@ describe('createGraphReader / fetchChangedVerses', () => {
         expect(typeof verse.verseId).toBe('bigint');
         expect(typeof verse.genesisRaised).toBe('bigint');
         expect(typeof verse.lastActivityAt).toBe('bigint');
-        if (verse.verseId > (1n << 199n)) huge = verse;
+        if (verse.verseId > 1n << 199n) huge = verse;
       }
     }
 
@@ -830,9 +781,10 @@ describe.skipIf(!databaseUrl)('watermark store (sync_state)', () => {
     const { rows } = await pool.query<{
       scanned_through_ts: string;
       scanned_through_block: string;
-    }>('SELECT scanned_through_ts, scanned_through_block FROM sync_state WHERE chain_id = $1', [
-      421614,
-    ]);
+    }>(
+      'SELECT scanned_through_ts, scanned_through_block FROM sync_state WHERE chain_id = $1',
+      [421614],
+    );
     expect(rows[0]?.scanned_through_ts).toBe('1000');
     expect(rows[0]?.scanned_through_block).toBe('55001');
     // scanned advances must not touch the watermark
@@ -876,64 +828,70 @@ describe.skipIf(!databaseUrl)('dirty store', () => {
     expect(await store.takeDirty('structure', 10)).toEqual([]);
   });
 
-  itDb('takeDirty can exclude chains a caller cannot serve, leaving their rows untouched', async () => {
-    const store = createDirtyStore(pool);
-    await pool.query(
-      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+  itDb(
+    'takeDirty can exclude chains a caller cannot serve, leaving their rows untouched',
+    async () => {
+      const store = createDirtyStore(pool);
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
        VALUES ($1, 1, 'structure', 0, now() - interval '1 hour'),
               ($1, 2, 'structure', 0, now() - interval '1 hour'),
               ($2, 3, 'structure', 0, now()),
               ($2, 4, 'structure', 0, now())`,
-      [421614, 84532],
-    );
+        [421614, 84532],
+      );
 
-    // The older backlog belongs to the chain that cannot answer this round.
-    expect((await store.takeDirty('structure', 10)).map((row) => row.chainId)).toEqual([
-      421614, 421614, 84532, 84532,
-    ]);
-    expect(
-      (await store.takeDirty('structure', 10, { excludeChainIds: [421614] })).map(
-        (row) => row.chainId,
-      ),
-    ).toEqual([84532, 84532]);
+      // The older backlog belongs to the chain that cannot answer this round.
+      expect((await store.takeDirty('structure', 10)).map((row) => row.chainId)).toEqual([
+        421614, 421614, 84532, 84532,
+      ]);
+      expect(
+        (await store.takeDirty('structure', 10, { excludeChainIds: [421614] })).map(
+          (row) => row.chainId,
+        ),
+      ).toEqual([84532, 84532]);
 
-    // Excluded rows are not consumed: no attempt, same schedule, still taken
-    // once the exclusion is lifted.
-    const left = await store.takeDirty('structure', 10, { excludeChainIds: [84532] });
-    expect(left.map((row) => `${row.chainId}:${row.verseId}`)).toEqual(['421614:1', '421614:2']);
-    expect(left.every((row) => row.attempts === 0)).toBe(true);
-  });
+      // Excluded rows are not consumed: no attempt, same schedule, still taken
+      // once the exclusion is lifted.
+      const left = await store.takeDirty('structure', 10, { excludeChainIds: [84532] });
+      expect(left.map((row) => `${row.chainId}:${row.verseId}`)).toEqual(['421614:1', '421614:2']);
+      expect(left.every((row) => row.attempts === 0)).toBe(true);
+    },
+  );
 
-  itDb('enqueue-or-revive inserts missing rows, revives exhausted ones, and keeps healthy backoff', async () => {
-    const store = createDirtyStore(pool);
-    await pool.query(
-      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+  itDb(
+    'enqueue-or-revive inserts missing rows, revives exhausted ones, and keeps healthy backoff',
+    async () => {
+      const store = createDirtyStore(pool);
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
        VALUES ($1, 1, 'treasury', 1, now() + interval '1 hour'),
               ($1, 2, 'treasury', 5, now() + interval '1 hour')`,
-      [421614],
-    );
+        [421614],
+      );
 
-    await store.enqueueOrReviveDirty?.([
-      { chainId: 421614, verseId: 1n, lane: 'treasury' }, // healthy: unchanged
-      { chainId: 421614, verseId: 2n, lane: 'treasury' }, // exhausted: revived
-      { chainId: 421614, verseId: 3n, lane: 'treasury' }, // missing: inserted
-      { chainId: 421614, verseId: 1n, lane: 'treasury' }, // duplicate: deduped
-    ]);
+      await store.enqueueOrReviveDirty?.([
+        { chainId: 421614, verseId: 1n, lane: 'treasury' }, // healthy: unchanged
+        { chainId: 421614, verseId: 2n, lane: 'treasury' }, // exhausted: revived
+        { chainId: 421614, verseId: 3n, lane: 'treasury' }, // missing: inserted
+        { chainId: 421614, verseId: 1n, lane: 'treasury' }, // duplicate: deduped
+      ]);
 
-    const { rows } = await pool.query<{
-      verse_id: string;
-      attempts: number;
-      due: boolean;
-    }>(
-      `SELECT verse_id::text AS verse_id, attempts, next_attempt_at <= now() AS due
+      const { rows } = await pool.query<{
+        verse_id: string;
+        attempts: number;
+        due: boolean;
+      }>(
+        `SELECT verse_id::text AS verse_id, attempts, next_attempt_at <= now() AS due
        FROM dirty ORDER BY verse_id`,
-    );
-    expect(rows).toEqual([
-      { verse_id: '1', attempts: 1, due: false },
-      { verse_id: '2', attempts: 0, due: true },
-      { verse_id: '3', attempts: 0, due: true },
-    ]);
-  });
+      );
+      expect(rows).toEqual([
+        { verse_id: '1', attempts: 1, due: false },
+        { verse_id: '2', attempts: 0, due: true },
+        { verse_id: '3', attempts: 0, due: true },
+      ]);
+    },
+  );
 
   itDb('stamps new invalidations and clears only rows the settle can cover', async () => {
     const store = createDirtyStore(pool);

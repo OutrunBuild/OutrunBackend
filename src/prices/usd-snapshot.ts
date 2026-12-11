@@ -113,7 +113,9 @@ function evaluateFeedAnswer(answer: bigint, decimals: number): FeedAnswerEvaluat
         ? answer * 10n ** BigInt(FEED_PRICE_DECIMALS - decimals)
         : answer / 10n ** BigInt(decimals - FEED_PRICE_DECIMALS);
   // A price below the 8-decimal unit would truncate to a fake zero.
-  return scaled > 0n ? { price: scaled, rejection: null } : { price: null, rejection: 'below-precision' };
+  return scaled > 0n
+    ? { price: scaled, rejection: null }
+    : { price: null, rejection: 'below-precision' };
 }
 
 /**

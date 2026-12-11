@@ -26,9 +26,7 @@ describe('loadConfig', () => {
   });
 
   it('throws ConfigError when RECOMPUTE_TOKEN is missing', () => {
-    expect(() =>
-      loadConfig({ DATABASE_URL: fullEnv.DATABASE_URL }),
-    ).toThrow(ConfigError);
+    expect(() => loadConfig({ DATABASE_URL: fullEnv.DATABASE_URL })).toThrow(ConfigError);
   });
 
   it('returns pinned defaults for the full environment set', () => {
@@ -55,7 +53,9 @@ describe('loadConfig', () => {
         'UETH',
         'UBNB',
       ]);
-      expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.decimals)).toEqual([18, 18, 18]);
+      expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.decimals)).toEqual([
+        18, 18, 18,
+      ]);
       // UBNB is BNB-priced; no BNB feed exists on this chain set, so it stays unpriced.
       expect(config.treasuryWhitelist[chainId]?.map((entry) => entry.priceFamily)).toEqual([
         'uusd',
@@ -118,24 +118,34 @@ describe('loadConfig', () => {
 
   it('rejects a non-positive reconcile coverage window at load', () => {
     for (const value of ['0', '-3']) {
-      expect(() => loadConfig({ ...fullEnv, RECONCILE_COVERAGE_DAYS: value })).toThrow(
-        ConfigError,
-      );
+      expect(() => loadConfig({ ...fullEnv, RECONCILE_COVERAGE_DAYS: value })).toThrow(ConfigError);
     }
   });
 
   it('rejects a non-positive treasury target cycle at load', () => {
     for (const value of ['0', '-3600']) {
-      expect(() =>
-        loadConfig({ ...fullEnv, TREASURY_TARGET_CYCLE_SECONDS: value }),
-      ).toThrow(ConfigError);
+      expect(() => loadConfig({ ...fullEnv, TREASURY_TARGET_CYCLE_SECONDS: value })).toThrow(
+        ConfigError,
+      );
     }
   });
 
   it('rejects a negative treasury revaluation threshold at load', () => {
-    expect(() =>
-      loadConfig({ ...fullEnv, TREASURY_REVALUE_THRESHOLD_BPS: '-1' }),
-    ).toThrow(ConfigError);
+    expect(() => loadConfig({ ...fullEnv, TREASURY_REVALUE_THRESHOLD_BPS: '-1' })).toThrow(
+      ConfigError,
+    );
+  });
+
+  it('defaults the recompute bind host to loopback', () => {
+    const config = loadConfig({ ...fullEnv });
+
+    expect(config.recomputeHost).toBe('127.0.0.1');
+  });
+
+  it('accepts an explicit recompute bind host', () => {
+    const config = loadConfig({ ...fullEnv, RECOMPUTE_HOST: '0.0.0.0' });
+
+    expect(config.recomputeHost).toBe('0.0.0.0');
   });
 });
 

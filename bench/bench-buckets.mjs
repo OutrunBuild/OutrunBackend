@@ -22,7 +22,9 @@ const READ_RATE = Number(process.env.READ_RATE ?? 1_000_000);
 const RECONCILE_SAMPLE = Number(process.env.RECONCILE_SAMPLE ?? 100);
 const CHAIN = 421614;
 if (process.env.BENCH_ALLOW_DESTRUCTIVE !== '1') {
-  console.error('refusing to truncate the bench bucket/dirty tables: set BENCH_ALLOW_DESTRUCTIVE=1');
+  console.error(
+    'refusing to truncate the bench bucket/dirty tables: set BENCH_ALLOW_DESTRUCTIVE=1',
+  );
   process.exit(1);
 }
 

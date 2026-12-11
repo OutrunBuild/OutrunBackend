@@ -7,10 +7,7 @@ import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import {
-  countPendingTreasuryRetries,
-  openBackfillGateIfReady,
-} from '../src/ingest/gate.ts';
+import { countPendingTreasuryRetries, openBackfillGateIfReady } from '../src/ingest/gate.ts';
 
 const CHAIN_A = 421614;
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
@@ -104,10 +101,9 @@ describe.skipIf(!databaseUrl)('backfill gate', () => {
     });
     await expect(openBackfillGateIfReady(pool, CHAIN_A)).resolves.toBe('blocked');
 
-    await pool.query(
-      `UPDATE dirty SET attempts = 5 WHERE chain_id = $1 AND lane = 'treasury'`,
-      [CHAIN_A],
-    );
+    await pool.query(`UPDATE dirty SET attempts = 5 WHERE chain_id = $1 AND lane = 'treasury'`, [
+      CHAIN_A,
+    ]);
     await expect(countPendingTreasuryRetries(pool, CHAIN_A)).resolves.toEqual({
       retryable: 0,
       exhausted: 1,

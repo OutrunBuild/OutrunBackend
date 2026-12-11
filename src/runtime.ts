@@ -294,9 +294,7 @@ export function createGraphGovernorReader(
           );
         }
       }
-      return failure === undefined
-        ? { resolved, failed }
-        : { resolved, failed, failure };
+      return failure === undefined ? { resolved, failed } : { resolved, failed, failure };
     },
   };
 }
@@ -329,7 +327,9 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
 
   // The native (ETH) family is priced off its designated feed chain only; a
   // chain without its own feed (Base Sepolia) is still valued from that one.
-  const nativeFeed = entries.find((entry) => entry.chainId === NATIVE_FAMILY_CHAIN_ID)?.nativeUsdFeed;
+  const nativeFeed = entries.find(
+    (entry) => entry.chainId === NATIVE_FAMILY_CHAIN_ID,
+  )?.nativeUsdFeed;
   const nativeChain = laneChains.find((chain) => chain.chainId === NATIVE_FAMILY_CHAIN_ID);
   const nativeUsdFeed =
     nativeFeed !== undefined && nativeFeed !== null && isAddress(nativeFeed) ? nativeFeed : null;
@@ -376,8 +376,7 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
       balances: createViemTreasuryBalanceReader({ chains: rpcChains }),
       governors: createGraphGovernorReader(config),
       prices:
-        options.prices ??
-        (() => toTreasuryPriceSnapshot(usdSnapshot.current(), config.chains)),
+        options.prices ?? (() => toTreasuryPriceSnapshot(usdSnapshot.current(), config.chains)),
       events: graphReader,
     },
   };

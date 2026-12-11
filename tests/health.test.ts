@@ -79,7 +79,9 @@ describe.skipIf(!databaseUrl)('health report', () => {
   });
 
   beforeEach(async () => {
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
+    );
   });
 
   afterAll(async () => {
@@ -138,9 +140,7 @@ describe.skipIf(!databaseUrl)('health report', () => {
     const report = await health({ pool, config });
 
     // verse_totals has 40 rows and 3 null market caps: 7.5% across the table.
-    const over = report.verseSortKeyNullRatios.filter(
-      (row) => row.column === 'market_cap_uasset',
-    );
+    const over = report.verseSortKeyNullRatios.filter((row) => row.column === 'market_cap_uasset');
     expect(over).toHaveLength(1);
     expect(over[0]).toMatchObject({
       column: 'market_cap_uasset',
@@ -379,13 +379,10 @@ describe.skipIf(!databaseUrl)('health report', () => {
     await beatHeartbeat(pool, { id: WORKER_HEARTBEAT_ID });
     await recordIndexerReadiness(pool, { ready: true, reason: null, chainId: null });
     // Structure is fresh, so only its lastError can flip ok in this case.
-    await pool.query(
-      `INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now(), $2)`,
-      [
-        STRUCTURE_LANE_ID,
-        JSON.stringify({ intervalMs: 300_000, runs: 4, skipped: 1, lastError: 'graph down' }),
-      ],
-    );
+    await pool.query(`INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now(), $2)`, [
+      STRUCTURE_LANE_ID,
+      JSON.stringify({ intervalMs: 300_000, runs: 4, skipped: 1, lastError: 'graph down' }),
+    ]);
 
     const report = await health({ pool, config });
 
@@ -421,7 +418,10 @@ describe.skipIf(!databaseUrl)('health report', () => {
     // Price's last round succeeded, but its beat is older than 2x its cadence.
     await pool.query(
       `INSERT INTO service_heartbeat (id, beat_at, note) VALUES ($1, now() - interval '30 minutes', $2)`,
-      [PRICE_LANE_ID, JSON.stringify({ intervalMs: 600_000, runs: 1, skipped: 0, lastError: null })],
+      [
+        PRICE_LANE_ID,
+        JSON.stringify({ intervalMs: 600_000, runs: 1, skipped: 0, lastError: null }),
+      ],
     );
 
     const report = await health({ pool, config });

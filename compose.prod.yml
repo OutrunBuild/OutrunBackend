@@ -7,7 +7,8 @@
 #   docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait
 #
 # Per-table autovacuum settings live in the migrations, so a fresh database
-# gets them from `pnpm migrate`; this file only carries the server settings.
+# gets them from `pnpm migrate`; this file carries the server settings and the
+# worker service.
 services:
   postgres:
     command:
@@ -31,3 +32,24 @@ services:
       - -c
       - min_wal_size=1GB
     shm_size: 1gb
+  worker:
+    build:
+      context: .
+    image: outrun-backend:${OUTRUN_TAG:-local}
+    restart: on-failure:5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://outrun:outrun@postgres:5432/outrun
+      RECOMPUTE_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:4176:4176"
+    stop_grace_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

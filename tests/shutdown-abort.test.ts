@@ -22,7 +22,11 @@ import {
 import { beatHeartbeat, createWatermarkStore } from '../src/ingest/watermark.ts';
 import { createPriceGraphReader, runPriceLane } from '../src/lanes/price.ts';
 import { RECONCILE_START_ID, runReconcile } from '../src/lanes/reconcile.ts';
-import { createRollupGraphReader, runRollupLane, type RollupGraphReader } from '../src/lanes/rollup.ts';
+import {
+  createRollupGraphReader,
+  runRollupLane,
+  type RollupGraphReader,
+} from '../src/lanes/rollup.ts';
 import { probeIndexerReadiness, runStructureLane } from '../src/lanes/structure.ts';
 import { createTreasuryLane, type TreasuryGovernorReader } from '../src/lanes/treasury.ts';
 import { createGraphGovernorReader, readChainEntries } from '../src/runtime.ts';
@@ -428,7 +432,9 @@ describe.skipIf(databaseUrl === '')('rollup lane state under a shutdown abort', 
         'rollup lane changed-vault read failed; watermark is not advanced',
       );
     } finally {
-      await pool.query('DELETE FROM rollup_apr_state WHERE chain_id = $1', [chainId]).catch(() => {});
+      await pool
+        .query('DELETE FROM rollup_apr_state WHERE chain_id = $1', [chainId])
+        .catch(() => {});
       await pool.end().catch(() => {});
     }
   }, 20_000);
@@ -438,10 +444,18 @@ describe.skipIf(databaseUrl === '')('treasury lane under a shutdown abort', () =
   const laneDeps = (pool: Pool, overrides: Record<string, unknown> = {}) => ({
     pool,
     whitelist: {} as Record<number, readonly never[]>,
-    balances: { async readBalances() { return new Map<string, bigint | null>(); } },
+    balances: {
+      async readBalances() {
+        return new Map<string, bigint | null>();
+      },
+    },
     governors: {
-      async resolveGovernor() { return null; },
-      async resolveGovernors() { return { resolved: new Map(), failed: 0 }; },
+      async resolveGovernor() {
+        return null;
+      },
+      async resolveGovernors() {
+        return { resolved: new Map(), failed: 0 };
+      },
     },
     prices: () => ({}),
     dirty: createDirtyStore(pool),

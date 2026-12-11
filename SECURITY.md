@@ -1,0 +1,83 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Report suspected vulnerabilities privately. If this repository is hosted on
+GitHub, use the repository's **Security** tab and choose **Report a
+vulnerability** to open a private security advisory. If that flow is not
+available, contact the repository owner privately through the same channel used
+to distribute the repository. Do not open a public issue, pull request, or
+discussion for an unpatched vulnerability.
+
+Include the affected revision or deployment, the reproduction steps, the
+impact, and any suggested fix. The repository owner coordinates disclosure
+after a fix is available.
+
+## Recompute token
+
+`RECOMPUTE_TOKEN` is a shared secret between the worker and the frontend
+server.
+
+- The worker compares it in constant time; a missing or different token
+  returns `401`.
+- It is never logged. Do not add it to log fields, error messages, heartbeat
+  notes, health output, or crash reports.
+- Keep it server-side. Never expose it to the client bundle, a browser-visible
+  variable (for example a `NEXT_PUBLIC_` value), or any static asset. Only the
+  frontend's server-side recompute caller may read it.
+- Rotate the worker and the frontend together. Set the new value in the worker
+  environment and recreate the worker, then set the same value in the frontend
+  server environment and restart the frontend. While the values differ,
+  recompute returns `401` and the site falls back to the normal lane cadence for
+  write-after-write visibility; it is not an error page. The two changes are
+  made back-to-back.
+- If the token may have leaked, rotate it immediately. It is the only
+  authentication on the endpoint.
+
+## Recompute endpoint exposure
+
+- The listener binds `127.0.0.1` by default (`RECOMPUTE_HOST`). Host-run
+  processes must keep that default.
+- The container binds `0.0.0.0` only so the published port works. Compose
+  publishes `127.0.0.1:4176:4176`, so the port is reachable from the host
+  loopback only, not from other hosts.
+- Do not change the publish to `0.0.0.0:4176`, add a host-network deployment,
+  or expose the worker's port through a proxy. The endpoint is plain HTTP,
+  token-guarded, and sized for a same-host caller; it is not designed for
+  public or cross-host exposure.
+- Recompute is the only HTTP API. The rest of the cross-repo surface is the
+  shared Postgres database, which the site reads.
+
+## Secrets and `.env`
+
+- `.env` is git-ignored (only `.env.example` with placeholders is tracked) and
+  excluded from the Docker build context. Never commit it, copy it into an
+  image, or pass its values as build arguments.
+- On the deployment host, restrict `.env` to the deployment user:
+  `chmod 600 .env`. The worker container reads it at runtime through
+  `env_file`.
+- Keep `RECOMPUTE_TOKEN`, `DATABASE_URL`, and the `SUBGRAPH_URL_*` values out of
+  shell history, CI logs, and error output. The subgraph URLs commonly contain
+  provider API keys.
+- Rotate a secret after any exposure, including a screenshot, log paste, or
+  support bundle that contains it.
+
+## Database credentials and least privilege
+
+- The `outrun/outrun` credentials in `docker-compose.yml` and
+  `compose.prod.yml` are local-development defaults. For any shared or
+  network-reachable deployment, set a unique password, update both the Postgres
+  service and the worker's `DATABASE_URL`, and store the value as a secret
+  rather than in a committed compose file.
+- Give the site a dedicated read-only role: `SELECT` only on the tables it
+  reads (`verse_metrics`, `verse_totals`, `sync_state`, `service_heartbeat`).
+  Do not give the site the worker's credentials; the derived tables are
+  read-only from its side by contract.
+- The worker, `pnpm backfill`, and `pnpm migrate` need write access to the
+  schema they maintain. Do not run them as a Postgres superuser when a
+  schema-scoped role is sufficient. `pnpm health` and `pnpm seed` are separate
+  commands with their own access needs; `pnpm seed` refuses non-local databases
+  unless explicitly overridden.
+- The stock compose file publishes Postgres on `5433`. Restrict that port to
+  trusted hosts with a host firewall, or stop publishing it when the host-run
+  commands are not needed, so the database is not reachable from the network.

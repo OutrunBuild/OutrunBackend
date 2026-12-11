@@ -5,7 +5,7 @@
 // drift (window start, divisor, annualization) turns the test red.
 //
 // DB-free on purpose: this pins the formula contract itself; the lane's read/write/decay
-// behavior around it is covered by tests/rollup.test.ts.
+// behavior around it is covered by tests/rollup/apr.test.ts.
 import { describe, expect, it } from 'vitest';
 
 import { computeVaultApr, type RollupVault } from '../src/lanes/rollup.ts';

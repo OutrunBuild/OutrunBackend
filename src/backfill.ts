@@ -127,15 +127,12 @@ async function readBackfillCursor(
   }
   const record = raw as Record<string, unknown>;
   const ts = record.lastActivityTs;
-  const lastActivityTs =
-    typeof ts === 'string' && /^\d+$/.test(ts) ? BigInt(ts) : 0n;
+  const lastActivityTs = typeof ts === 'string' && /^\d+$/.test(ts) ? BigInt(ts) : 0n;
   // The Graph id is `{chainId}-{verseId}`. Anything else is treated as absent:
   // an unrelated id filter could hide rows in the cursor's timestamp group.
   const lastId = record.lastId;
   const afterId =
-    record.idOrdered === true &&
-    typeof lastId === 'string' &&
-    lastId.startsWith(`${chainId}-`)
+    record.idOrdered === true && typeof lastId === 'string' && lastId.startsWith(`${chainId}-`)
       ? lastId
       : '';
   return { lastActivityTs, afterId };
@@ -537,8 +534,7 @@ async function backfillChain(
   // while a treasury retry keeps it closed, and another process can clear that
   // retry minutes later. The evaluator re-checks the persisted facts; `done`
   // reports whether the gate is open after them.
-  const done =
-    walkFinished && (await openBackfillGateIfReady(deps.pool, chainId)) !== 'blocked';
+  const done = walkFinished && (await openBackfillGateIfReady(deps.pool, chainId)) !== 'blocked';
   if (walkFinished && !done) {
     // The walk is over but treasury retries are outstanding: opening the auto
     // gate now would freeze every treasury for a row outside the live window at
@@ -597,9 +593,7 @@ export function parseBackfillArgs(argv: readonly string[]): BackfillArgs {
     // it starts, so a cap below one Graph page would be meaningless. Page size
     // is GRAPH_PAGE_MAX.
     if (name === 'limit' && value < GRAPH_PAGE_MAX) {
-      throw new Error(
-        `--limit must be at least ${String(GRAPH_PAGE_MAX)} (one Graph page)`,
-      );
+      throw new Error(`--limit must be at least ${String(GRAPH_PAGE_MAX)} (one Graph page)`);
     }
     out[name] = value;
   }

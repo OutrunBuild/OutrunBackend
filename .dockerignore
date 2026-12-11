@@ -1,0 +1,9 @@
+node_modules
+.git
+.env
+.env.*
+bench/results
+docs
+tests
+.vitest
+coverage

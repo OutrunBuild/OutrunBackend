@@ -237,8 +237,7 @@ const TREASURY_FEED_NAME: Record<TreasuryFeed, string> = {
   claims: 'Claims',
 };
 
-const TREASURY_FEED_KIND =
-  'kind_in: ["income", "spend", "sync"]';
+const TREASURY_FEED_KIND = 'kind_in: ["income", "spend", "sync"]';
 
 /**
  * One page of one root, keyed on the subgraph's monotonic `seq`. `seq_gt` is
@@ -307,7 +306,10 @@ export type SubgraphErrorFactory = (failure: SubgraphFailure) => Error;
 function graphErrorOf(failure: SubgraphFailure): Error {
   switch (failure.kind) {
     case 'unconfigured':
-      return new GraphError(`no subgraph endpoint configured for chain ${failure.chainId}`, failure.chainId);
+      return new GraphError(
+        `no subgraph endpoint configured for chain ${failure.chainId}`,
+        failure.chainId,
+      );
     case 'transport':
       return new GraphError(
         `subgraph request to chain ${failure.chainId} failed: ${errorMessageOf(failure.cause)}`,

@@ -8,16 +8,16 @@ Docker, Node 26, pnpm 12.28.
 
 ## What is measured
 
-| Script | Measures |
-| --- | --- |
-| `bench-commit.mjs` | commit/fsync latency with `synchronous_commit` on/off |
-| `bench-write.mjs` | per-verse write shape (3-chain UPDATE + upsert), read probe |
-| `bench-write-batch.mjs` | batched write shape (100 verses per statement), 1–8 workers |
-| `bench-price-lane.mjs` | the real `runPriceLane` (hour-bucket ingest + price writes) with a fake Graph reader, read probe, actual pacer billing |
-| `bench-mixed.mjs` | the real price and structure lanes plus loopback-recompute/reconcile-shaped writers, the rollup's local volume sum, read probe, pool starvation, consistency check |
-| `bench-pool.mjs` | pool acquisition under held long queries, comparing `max=4` and `max=8` |
-| `bench-buckets.mjs` | the rollup's local 24h volume sum and the reconcile's 25h bucket repair on a seeded `verse_volume_hour` window |
-| `bench-apr.mjs` | one rollup APR sweep round over H vaults (fake Graph, real Postgres): the batched write shape |
+| Script                  | Measures                                                                                                                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bench-commit.mjs`      | commit/fsync latency with `synchronous_commit` on/off                                                                                                              |
+| `bench-write.mjs`       | per-verse write shape (3-chain UPDATE + upsert), read probe                                                                                                        |
+| `bench-write-batch.mjs` | batched write shape (100 verses per statement), 1–8 workers                                                                                                        |
+| `bench-price-lane.mjs`  | the real `runPriceLane` (hour-bucket ingest + price writes) with a fake Graph reader, read probe, actual pacer billing                                             |
+| `bench-mixed.mjs`       | the real price and structure lanes plus loopback-recompute/reconcile-shaped writers, the rollup's local volume sum, read probe, pool starvation, consistency check |
+| `bench-pool.mjs`        | pool acquisition under held long queries, comparing `max=4` and `max=8`                                                                                            |
+| `bench-buckets.mjs`     | the rollup's local 24h volume sum and the reconcile's 25h bucket repair on a seeded `verse_volume_hour` window                                                     |
+| `bench-apr.mjs`         | one rollup APR sweep round over H vaults (fake Graph, real Postgres): the batched write shape                                                                      |
 
 The read probe is the frontend's ranking query, including the
 `market_cap_uasset IS NOT NULL` predicate so it can use
@@ -187,23 +187,23 @@ seconds; a weekly re-sweep of unchanged rows measures the statement cost.
 
 ## What to look at
 
-| Metric | Healthy |
-| --- | --- |
-| `rowVersionsPerSec` at rate R | 0.85–0.95 × R; the first slot is immediate, the rest are paced |
-| read p99 during writes | within +20% of `read-idle.json` |
-| `n_dead_tup` after a run | near the per-table autovacuum trigger: 2% of live rows + 1000 (migration 016). A post-run snapshot above ~5% means autovacuum is falling behind; 20% is the stock trigger this setting replaces, not a target. One snapshot is noisy — the real evidence is the trend plus `last_autovacuum`. |
-| `checkpoints_req` | mostly stable; growth means WAL is forcing checkpoints |
-| `deadlocks` | 0; any growth is a lock-order bug |
-| `wal_bytes` per second | compare with the disk's write bandwidth |
-| run duration | a price round at rate R over H active verses is `4H/R` seconds; it must fit in 600 s with margin |
-| read p99 during writes | the query budget, not a ratio: p99 stays in the low milliseconds (measured 0.5–2.2 ms with 4 readers) and errors stay 0. The old “+20% of idle” check is a sanity check, not an SLO; on a ~1 ms baseline, +20% is smaller than timer noise. |
-| mixed `consistency.mismatches` | 0; a non-zero count means a batch wrote the wrong row |
-| mixed writer `errors` (price/structure/recompute/reconcile) | 0 with the production pool (8); the 4-connection run shows the failures the extra headroom absorbs |
-| mixed `log.error` | only expected transient failures; any batch write failure should be attributable to the injected long scans |
-| mixed rollup | the local sum writes every round; the fake vault reader reports a fresh head, so the APR gate stays green |
-| bucket-path rollup | local sum writes H volume rows at R; `upsertedBuckets` 0 when the local window is covered |
-| bucket-path reconcile | `priceDirtyRows` equals `changedBuckets`; unchanged rows produce no writes |
-| APR sweep | a changed-row round is pacer-bound at H/RATE; a no-change round is statement-bound (100-row batches, not one statement per vault) |
+| Metric                                                      | Healthy                                                                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rowVersionsPerSec` at rate R                               | 0.85–0.95 × R; the first slot is immediate, the rest are paced                                                                                                                                                                                                                                |
+| read p99 during writes                                      | within +20% of `read-idle.json`                                                                                                                                                                                                                                                               |
+| `n_dead_tup` after a run                                    | near the per-table autovacuum trigger: 2% of live rows + 1000 (migration 016). A post-run snapshot above ~5% means autovacuum is falling behind; 20% is the stock trigger this setting replaces, not a target. One snapshot is noisy — the real evidence is the trend plus `last_autovacuum`. |
+| `checkpoints_req`                                           | mostly stable; growth means WAL is forcing checkpoints                                                                                                                                                                                                                                        |
+| `deadlocks`                                                 | 0; any growth is a lock-order bug                                                                                                                                                                                                                                                             |
+| `wal_bytes` per second                                      | compare with the disk's write bandwidth                                                                                                                                                                                                                                                       |
+| run duration                                                | a price round at rate R over H active verses is `4H/R` seconds; it must fit in 600 s with margin                                                                                                                                                                                              |
+| read p99 during writes                                      | the query budget, not a ratio: p99 stays in the low milliseconds (measured 0.5–2.2 ms with 4 readers) and errors stay 0. The old “+20% of idle” check is a sanity check, not an SLO; on a ~1 ms baseline, +20% is smaller than timer noise.                                                   |
+| mixed `consistency.mismatches`                              | 0; a non-zero count means a batch wrote the wrong row                                                                                                                                                                                                                                         |
+| mixed writer `errors` (price/structure/recompute/reconcile) | 0 with the production pool (8); the 4-connection run shows the failures the extra headroom absorbs                                                                                                                                                                                            |
+| mixed `log.error`                                           | only expected transient failures; any batch write failure should be attributable to the injected long scans                                                                                                                                                                                   |
+| mixed rollup                                                | the local sum writes every round; the fake vault reader reports a fresh head, so the APR gate stays green                                                                                                                                                                                     |
+| bucket-path rollup                                          | local sum writes H volume rows at R; `upsertedBuckets` 0 when the local window is covered                                                                                                                                                                                                     |
+| bucket-path reconcile                                       | `priceDirtyRows` equals `changedBuckets`; unchanged rows produce no writes                                                                                                                                                                                                                    |
+| APR sweep                                                   | a changed-row round is pacer-bound at H/RATE; a no-change round is statement-bound (100-row batches, not one statement per vault)                                                                                                                                                             |
 
 ## Interpreting the pacer
 

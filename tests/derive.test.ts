@@ -40,12 +40,22 @@ describe('sizeOf', () => {
 describe('progressOf', () => {
   it('divides max(normal, leverage) — not the sum — by threshold × 100', () => {
     // max(30, 10) / 20 × 100 = 150 (a sum would give 200)
-    const mix: FundraisingLegs = { normal: 30n * E18, leverage: 10n * E18, leverageDebt: 0n, preorder: 0n };
+    const mix: FundraisingLegs = {
+      normal: 30n * E18,
+      leverage: 10n * E18,
+      leverageDebt: 0n,
+      preorder: 0n,
+    };
     expect(progressOf(mix, 20n * E18)).toBe('150.000000');
   });
 
   it('takes the leverage leg when it is the larger one', () => {
-    const mix: FundraisingLegs = { normal: 10n * E18, leverage: 30n * E18, leverageDebt: 0n, preorder: 0n };
+    const mix: FundraisingLegs = {
+      normal: 10n * E18,
+      leverage: 30n * E18,
+      leverageDebt: 0n,
+      preorder: 0n,
+    };
     expect(progressOf(mix, 20n * E18)).toBe('150.000000');
   });
 
@@ -54,7 +64,9 @@ describe('progressOf', () => {
   });
 
   it('returns 0 for zero legs over a positive threshold (real zero, not null)', () => {
-    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18)).toBe('0.000000');
+    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18)).toBe(
+      '0.000000',
+    );
   });
 
   it('returns null when threshold is 0, negative, or missing', () => {
@@ -83,7 +95,12 @@ describe('progressOf', () => {
 
   it('saturates at numeric(18,6) max instead of returning an unstorable value', () => {
     // threshold 1 raw unit: 1e10 raised is 1e12% — one past the column max.
-    const dust: FundraisingLegs = { normal: 10_000_000_000n, leverage: 0n, leverageDebt: 0n, preorder: 0n };
+    const dust: FundraisingLegs = {
+      normal: 10_000_000_000n,
+      leverage: 0n,
+      leverageDebt: 0n,
+      preorder: 0n,
+    };
     expect(progressOf(dust, 1n)).toBe('999999999999.999999');
     // One raw unit less still fits the column exactly.
     expect(progressOf({ ...dust, normal: 9_999_999_999n }, 1n)).toBe('999999999900.000000');
@@ -190,7 +207,11 @@ describe('chainMarketCap', () => {
     const cap = chainMarketCap('genesis', deployed, null);
     expect(cap).toBe(28_000n * U);
     expect(Math.abs(Number(cap) / Number(U) - 27_990)).toBeLessThan(12);
-    const interestBased = chainMarketCap('genesis', { ...deployed, leverageDebt: 2n * 10n ** 21n }, null);
+    const interestBased = chainMarketCap(
+      'genesis',
+      { ...deployed, leverageDebt: 2n * 10n ** 21n },
+      null,
+    );
     expect(interestBased).toBe(15_400n * U);
   });
 
@@ -205,7 +226,12 @@ describe('chainMarketCap', () => {
   });
 
   it('adds a preorder-only genesis chain as-is', () => {
-    const preorderOnly: FundraisingLegs = { normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 123n };
+    const preorderOnly: FundraisingLegs = {
+      normal: 0n,
+      leverage: 0n,
+      leverageDebt: 0n,
+      preorder: 123n,
+    };
     expect(chainMarketCap('genesis', preorderOnly, null)).toBe(123n);
   });
 

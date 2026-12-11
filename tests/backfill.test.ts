@@ -95,8 +95,7 @@ class FakeReader implements GraphReader {
       .filter(
         (row) =>
           row.chainId === chainId &&
-          (row.lastActivityAt > since ||
-            (row.lastActivityAt === since && row.id > afterId)),
+          (row.lastActivityAt > since || (row.lastActivityAt === since && row.id > afterId)),
       )
       .sort((a, b) =>
         a.lastActivityAt !== b.lastActivityAt
@@ -191,7 +190,10 @@ const ports: StructureLanePorts = {
   },
   async readUAssetDecimals(_chainId, assets) {
     return new Map(
-      assets.map((asset) => [asset.toLowerCase(), decimalsByAddress.get(asset.toLowerCase()) ?? 18]),
+      assets.map((asset) => [
+        asset.toLowerCase(),
+        decimalsByAddress.get(asset.toLowerCase()) ?? 18,
+      ]),
     );
   },
 };
@@ -223,7 +225,9 @@ describe.skipIf(!databaseUrl)('backfill', () => {
 
   beforeEach(async () => {
     decimalsByAddress.clear();
-    await pool.query('TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat');
+    await pool.query(
+      'TRUNCATE verse_metrics, verse_totals, sync_state, threshold_state, dirty, service_heartbeat',
+    );
   });
 
   afterAll(async () => {

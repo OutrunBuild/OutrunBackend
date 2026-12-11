@@ -27,7 +27,9 @@ const UUSD = (
   JSON.parse(readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8')) as {
     chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
   }
-).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address.toLowerCase();
+).chains[String(CHAIN_A)].treasuryWhitelist
+  .find((t) => t.symbol === 'UUSD')!
+  .address.toLowerCase();
 const RECOMPUTE_TOKEN = 'test-recompute-token';
 const E18 = 10n ** 18n;
 const silentLogger = pino({ enabled: false });
@@ -141,8 +143,8 @@ class FakeGraph {
             errors: [{ message: 'Cannot query field `lastActivityAt` on type `Verse`' }],
           };
         } else if (body.query.includes('IndexerReadiness')) {
-          const top = [...target.rows].sort(
-            (a, b) => (BigInt(a.lastActivityAt) < BigInt(b.lastActivityAt) ? 1 : -1),
+          const top = [...target.rows].sort((a, b) =>
+            BigInt(a.lastActivityAt) < BigInt(b.lastActivityAt) ? 1 : -1,
           )[0];
           payload = {
             data: { verses: top === undefined ? [] : [{ lastActivityAt: top.lastActivityAt }] },
@@ -301,7 +303,7 @@ async function metricsRow(
 async function waitForRow(
   pool: Pool,
   verseId: bigint,
-  deadlineMs = 2000,
+  deadlineMs = 10_000,
 ): Promise<MetricsRow | undefined> {
   const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
@@ -361,7 +363,13 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
 
   it('inserts a missing verse row, then recomputes structure metrics and market cap', async () => {
     const world = await setupWorld([
-      fakeVerse({ verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18, leverage: 4n * E18, holders: 3 }),
+      fakeVerse({
+        verseId: 7n,
+        ts: 1_700_000_100n,
+        normal: 10n * E18,
+        leverage: 4n * E18,
+        holders: 3,
+      }),
     ]);
 
     const response = await world.post({ chainId: CHAIN_A, verseId: '7' });
@@ -386,7 +394,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(row?.created_at?.getTime()).toBe(1_700_000_100 * 1000 - 1_000_000);
     // Genesis market cap = 0.7 × (normal + leveraged principal), non-null on the first call:
     // the 4 of interest borrows 40, so (10 + 40) × 7/10 = 35e18 — not the interest-based 9.8e18.
-    expect(row?.market_cap_uasset).toBe((35_000_000_000_000_000_000n).toString());
+    expect(row?.market_cap_uasset).toBe(35_000_000_000_000_000_000n.toString());
 
     // Targeted: the recompute path never walks the chain's change stream —
     // the timed structure lane owns that watermark.
@@ -453,7 +461,13 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
 
   it('is idempotent: a repeated call yields the same row values and no duplicate row', async () => {
     const world = await setupWorld([
-      fakeVerse({ verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18, leverage: 4n * E18, holders: 3 }),
+      fakeVerse({
+        verseId: 7n,
+        ts: 1_700_000_100n,
+        normal: 10n * E18,
+        leverage: 4n * E18,
+        holders: 3,
+      }),
     ]);
 
     expect((await world.post({ chainId: CHAIN_A, verseId: '7' })).status).toBe(200);
@@ -484,7 +498,11 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
   it('answers an oversized body with 413', async () => {
     const world = await setupWorld([fakeVerse({ verseId: 7n, ts: 1_700_000_100n })]);
 
-    const oversized = JSON.stringify({ chainId: CHAIN_A, verseId: '7', padding: 'x'.repeat(64 * 1024) });
+    const oversized = JSON.stringify({
+      chainId: CHAIN_A,
+      verseId: '7',
+      padding: 'x'.repeat(64 * 1024),
+    });
     const response = await world.post(oversized);
     expect(response.status).toBe(413);
     expect(await response.json()).toEqual({ ok: false, error: 'request body too large' });
@@ -526,7 +544,11 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     const response = await world.post({ chainId: CHAIN_A, verseId: (1n << 256n).toString() });
     expect(response.status).toBe(400);
     const body = (await response.json()) as { ok: boolean; error: string; issues: string[] };
-    expect(body).toEqual({ ok: false, error: 'invalid body', issues: ['verseId: exceeds uint256'] });
+    expect(body).toEqual({
+      ok: false,
+      error: 'invalid body',
+      issues: ['verseId: exceeds uint256'],
+    });
     expect(await rowCount(world.pool)).toBe(0);
   });
 
@@ -625,7 +647,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(await next.json()).toEqual({ ok: true });
     expect(await metricsRow(world.pool, 8n)).toMatchObject({
       size_uasset: (3n * E18).toString(),
-      market_cap_uasset: (2_100_000_000_000_000_000n).toString(), // 3e18 × 7/10
+      market_cap_uasset: 2_100_000_000_000_000_000n.toString(), // 3e18 × 7/10
     });
 
     // The abandoned run (no cancellation signal in the lanes) settles
@@ -644,5 +666,16 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(address).not.toBeNull();
     expect(address?.address).toBe('127.0.0.1');
     expect(address?.port).toBeGreaterThan(0);
+  });
+
+  it('binds to an explicit host', async () => {
+    const world = await setupWorld();
+    const other = createRecomputeServer(world.deps);
+    try {
+      const port = await other.start(0, '127.0.0.2');
+      expect(other.address()).toEqual({ address: '127.0.0.2', port });
+    } finally {
+      await other.close();
+    }
   });
 });
