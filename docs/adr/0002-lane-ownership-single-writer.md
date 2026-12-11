@@ -10,9 +10,9 @@ Multiple lanes converge on the same rows: `verse_metrics` is one row per
 price, rollup, treasury, and reconcile each maintain part of those rows. If a
 lane writes a column it does not own, a later round can overwrite a fresher
 value, and the version guards that keep derived rows consistent stop meaning
-anything. Some repairs also cross lane boundaries: reconcile detects a price
-problem, structure detects a supply drift, and backfill writes structure and
-treasury data in bulk.
+anything. Some repairs also cross lane boundaries: reconcile detects a supply
+drift and queues it for structure, and backfill writes structure and treasury
+data in bulk.
 
 ## Decision
 
@@ -25,6 +25,9 @@ through that writer.
   `volume_uasset_24h` and `staking_apr`; treasury owns `treasury_assets`,
   `treasury_usd`, and `treasury_as_of`; reconcile additionally owns missing-row
   inserts and the daily `local_supply` re-read.
+- `verse_volume_hour` follows the same split: price ingests the current and
+  previous hour buckets, rollup reads the table to compute volume and prunes
+  buckets older than 25 h, and reconcile repairs the 25 h window.
 - Cross-lane problems are queued as `dirty(lane)` and executed by the owning
   lane. They are never written directly.
 - `recompute` does not implement a second write path. It forces the target verse

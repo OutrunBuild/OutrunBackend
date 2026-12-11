@@ -10,7 +10,7 @@ Migrations are append-only, and `node-pg-migrate` records applied migrations in
 wall-clock timestamp taken at each migration's transaction start, so a clock
 that steps backward (for example an NTP correction on a VM) makes a later
 migration look older than an earlier one. Later runner calls then fail their
-order check, and a `down` can pick the wrong migration.
+order check, and with `--no-check-order` a `down` can pick the wrong migration.
 
 ## Decision
 
