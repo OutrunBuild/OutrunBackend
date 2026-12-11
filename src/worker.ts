@@ -30,7 +30,7 @@ import { runReconcile } from './lanes/reconcile.ts';
 import { logger as defaultLogger } from './logger.ts';
 import { createRuntime } from './runtime.ts';
 import { SHUTDOWN_GRACE_MS } from './worker/constants.ts';
-import { startupExitCode, stopWithinGrace, WorkerBusyError } from './worker/lifecycle.ts';
+import { startupExitCode, startupFailureMessage, stopWithinGrace } from './worker/lifecycle.ts';
 import { startWorker } from './worker/runtime.ts';
 import { errorMessage } from './worker/status.ts';
 
@@ -99,9 +99,11 @@ async function main(): Promise<void> {
     const state = await worker.start();
     defaultLogger.info(state, 'worker started');
   } catch (error) {
-    defaultLogger.error({ error: errorMessage(error) }, 'worker failed to start');
+    defaultLogger.error({ error: errorMessage(error) }, startupFailureMessage(error));
     await worker.stop();
-    process.exitCode = 1;
+    // The deployment contract: a duplicate instance (WorkerBusyError) exits 78
+    // so deploy/entrypoint.ts maps it to 0 and restart: on-failure does not loop.
+    process.exitCode = startupExitCode(error);
   }
 }
 
@@ -110,12 +112,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
   // startup failure is only an unhandled rejection — no structured log, and
   // exit code 0 under --unhandled-rejections=warn.
   main().catch((error: unknown) => {
-    defaultLogger.error(
-      { error: errorMessage(error) },
-      error instanceof WorkerBusyError
-        ? 'worker not started: another instance holds the advisory lock'
-        : 'worker failed to start',
-    );
+    defaultLogger.error({ error: errorMessage(error) }, startupFailureMessage(error));
     process.exitCode = startupExitCode(error);
   });
 }

@@ -35,3 +35,10 @@ export class WorkerBusyError extends Error {
 export function startupExitCode(error: unknown): number {
   return error instanceof WorkerBusyError ? WORKER_BUSY_EXIT_CODE : 1;
 }
+
+/** The startup failure log line, shared by the entry's inner and outer catches. */
+export function startupFailureMessage(error: unknown): string {
+  return error instanceof WorkerBusyError
+    ? 'worker not started: another instance holds the advisory lock'
+    : 'worker failed to start';
+}
