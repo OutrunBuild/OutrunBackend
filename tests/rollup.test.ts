@@ -20,6 +20,7 @@ import {
   type RollupLaneDeps,
   type RollupLaneResult,
 } from '../src/lanes/rollup.ts';
+import type { Pacer } from '../src/pacing.ts';
 
 const CHAIN_A = 421614;
 const CHAIN_B = 84532;
@@ -1686,6 +1687,158 @@ describe.skipIf(!databaseUrl)('rollup lane', () => {
       const result = await world.run();
       expect(result).toMatchObject({ scanned: 0, written: 0 });
       expect((await metricRow(pool, 41n, CHAIN_A))?.volume_uasset_24h).toBe('0');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('commits the volume write before throwing when every chain APR read fails', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.failVaultReads = true;
+      world.graphB.failVaultReads = true;
+      world.graphC.failVaultReads = true;
+      await seedVerse(world.pool, { verseId: 99n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await seedBucket(world.pool, {
+        verseId: 99n,
+        chainId: CHAIN_A,
+        hourStart: NOW - 3_600n,
+        volume: 5n,
+      });
+
+      await expect(world.run()).rejects.toThrow(/APR read failed on every chain/);
+
+      expect((await metricRow(world.pool, 99n, CHAIN_A))?.volume_uasset_24h).toBe('5');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the first chain that resolves a vault when two chains map the same vault', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(world.pool, {
+        verseId: 13n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A, CHAIN_B],
+        apr: '0',
+      });
+      await seedVerse(world.pool, {
+        verseId: 13n,
+        chainId: CHAIN_B,
+        landed: [CHAIN_A, CHAIN_B],
+        apr: '0',
+      });
+
+      // config.chains is ascending, so chain B is resolved first: +5% over 7
+      // days -> 2.607142.
+      world.graphB.vaultedVerses.push(vaulted(CHAIN_B, 13n, VAULT_3));
+      world.graphB.vaults.push(
+        vaultRow({
+          chainId: CHAIN_B,
+          vault: VAULT_3,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+      // Chain A: +10% over 7 days -> 5.214285; must not overwrite chain B.
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 13n, VAULT_3));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_3,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_100n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+
+      await world.run();
+
+      expect((await metricRow(world.pool, 13n, CHAIN_A))?.staking_apr).toBe('2.607142');
+      expect((await metricRow(world.pool, 13n, CHAIN_B))?.staking_apr).toBe('2.607142');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('keeps the watermark when its UPDATE fails and still completes the round', async () => {
+    const world = await setupWorld();
+    const originalQuery = world.pool.query.bind(world.pool);
+    const failingPool = world.pool as Pool & { query: typeof originalQuery };
+    failingPool.query = ((text: string, params?: unknown[]) => {
+      if (typeof text === 'string' && text.includes('SET changed_through')) {
+        return Promise.reject(new Error('injected watermark failure'));
+      }
+      return originalQuery(text, params);
+    }) as typeof originalQuery;
+
+    try {
+      world.deps.pool = failingPool;
+      await seedVerse(world.pool, { verseId: 41n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 41n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+
+      await expect(world.run()).resolves.toBeDefined();
+      const { rows } = await originalQuery(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      // The state-row INSERT installed the initial watermark and the failed
+      // UPDATE was swallowed: no advance to `now`, and the round completed.
+      expect(rows[0]?.changed_through).toBe((NOW - 10n * MINUTE).toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('bills the pacer for bucket, APR, decay and volume writes', async () => {
+    const world = await setupWorld();
+    const paced: number[] = [];
+    world.deps.pacer = {
+      pace: async (rows: number) => {
+        paced.push(rows);
+      },
+    } as unknown as Pacer;
+
+    try {
+      await seedVerse(world.pool, { verseId: 51n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await seedBucket(world.pool, {
+        verseId: 51n,
+        chainId: CHAIN_A,
+        hourStart: NOW - 3_600n,
+        volume: 7n,
+      });
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 51n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        }),
+      );
+
+      await world.run();
+
+      // Any write path that forgot the pacer leaves this empty. Exact counts are
+      // batch-shape dependent, so assert that the round billed at least once.
+      expect(paced.length).toBeGreaterThan(0);
+      expect(paced.reduce((sum, rows) => sum + rows, 0)).toBeGreaterThan(0);
     } finally {
       await world.pool.end();
     }

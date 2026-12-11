@@ -3,6 +3,7 @@ import type { Logger } from 'pino';
 
 import type { Config } from '../../config.ts';
 import type { HourBucket } from '../../ingest/hour-buckets.ts';
+import type { Pacer } from '../../pacing.ts';
 
 export type RollupHourBucket = HourBucket;
 
@@ -83,6 +84,8 @@ export type RollupLaneDeps = {
   sweepIntervalSeconds?: bigint;
   /** Rows per decay UPDATE batch; defaults to DECAY_BATCH_ROWS. */
   decayBatchRows?: number;
+  /** Test seam: a fake pacer; production creates the shared limiter. */
+  pacer?: Pacer;
   /**
    * The worker's shutdown signal. Once it aborts the round leaves at its next
    * loop boundary, before writing anything more; absent for callers that are
@@ -117,6 +120,18 @@ export type RollupLaneResult = {
 
 export type CandidateRow = { verse_id: string };
 export type VolumeSumRow = { verse_id: string; volume: string | null };
+
+/** Shared state of one rollup round; the Sets and the array mutate by reference. */
+export type RollupRoundContext = {
+  deps: RollupLaneDeps;
+  log: Logger;
+  now: bigint;
+  pacer: Pacer;
+  resolvedApr: Set<string>;
+  aprTouched: Set<string>;
+  writtenVerses: Set<string>;
+  decayExcludedChains: number[];
+};
 
 export type AprState = {
   changedThrough: bigint | null;
