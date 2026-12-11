@@ -12,6 +12,16 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text-summary', 'json-summary', 'html'],
       include: ['src/**/*.ts'],
+      thresholds: {
+        lines: 88.44,
+        functions: 88.65,
+        branches: 78.27,
+        statements: 86.11,
+        'src/metrics/derive.ts': {
+          lines: 95,
+          functions: 95,
+        },
+      },
     },
   },
 });
