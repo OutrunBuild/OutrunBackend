@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 
-import { TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID } from '../../health.ts';
+import { TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID } from '../../health/records.ts';
 import { queryWithRetry as query } from '../../db.ts';
 import { beatHeartbeat } from '../../ingest/watermark.ts';
 import { errorMessageOf } from '../../redact.ts';

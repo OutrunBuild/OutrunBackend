@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 
 import { queryWithRetry as query } from '../../db.ts';
-import { RECONCILE_LANE_ID } from '../../health.ts';
+import { RECONCILE_LANE_ID } from '../../health/records.ts';
 import { errorMessageOf } from '../../redact.ts';
 
 import { RECONCILE_START_ID } from './constants.ts';

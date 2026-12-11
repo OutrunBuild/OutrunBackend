@@ -38,7 +38,7 @@
 import type { Logger } from 'pino';
 
 import { queryLong } from '../../db.ts';
-import { RECONCILE_LANE_ID } from '../../health.ts';
+import { RECONCILE_LANE_ID } from '../../health/records.ts';
 import { beatHeartbeat } from '../../ingest/watermark.ts';
 import { logger as defaultLogger } from '../../logger.ts';
 import { createRaiseAssetResolver, type RaiseAssetResolver } from '../../metrics/treasury-assets.ts';

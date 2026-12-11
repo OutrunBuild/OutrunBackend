@@ -20,4 +20,4 @@ export type {
   ReconcileMismatch,
   ReconcileResult,
 } from './reconcile/types.ts';
-export { RECONCILE_LANE_ID } from '../health.ts';
+export { RECONCILE_LANE_ID } from '../health/records.ts';

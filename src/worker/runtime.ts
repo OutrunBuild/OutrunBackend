@@ -32,7 +32,7 @@ import {
   treasuryEventFeedError,
   WORKER_HEARTBEAT_ID,
   WORKER_START_ID,
-} from '../health.ts';
+} from '../health/records.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
 import { openBackfillGateIfReady } from '../ingest/gate.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';

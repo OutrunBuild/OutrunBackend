@@ -18,7 +18,7 @@
 // USD math is BigInt end to end; no value passes through Number.
 import type { Address } from 'viem';
 
-import { recordTreasurySummary } from '../../health.ts';
+import { recordTreasurySummary } from '../../health/records.ts';
 import {
   queryLongWithRetry as queryLongOnce,
   queryWithRetry as query,
