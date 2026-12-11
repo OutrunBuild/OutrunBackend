@@ -467,13 +467,15 @@ information only and do not flip `ok`.
 
 `pnpm check` is the local gate: `pnpm typecheck` (`tsc --noEmit`), `pnpm lint`
 (`biome check .`), then `pnpm test` (`vitest run`). `pnpm coverage` runs
-`vitest run --coverage` (v8, text-summary/json-summary/html) without an
-enforced threshold. CI (`.github/workflows/ci.yml`) provisions Postgres 16,
-sets `DATABASE_URL_TEST` to a TCP URL, runs typecheck, lint, and coverage, and
-uploads the coverage report; a second job builds the Docker image and renders
-the compose configuration. A lefthook pre-commit hook runs
-`biome check --write` on staged `.ts`/`.js`/`.json` files (`pnpm hooks`
-installs it).
+`vitest run --coverage` (v8, text-summary/json-summary/html) and enforces the
+`vitest.config.ts` thresholds: lines 88.44, functions 88.65, branches 78.27,
+statements 86.11, plus lines/functions 95 for `src/metrics/derive.ts`; a result
+below any threshold fails the run. CI (`.github/workflows/ci.yml`) provisions
+Postgres 16, sets `DATABASE_URL_TEST` to a TCP URL, runs typecheck, lint, and
+coverage (thresholds enforced), and uploads the coverage report; a second job
+builds the Docker image and renders the compose configuration. A lefthook
+pre-commit hook runs `biome check --write` on staged `.ts`/`.js`/`.json` files
+(`pnpm hooks` installs it).
 
 Database suites use `DATABASE_URL_TEST`; `tests/setup.ts` defaults it to the
 unix-socket URL `postgres:///outrun_test?host=/var/run/postgresql` when unset,

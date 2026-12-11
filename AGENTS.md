@@ -45,14 +45,14 @@ pnpm dev                      # node --watch src/worker.ts
 | 类型检查 | `pnpm typecheck`（`tsc --noEmit`） |
 | Lint/格式检查 | `pnpm lint`（`biome check .`） |
 | 应用 lint/格式修复 | `pnpm lint:fix`（`biome check --write .`） |
-| 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`，无强制阈值） |
+| 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`；阈值 lines 88.44 / functions 88.65 / branches 78.27 / statements 86.11，`src/metrics/derive.ts` lines/functions 95；低于阈值即失败） |
 | 安装 pre-commit hook | `pnpm hooks`（lefthook，暂存文件跑 Biome） |
 | 应用迁移 | `pnpm migrate` |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
 | 合成种子 | `pnpm seed --synthetic=<rows>`（必填；默认只允许本地库，远端需 `--allow-remote` 或 `SEED_ALLOW_REMOTE=1`） |
 
-- 本仓没有 `pnpm gates`、skill 路由。本地闸门是 `pnpm check`；CI（`.github/workflows/ci.yml`）另跑 `pnpm coverage`、Docker 镜像构建与 `docker compose ... config` 校验，并上传覆盖率产物。
+- 本仓没有 `pnpm gates`、skill 路由。本地闸门是 `pnpm check`；CI（`.github/workflows/ci.yml`）另跑 `pnpm coverage`（`vitest.config.ts` 的阈值强制，低于任一阈值即失败）、Docker 镜像构建与 `docker compose ... config` 校验，并上传覆盖率产物。
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
 - 测试按域放在 `tests/`（`tests/price/`、`tests/structure/`、`tests/worker/`、`tests/reconcile/`、`tests/treasury/`、`tests/rollup/`、`tests/properties/`），跨域套件在顶层（如 `tests/derive.test.ts`、`tests/recompute.test.ts`、`tests/migrations.test.ts`）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
 - 所有 runtime 脚本通过 `--env-file-if-exists=.env` 读 `.env`，没有 dotenv 依赖。

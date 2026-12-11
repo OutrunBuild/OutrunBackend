@@ -15,6 +15,10 @@ docker compose -f docker-compose.yml -f compose.prod.yml <command>
 
 `compose.prod.yml` carries the validated 4 vCPU / 8 GB Postgres settings.
 
+## Branch protection
+
+Repository branch protection must require the CI `check` job before merging.
+
 ## First deploy
 
 1. `cp .env.example .env`; set `DATABASE_URL` for host-run commands

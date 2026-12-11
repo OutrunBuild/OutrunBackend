@@ -62,7 +62,7 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm check`     | `pnpm typecheck && pnpm lint && pnpm test`                      | Local gate. |
 | `pnpm test`      | `vitest run`                                                    | Unit and DB tests. |
 | `pnpm test:watch`| `vitest`                                                        | Watch mode. |
-| `pnpm coverage`  | `vitest run --coverage`                                         | Coverage report (v8). |
+| `pnpm coverage`  | `vitest run --coverage`                                         | Coverage report (v8); thresholds enforced. |
 | `pnpm typecheck` | `tsc --noEmit`                                                  | Type check. |
 | `pnpm lint`      | `biome check .`                                                 | Lint and format check. |
 | `pnpm lint:fix`  | `biome check --write .`                                         | Apply lint/format fixes. |
@@ -94,12 +94,14 @@ manifest rules are in `docs/spec.md#7-configuration`.
 The target box (4 vCPU / 8 GB) uses the override validated by `bench/`:
 
 ```bash
+# existing install (Postgres and worker already running): recreate the stack
 docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait
 ```
 
-`compose.prod.yml` carries the validated Postgres settings and the worker
-service; stock `docker-compose.yml` stays the local default. The worker
-publishes recompute on host loopback only (`127.0.0.1:4176:4176`) and holds the
-Postgres advisory lock, so exactly one instance may run. Follow
-`docs/runbook.md` for first deploy, upgrades, rollback, token rotation, backup
-and restore, and the exit-78 duplicate-worker procedure.
+A fresh host must start Postgres and apply migrations before the worker; follow
+the first-deploy steps in `docs/runbook.md`. `compose.prod.yml` carries the
+validated Postgres settings and the worker service; stock `docker-compose.yml`
+stays the local default. The worker publishes recompute on host loopback only
+(`127.0.0.1:4176:4176`) and holds the Postgres advisory lock, so exactly one
+instance may run. Follow `docs/runbook.md` for first deploy, upgrades, rollback,
+token rotation, backup and restore, and the exit-78 duplicate-worker procedure.

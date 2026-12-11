@@ -120,7 +120,7 @@ export type TreasuryLaneDeps = {
   logger?: Logger;
 };
 
-/** Resolved constant settings of one lane instance, shared by the extracted methods. */
+/** Resolved constant settings of one lane instance, shared by the lane's methods. */
 export type TreasuryLaneConfig = {
   log: Logger;
   thresholdBps: number;
