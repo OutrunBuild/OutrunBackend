@@ -24,22 +24,14 @@ import { Client, type Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import { DB_CONNECTION_TIMEOUT_MS, readDatabaseNowPrecise } from '../db.ts';
-import {
-  PRICE_LANE_ID,
-  ROLLUP_LANE_ID,
-  STRUCTURE_LANE_ID,
-  recordIndexerReadiness,
-  treasuryEventFeedError,
-  WORKER_HEARTBEAT_ID,
-  WORKER_START_ID,
-} from '../health/records.ts';
+import { treasuryEventFeedError, WORKER_START_ID } from '../health/records.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
 import { openBackfillGateIfReady } from '../ingest/gate.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { runPriceLane } from '../lanes/price.ts';
 import { RECONCILE_LANE_MS } from '../lanes/reconcile.ts';
 import { createRollupGraphReader, runRollupLane } from '../lanes/rollup.ts';
-import { probeIndexerReadiness, runStructureLane } from '../lanes/structure.ts';
+import { runStructureLane } from '../lanes/structure.ts';
 import {
   createTreasuryLane,
   type TreasuryLane,
@@ -51,7 +43,7 @@ import {
   type TreasuryAsset,
 } from '../metrics/treasury-assets.ts';
 import { createSharedWritePacer } from '../pacing.ts';
-import { createRecomputeServer, RECOMPUTE_PORT, type RecomputeServer } from '../recompute.ts';
+import { createRecomputeServer, RECOMPUTE_PORT } from '../recompute.ts';
 
 import {
   ADVISORY_LOCK_KEY,
@@ -68,13 +60,20 @@ import {
 } from './constants.ts';
 import { WorkerBusyError } from './lifecycle.ts';
 import {
+  beat,
+  beatLane,
+  checkReadiness,
   emptyLaneStatuses,
   errorMessage,
+  persistReadiness,
+  probeLock,
   reconcileOutcome,
+  releaseLock,
+  status,
   unreadyChains,
-  workerFreshness,
+  type WorkerRuntime,
 } from './status.ts';
-import type { LaneName, LaneSpec, LaneStatus, Worker, WorkerDeps, WorkerStatus } from './types.ts';
+import type { LaneSpec, Worker, WorkerDeps, WorkerStatus } from './types.ts';
 
 /**
  * Half the lane period: the dirty drain may use at most this much of a round.
@@ -85,14 +84,6 @@ import type { LaneName, LaneSpec, LaneStatus, Worker, WorkerDeps, WorkerStatus }
 function dirtyDrainBudgetMs(periodMs: number): number {
   return Math.floor(periodMs / 2);
 }
-
-/** Lanes that persist the generic per-round heartbeat. Treasury and
- *  reconcile write their own richer notes from their lane implementations. */
-const LANE_HEARTBEAT_IDS: Partial<Record<LaneName, string>> = {
-  structure: STRUCTURE_LANE_ID,
-  price: PRICE_LANE_ID,
-  rollup: ROLLUP_LANE_ID,
-};
 
 /**
  * dirty(treasury) drain: first-sight, settlement, governance-event
@@ -184,112 +175,35 @@ async function drainTreasuryDirty(
 }
 
 export function startWorker(deps: WorkerDeps): Worker {
-  const log = deps.logger ?? defaultLogger;
-  const lanes = emptyLaneStatuses();
-  const timers = new Set<NodeJS.Timeout>();
-  const inFlight = new Map<LaneName, Promise<void>>();
-  // Cooperative shutdown: stop() aborts this first, so an in-flight lane round
-  // unwinds at its next checkpoint instead of running to the end of the round.
-  const shutdown = new AbortController();
-
-  let started = false;
-  let lanesRunning = false;
-  let lockClient: Client | null = null;
-  let recomputeServer: RecomputeServer | null = null;
-  let recomputePort: number | null = null;
-  let indexerNotReady: { chainId: number | null; reason: string } | null = null;
-  let readinessAttempt = 0;
-  let lockLost = false;
-  let stopPromise: Promise<void> | null = null;
-  let processStartedAtMs: number | null = null;
-  /** Populated before the first beat so the note carries lane freshness. */
-  let laneSpecs: LaneSpec[] = [];
-
-  function status(): WorkerStatus {
-    return {
-      started,
-      indexerReady: indexerNotReady === null && started,
-      indexerNotReady,
-      recomputePort,
-      lanes: {
-        structure: { ...lanes.structure },
-        price: { ...lanes.price },
-        rollup: { ...lanes.rollup },
-        treasury: { ...lanes.treasury },
-        reconcile: { ...lanes.reconcile },
-      },
-    };
-  }
-
-  async function checkReadiness(): Promise<{
-    ready: boolean;
-    chainId: number | null;
-    reason: string | null;
-  }> {
-    for (const chainId of deps.config.chains) {
-      const endpoint = deps.config.subgraphUrls[chainId];
-      if (endpoint === undefined) {
-        return { ready: false, chainId, reason: 'no subgraph endpoint configured' };
-      }
-      // Deliberately no shutdown signal: start() is not covered by stop(), and
-      // a probe cut short by one would turn a shutdown during startup into a
-      // failed start.
-      const reason = await probeIndexerReadiness(endpoint, deps.config.graphRequestTimeoutMs);
-      if (reason !== null) return { ready: false, chainId, reason };
-    }
-    return { ready: true, chainId: null, reason: null };
-  }
-
-  async function persistReadiness(state: {
-    ready: boolean;
-    chainId: number | null;
-    reason: string | null;
-  }): Promise<void> {
-    try {
-      await recordIndexerReadiness(deps.pool, {
-        ready: state.ready,
-        reason: state.reason,
-        chainId: state.chainId,
-      });
-    } catch (error) {
-      // The readiness record is the only write allowed while not ready; if it
-      // fails the worker still refuses to write metrics and health shows an
-      // unknown indexer state.
-      log.error({ error: errorMessage(error) }, 'could not record indexer readiness');
-    }
-  }
-
-  /**
-   * Persist the generic lanes' per-round heartbeat. The worker
-   * beat proves the process is alive; this row is what health uses to tell a
-   * failed or skipped lane from a healthy one. A heartbeat failure must not
-   * fail the round (the data write already happened), so it is logged only.
-   */
-  async function beatLane(spec: LaneSpec, lane: LaneStatus): Promise<void> {
-    const id = LANE_HEARTBEAT_IDS[spec.name];
-    if (id === undefined) return;
-    try {
-      await beatHeartbeat(deps.pool, {
-        id,
-        note: JSON.stringify({
-          intervalMs: spec.intervalMs,
-          runs: lane.runs,
-          skipped: lane.skipped,
-          lastError: lane.lastError,
-          lastStartedAt: lane.lastStartedAt,
-          lastFinishedAt: lane.lastFinishedAt,
-        }),
-      });
-    } catch (error) {
-      log.error({ lane: spec.name, error: errorMessage(error) }, 'lane heartbeat write failed');
-    }
-  }
+  const runtime: WorkerRuntime = {
+    deps,
+    log: deps.logger ?? defaultLogger,
+    lanes: emptyLaneStatuses(),
+    timers: new Set(),
+    // lane name -> its in-flight round
+    inFlight: new Map(),
+    // Cooperative shutdown: stop() aborts this first, so an in-flight lane round
+    // unwinds at its next checkpoint instead of running to the end of the round.
+    shutdown: new AbortController(),
+    started: false,
+    lanesRunning: false,
+    lockClient: null,
+    recomputeServer: null,
+    recomputePort: null,
+    indexerNotReady: null,
+    readinessAttempt: 0,
+    lockLost: false,
+    stopPromise: null,
+    processStartedAtMs: null,
+    // Populated before the first beat so the note carries lane freshness.
+    laneSpecs: [],
+  };
 
   function tick(spec: LaneSpec): void {
-    const lane = lanes[spec.name];
+    const lane = runtime.lanes[spec.name];
     if (lane.running) {
       lane.skipped += 1;
-      log.warn({ lane: spec.name }, 'lane tick skipped: previous round still running');
+      runtime.log.warn({ lane: spec.name }, 'lane tick skipped: previous round still running');
       return;
     }
     lane.running = true;
@@ -297,7 +211,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     lane.lastStartedAt = new Date().toISOString();
     const round = (async () => {
       try {
-        const result = await spec.run(shutdown.signal);
+        const result = await spec.run(runtime.shutdown.signal);
         const notReady = unreadyChains(result);
         if (notReady !== null) {
           // A round that had to skip an unready chain is not a clean round, even
@@ -310,63 +224,63 @@ export function startWorker(deps: WorkerDeps): Worker {
           // itself (its skipped rounds must preserve the previous partial flag).
           lane.lastError = null;
         }
-        log.info({ lane: spec.name, result }, 'lane round finished');
+        runtime.log.info({ lane: spec.name, result }, 'lane round finished');
       } catch (error) {
-        if (error === shutdown.signal.reason) {
+        if (error === runtime.shutdown.signal.reason) {
           // The round left at a checkpoint because the worker is stopping. That
           // is not a lane failure: lastError feeds health, which would report
           // the lane failed until its next clean round.
-          log.info({ lane: spec.name }, 'lane round aborted by shutdown');
+          runtime.log.info({ lane: spec.name }, 'lane round aborted by shutdown');
         } else {
           lane.lastError = errorMessage(error);
-          log.error({ lane: spec.name, error: lane.lastError }, 'lane round failed');
+          runtime.log.error({ lane: spec.name, error: lane.lastError }, 'lane round failed');
         }
       } finally {
         lane.lastFinishedAt = new Date().toISOString();
         // Keep `running` true until the heartbeat lands: a tick that fires
         // during this write is a skip, never a second overlapping round.
-        await beatLane(spec, lane);
+        await beatLane(runtime, spec, lane);
         lane.running = false;
-        inFlight.delete(spec.name);
+        runtime.inFlight.delete(spec.name);
       }
     })();
-    inFlight.set(spec.name, round);
+    runtime.inFlight.set(spec.name, round);
   }
 
   function buildLaneSpecs(whitelist: Record<number, readonly TreasuryAsset[]>): LaneSpec[] {
-    const rollupReader = createRollupGraphReader(deps.config);
-    const treasuryIntervalMs = deps.intervals?.treasury ?? TREASURY_LANE_MS;
-    const structureIntervalMs = deps.intervals?.structure ?? STRUCTURE_LANE_MS;
-    const priceIntervalMs = deps.intervals?.price ?? deps.config.priceLaneMs;
+    const rollupReader = createRollupGraphReader(runtime.deps.config);
+    const treasuryIntervalMs = runtime.deps.intervals?.treasury ?? TREASURY_LANE_MS;
+    const structureIntervalMs = runtime.deps.intervals?.structure ?? STRUCTURE_LANE_MS;
+    const priceIntervalMs = runtime.deps.intervals?.price ?? runtime.deps.config.priceLaneMs;
     const treasuryLane = createTreasuryLane({
-      pool: deps.pool,
+      pool: runtime.deps.pool,
       whitelist,
-      balances: deps.treasury.balances,
-      governors: deps.treasury.governors,
-      prices: deps.treasury.prices,
+      balances: runtime.deps.treasury.balances,
+      governors: runtime.deps.treasury.governors,
+      prices: runtime.deps.treasury.prices,
       // The event feed is the only path that re-reads a snapshot already
       // written; without it the lane is first-sight + reconcile only.
-      ...(deps.treasury.events === undefined
+      ...(runtime.deps.treasury.events === undefined
         ? {}
         : {
             events: {
-              reader: deps.treasury.events,
-              chains: deps.config.chains,
+              reader: runtime.deps.treasury.events,
+              chains: runtime.deps.config.chains,
             },
           }),
-      dirty: deps.structure.dirty,
-      thresholdBps: deps.config.treasuryRevalueThresholdBps,
-      targetCycleSeconds: deps.config.treasuryTargetCycleSeconds,
+      dirty: runtime.deps.structure.dirty,
+      thresholdBps: runtime.deps.config.treasuryRevalueThresholdBps,
+      targetCycleSeconds: runtime.deps.config.treasuryTargetCycleSeconds,
       // The adaptive interval is reported against the interval this worker
       // actually schedules, not the lane's built-in 20-minute fallback.
       intervalMs: treasuryIntervalMs,
       // Health reports the age of the price snapshot each pass valued with.
-      priceSnapshotAgeSeconds: () => deps.usdSnapshot?.ageSeconds() ?? null,
+      priceSnapshotAgeSeconds: () => runtime.deps.usdSnapshot?.ageSeconds() ?? null,
       // The lane outlives one round, and the shutdown signal lives as long as
       // the worker, so both of its passes can leave at their next boundary.
-      signal: shutdown.signal,
-      pacer: createSharedWritePacer(deps.config.writeRate),
-      logger: log,
+      signal: runtime.shutdown.signal,
+      pacer: createSharedWritePacer(runtime.deps.config.writeRate),
+      logger: runtime.log,
     });
 
     const specs: LaneSpec[] = [
@@ -375,14 +289,14 @@ export function startWorker(deps: WorkerDeps): Worker {
         intervalMs: structureIntervalMs,
         run: (signal) =>
           runStructureLane({
-            pool: deps.pool,
-            config: deps.config,
-            chains: deps.config.chains,
-            reader: deps.structure.reader,
-            watermark: deps.structure.watermark,
-            dirty: deps.structure.dirty,
-            ports: deps.structure.ports,
-            logger: log,
+            pool: runtime.deps.pool,
+            config: runtime.deps.config,
+            chains: runtime.deps.config.chains,
+            reader: runtime.deps.structure.reader,
+            watermark: runtime.deps.structure.watermark,
+            dirty: runtime.deps.structure.dirty,
+            ports: runtime.deps.structure.ports,
+            logger: runtime.log,
             drainBudgetMs: dirtyDrainBudgetMs(structureIntervalMs),
             signal,
           }),
@@ -394,13 +308,13 @@ export function startWorker(deps: WorkerDeps): Worker {
           // Refresh the cached feed snapshot first: the treasury pass consumes
           // this cache and must not issue feed RPC of its own. A failed read
           // keeps the previous snapshot (the reader logs it).
-          await deps.usdSnapshot?.read();
+          await runtime.deps.usdSnapshot?.read();
           return runPriceLane({
-            pool: deps.pool,
-            config: deps.config,
-            reader: deps.priceReader,
-            dirty: deps.structure.dirty,
-            logger: log,
+            pool: runtime.deps.pool,
+            config: runtime.deps.config,
+            reader: runtime.deps.priceReader,
+            dirty: runtime.deps.structure.dirty,
+            logger: runtime.log,
             drainBudgetMs: dirtyDrainBudgetMs(priceIntervalMs),
             signal,
           });
@@ -408,13 +322,13 @@ export function startWorker(deps: WorkerDeps): Worker {
       },
       {
         name: 'rollup',
-        intervalMs: deps.intervals?.rollup ?? ROLLUP_LANE_MS,
+        intervalMs: runtime.deps.intervals?.rollup ?? ROLLUP_LANE_MS,
         run: (signal) =>
           runRollupLane({
-            pool: deps.pool,
-            config: deps.config,
+            pool: runtime.deps.pool,
+            config: runtime.deps.config,
             reader: rollupReader,
-            logger: log,
+            logger: runtime.log,
             signal,
           }),
       },
@@ -434,18 +348,18 @@ export function startWorker(deps: WorkerDeps): Worker {
           // revalue the stored snapshots, then drain the dirty re-reads.
           const events = await treasuryLane.pollEvents();
           if (events.errorChains.length > 0) {
-            lanes.treasury.lastError = treasuryEventFeedError(events.errorChains);
+            runtime.lanes.treasury.lastError = treasuryEventFeedError(events.errorChains);
           } else {
-            lanes.treasury.lastError = null;
+            runtime.lanes.treasury.lastError = null;
           }
           signal.throwIfAborted();
           const result = await treasuryLane.refreshValuation();
           signal.throwIfAborted();
           const retries = await drainTreasuryDirty(
-            deps.pool,
+            runtime.deps.pool,
             treasuryLane,
-            deps.structure.dirty,
-            log,
+            runtime.deps.structure.dirty,
+            runtime.log,
             dirtyDrainBudgetMs(treasuryIntervalMs),
             signal,
           );
@@ -454,13 +368,16 @@ export function startWorker(deps: WorkerDeps): Worker {
           // evaluating it. Re-derive every tick so a closed gate cannot outlive
           // the facts; a failure is reported, never thrown, so the completed
           // valuation and drain tally survive.
-          for (const chainId of deps.config.chains) {
+          for (const chainId of runtime.deps.config.chains) {
             try {
-              if ((await openBackfillGateIfReady(deps.pool, chainId)) === 'opened') {
-                log.info({ chainId }, 'backfill gate opened');
+              if ((await openBackfillGateIfReady(runtime.deps.pool, chainId)) === 'opened') {
+                runtime.log.info({ chainId }, 'backfill gate opened');
               }
             } catch (error) {
-              log.warn({ chainId, error: errorMessage(error) }, 'backfill gate evaluation failed');
+              runtime.log.warn(
+                { chainId, error: errorMessage(error) },
+                'backfill gate evaluation failed',
+              );
             }
           }
           // The lane persists its own note (unpriced tally, cursor, pacing);
@@ -477,11 +394,11 @@ export function startWorker(deps: WorkerDeps): Worker {
     ];
     // The daily reconcile lane is mounted when the caller supplies runReconcile
     // (main() does); no reconcile logic lives in this file.
-    if (deps.reconcile !== undefined) {
-      const reconcile = deps.reconcile;
+    if (runtime.deps.reconcile !== undefined) {
+      const reconcile = runtime.deps.reconcile;
       specs.push({
         name: 'reconcile',
-        intervalMs: deps.intervals?.reconcile ?? RECONCILE_LANE_MS,
+        intervalMs: runtime.deps.intervals?.reconcile ?? RECONCILE_LANE_MS,
         managesOwnError: true,
         run: async (signal) => {
           const result = await reconcile(signal);
@@ -489,7 +406,7 @@ export function startWorker(deps: WorkerDeps): Worker {
           // A skipped round must not erase the previous round's partial flag:
           // the last real run is still the one ops must act on.
           if (!outcome.skipped) {
-            lanes.reconcile.lastError = outcome.partial
+            runtime.lanes.reconcile.lastError = outcome.partial
               ? `reconcile partial: ${outcome.errors} error(s)`
               : null;
           }
@@ -500,35 +417,22 @@ export function startWorker(deps: WorkerDeps): Worker {
     return specs;
   }
 
-  function beat(): void {
-    const freshness = workerFreshness(lanes, laneSpecs, processStartedAtMs);
-    const laneErrors = Object.fromEntries(
-      laneSpecs.map((spec) => [spec.name, lanes[spec.name]?.lastError ?? null]),
-    );
-    beatHeartbeat(deps.pool, {
-      id: WORKER_HEARTBEAT_ID,
-      note: JSON.stringify({ ...freshness, lanes: laneErrors }),
-    }).catch((error: unknown) => {
-      log.error({ error: errorMessage(error) }, 'heartbeat write failed');
-    });
-  }
-
   async function startReadyLanes(): Promise<void> {
-    if (lanesRunning) return;
-    if (recomputeServer === null && deps.recomputePort !== false) {
+    if (runtime.lanesRunning) return;
+    if (runtime.recomputeServer === null && runtime.deps.recomputePort !== false) {
       const server = createRecomputeServer({
-        config: deps.config,
-        pool: deps.pool,
-        structure: deps.structure,
-        priceReader: deps.priceReader,
-        logger: log,
+        config: runtime.deps.config,
+        pool: runtime.deps.pool,
+        structure: runtime.deps.structure,
+        priceReader: runtime.deps.priceReader,
+        logger: runtime.log,
       });
-      recomputePort = await server.start(
-        deps.recomputePort ?? RECOMPUTE_PORT,
-        deps.config.recomputeHost,
+      runtime.recomputePort = await server.start(
+        runtime.deps.recomputePort ?? RECOMPUTE_PORT,
+        runtime.deps.config.recomputeHost,
       );
-      recomputeServer = server;
-      log.info({ port: recomputePort }, 'recompute endpoint listening');
+      runtime.recomputeServer = server;
+      runtime.log.info({ port: runtime.recomputePort }, 'recompute endpoint listening');
     }
 
     // Prime the USD snapshot before any lane tick. Ticks start concurrently and
@@ -536,76 +440,58 @@ export function startWorker(deps: WorkerDeps): Worker {
     // first pass against the empty snapshot and leave native assets unpriced
     // until the next 20-minute round. The reader never throws, but an injected
     // one may: a failed prime must not block startup.
-    if (deps.usdSnapshot !== undefined) {
+    if (runtime.deps.usdSnapshot !== undefined) {
       try {
-        await deps.usdSnapshot.read();
+        await runtime.deps.usdSnapshot.read();
       } catch (error) {
-        log.warn(
+        runtime.log.warn(
           { error: errorMessage(error) },
           'usd snapshot prime failed; lanes start with the previous snapshot',
         );
       }
     }
 
-    const specs = buildLaneSpecs(treasuryWhitelist(deps.config));
-    laneSpecs = specs;
-    lanesRunning = true;
-    beat();
-    timers.add(setInterval(beat, deps.heartbeatMs ?? HEARTBEAT_MS));
+    const specs = buildLaneSpecs(treasuryWhitelist(runtime.deps.config));
+    runtime.laneSpecs = specs;
+    runtime.lanesRunning = true;
+    beat(runtime);
+    runtime.timers.add(setInterval(() => beat(runtime), runtime.deps.heartbeatMs ?? HEARTBEAT_MS));
     for (const spec of specs) {
-      timers.add(setInterval(() => tick(spec), spec.intervalMs));
+      runtime.timers.add(setInterval(() => tick(spec), spec.intervalMs));
       tick(spec);
     }
   }
 
   function scheduleReadinessRetry(): void {
-    const base = deps.readinessRetryMs ?? READINESS_RETRY_MS;
-    const delay = Math.min(READINESS_RETRY_MAX_MS, base * 2 ** readinessAttempt);
-    readinessAttempt += 1;
+    const base = runtime.deps.readinessRetryMs ?? READINESS_RETRY_MS;
+    const delay = Math.min(READINESS_RETRY_MAX_MS, base * 2 ** runtime.readinessAttempt);
+    runtime.readinessAttempt += 1;
     const timer = setTimeout(() => {
-      timers.delete(timer);
+      runtime.timers.delete(timer);
       void (async () => {
-        if (!started) return;
-        const state = await checkReadiness();
+        if (!runtime.started) return;
+        const state = await checkReadiness(runtime);
         // The probe can take a while (one per chain, each up to the graph
         // deadline); a shutdown may have landed in the meantime. Re-check after
         // the await: a stopped worker must not record readiness, start lanes or
         // schedule another retry — all three would outlive stop().
-        if (!started) return;
-        indexerNotReady = state.ready
+        if (!runtime.started) return;
+        runtime.indexerNotReady = state.ready
           ? null
           : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };
-        await persistReadiness(state);
+        await persistReadiness(runtime, state);
         if (state.ready) {
-          readinessAttempt = 0;
+          runtime.readinessAttempt = 0;
           await startReadyLanes();
         } else {
           scheduleReadinessRetry();
         }
       })().catch((error: unknown) => {
-        log.error({ error: errorMessage(error) }, 'indexer readiness retry failed');
-        if (started) scheduleReadinessRetry();
+        runtime.log.error({ error: errorMessage(error) }, 'indexer readiness retry failed');
+        if (runtime.started) scheduleReadinessRetry();
       });
     }, delay);
-    timers.add(timer);
-  }
-
-  /**
-   * The lock session holds nothing but the lock, so it never writes on its own:
-   * a connection that dies without a FIN (a dropped NAT mapping, a host that
-   * vanished) would report nothing until the server reclaims the session and
-   * another process takes the lock. Asking it for a statement turns that into
-   * the same onLockLost path a server-side disconnect takes; the statement's
-   * client-side deadline is what keeps that answer on the heartbeat's scale,
-   * with TCP keepalive as a second, slower line of defence.
-   */
-  function probeLock(): void {
-    const client = lockClient;
-    if (client === null) return;
-    client.query('SELECT 1').catch((error: unknown) => {
-      if (lockClient !== client) return; // the loss is already handled
-      onLockLost(error instanceof Error ? error : new Error(errorMessage(error)));
-    });
+    runtime.timers.add(timer);
   }
 
   /**
@@ -620,56 +506,43 @@ export function startWorker(deps: WorkerDeps): Worker {
    * event (a server-side disconnect) and from a failed probe alike.
    */
   function onLockLost(error: Error): void {
-    if (lockLost) return; // a dying session can emit more than one error
-    lockLost = true;
-    log.error({ error: errorMessage(error) }, 'advisory lock session lost; stopping the worker');
-    lockClient = null;
+    if (runtime.lockLost) return; // a dying session can emit more than one error
+    runtime.lockLost = true;
+    runtime.log.error(
+      { error: errorMessage(error) },
+      'advisory lock session lost; stopping the worker',
+    );
+    runtime.lockClient = null;
     void stop().catch(() => {});
     // The callback runs inside the lock session's `error` event: one that
     // throws would resurface as the uncaught exception this path exists to end.
     try {
-      deps.onFatal?.(error);
+      runtime.deps.onFatal?.(error);
     } catch (callbackError) {
-      log.error({ error: errorMessage(callbackError) }, 'onFatal callback failed');
-    }
-  }
-
-  async function releaseLock(): Promise<void> {
-    const client = lockClient;
-    lockClient = null;
-    if (client === null) return;
-    try {
-      await client.query('SELECT pg_advisory_unlock($1)', [ADVISORY_LOCK_KEY]);
-    } catch (error) {
-      log.warn({ error: errorMessage(error) }, 'advisory unlock failed; session close releases it');
-    }
-    try {
-      await client.end();
-    } catch (error) {
-      log.warn({ error: errorMessage(error) }, 'advisory lock session close failed');
+      runtime.log.error({ error: errorMessage(callbackError) }, 'onFatal callback failed');
     }
   }
 
   async function start(): Promise<WorkerStatus> {
-    if (started) return status();
+    if (runtime.started) return status(runtime);
 
     const client =
-      deps.createLockClient?.() ??
+      runtime.deps.createLockClient?.() ??
       new Client({
-        connectionString: deps.config.databaseUrl,
+        connectionString: runtime.deps.config.databaseUrl,
         connectionTimeoutMillis: DB_CONNECTION_TIMEOUT_MS,
         keepAlive: true,
         keepAliveInitialDelayMillis: LOCK_KEEPALIVE_DELAY_MS,
         // Bounds the probe (and the lock/unlock statements) independently of the
         // kernel's retransmit schedule; a slow answer is treated as a lost lock.
-        query_timeout: deps.lockProbeTimeoutMs ?? LOCK_PROBE_TIMEOUT_MS,
+        query_timeout: runtime.deps.lockProbeTimeoutMs ?? LOCK_PROBE_TIMEOUT_MS,
       });
     // The lock session sits idle for the worker's whole life, so the only way
     // it reports a lost connection is an `error` event, which Node treats as an
     // uncaught exception when nothing listens. Listen from construction on: a
     // session can die while connecting too, and that only fails start().
     client.on('error', (error: Error) => {
-      if (lockClient === client) onLockLost(error);
+      if (runtime.lockClient === client) onLockLost(error);
     });
     try {
       await client.connect();
@@ -679,9 +552,9 @@ export function startWorker(deps: WorkerDeps): Worker {
     }
     // A stop() that ran while the session was connecting must not be undone by
     // the lock that follows: the worker it stopped would come back to life.
-    if (stopPromise !== null) {
+    if (runtime.stopPromise !== null) {
       await client.end().catch(() => {});
-      return status();
+      return status(runtime);
     }
     const acquired = await client.query<{ locked: boolean }>(
       'SELECT pg_try_advisory_lock($1) AS locked',
@@ -692,40 +565,45 @@ export function startWorker(deps: WorkerDeps): Worker {
       throw new WorkerBusyError();
     }
     // Same window, one statement later: acquiring the lock is itself an await.
-    if (stopPromise !== null) {
+    if (runtime.stopPromise !== null) {
       // Closing the session releases the advisory lock it just took.
       await client.end().catch(() => {});
-      return status();
+      return status(runtime);
     }
-    lockClient = client;
-    started = true;
-    processStartedAtMs = Date.now();
+    runtime.lockClient = client;
+    runtime.started = true;
+    runtime.processStartedAtMs = Date.now();
     // Process-age anchor for health: a lane that never wrote a heartbeat while
     // this process has been up past 2x its cadence is not "not yet run".
-    await beatHeartbeat(deps.pool, { id: WORKER_START_ID }).catch((error: unknown) => {
-      log.warn({ error: errorMessage(error) }, 'worker start marker write failed');
+    await beatHeartbeat(runtime.deps.pool, { id: WORKER_START_ID }).catch((error: unknown) => {
+      runtime.log.warn({ error: errorMessage(error) }, 'worker start marker write failed');
     });
     // Probed from the moment the lock is held, not from the first lane tick:
     // a worker that never becomes ready still must notice losing the lock.
-    timers.add(setInterval(probeLock, deps.lockHeartbeatMs ?? LOCK_HEARTBEAT_MS));
+    runtime.timers.add(
+      setInterval(
+        () => probeLock(runtime, onLockLost),
+        runtime.deps.lockHeartbeatMs ?? LOCK_HEARTBEAT_MS,
+      ),
+    );
 
-    const state = await checkReadiness();
-    indexerNotReady = state.ready
+    const state = await checkReadiness(runtime);
+    runtime.indexerNotReady = state.ready
       ? null
       : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };
-    await persistReadiness(state);
-    if (!started) {
+    await persistReadiness(runtime, state);
+    if (!runtime.started) {
       // stop() raced the self-check; release the lock without starting lanes.
-      await releaseLock();
-      return status();
+      await releaseLock(runtime);
+      return status(runtime);
     }
     if (!state.ready) {
-      log.error(
+      runtime.log.error(
         { chainId: state.chainId, reason: state.reason, indexerNotReady: true },
         'indexer not ready: worker will not write metrics until the probe passes',
       );
       scheduleReadinessRetry();
-      return status();
+      return status(runtime);
     }
 
     try {
@@ -734,31 +612,31 @@ export function startWorker(deps: WorkerDeps): Worker {
       await stop();
       throw error;
     }
-    return status();
+    return status(runtime);
   }
 
   function stop(): Promise<void> {
-    if (stopPromise !== null) return stopPromise;
-    stopPromise = (async () => {
+    if (runtime.stopPromise !== null) return runtime.stopPromise;
+    runtime.stopPromise = (async () => {
       // Abort first: an in-flight round then leaves at its next checkpoint
       // instead of running to the end (a lane round can span its whole
       // period). Each round's own finally still completes before the lock and
       // the pool are released below, so nothing writes after stop() resolves.
-      shutdown.abort();
-      started = false;
-      lanesRunning = false;
-      for (const timer of timers) clearInterval(timer);
-      timers.clear();
-      await Promise.allSettled([...inFlight.values()]);
-      if (recomputeServer !== null) {
-        const server = recomputeServer;
-        recomputeServer = null;
+      runtime.shutdown.abort();
+      runtime.started = false;
+      runtime.lanesRunning = false;
+      for (const timer of runtime.timers) clearInterval(timer);
+      runtime.timers.clear();
+      await Promise.allSettled([...runtime.inFlight.values()]);
+      if (runtime.recomputeServer !== null) {
+        const server = runtime.recomputeServer;
+        runtime.recomputeServer = null;
         try {
           await server.close();
         } catch (error) {
-          log.warn({ error: errorMessage(error) }, 'recompute endpoint close failed');
+          runtime.log.warn({ error: errorMessage(error) }, 'recompute endpoint close failed');
         }
-        recomputePort = null;
+        runtime.recomputePort = null;
       }
       // End the pool before releasing the lock: the advisory lock keeps a
       // second process from writing concurrently, and pg-pool's end() is the
@@ -766,11 +644,11 @@ export function startWorker(deps: WorkerDeps): Worker {
       // only once already-dispatched ones settle. A /recompute run abandoned
       // by its timeout is not waited for by stop(), so without this order its
       // last in-flight statements could commit after the lock is gone.
-      if (deps.closePool === true) await deps.pool.end();
-      await releaseLock();
+      if (runtime.deps.closePool === true) await runtime.deps.pool.end();
+      await releaseLock(runtime);
     })();
-    return stopPromise;
+    return runtime.stopPromise;
   }
 
-  return { start, stop, status };
+  return { start, stop, status: () => status(runtime) };
 }

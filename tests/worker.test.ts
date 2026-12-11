@@ -14,7 +14,7 @@
 import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
-import { pino } from 'pino';
+import { pino, type Logger } from 'pino';
 import { Client, Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -286,6 +286,43 @@ async function waitFor(
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error('condition not reached before the deadline');
+}
+
+type CapturedLog = Record<string, unknown> & { msg: string };
+
+/** Records the worker's log lines so a swallowed failure can be observed. */
+function capturingLogger(level: string): { logger: Logger; logs: CapturedLog[] } {
+  const logs: CapturedLog[] = [];
+  const logger = pino(
+    { level },
+    {
+      write(line: string) {
+        logs.push(JSON.parse(line) as CapturedLog);
+      },
+    },
+  );
+  return { logger, logs };
+}
+
+/**
+ * Wraps the real pool but rejects the service_heartbeat upsert carrying `id`,
+ * so the swallowed heartbeat paths can be exercised. Everything else (lane
+ * reads, dirty, other heartbeat ids) passes through.
+ */
+function poolRejectingHeartbeat(real: Pool, id: string): Pool {
+  return new Proxy(real, {
+    get(target, property, receiver) {
+      if (property === 'query') {
+        return (text: string, params?: unknown[]) => {
+          if (text.includes('INSERT INTO service_heartbeat') && params?.[0] === id) {
+            return Promise.reject(new Error(`synthetic ${id} heartbeat failure`));
+          }
+          return target.query(text, params as unknown[]);
+        };
+      }
+      return Reflect.get(target, property, receiver) as unknown;
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1555,156 @@ describe.skipIf(!databaseUrl)('worker main loop', () => {
       await worker.stop();
     }
   }, 20_000);
+
+  it('keeps a lane round running when its heartbeat write fails', async () => {
+    const { logger, logs } = capturingLogger('error');
+    const failingPool = poolRejectingHeartbeat(pool, 'structure-lane');
+    const worker = startWorker(
+      baseDeps({
+        pool: failingPool,
+        logger,
+        intervals: { structure: 10, price: 3_600_000, rollup: 3_600_000, treasury: 3_600_000 },
+      }),
+    );
+    try {
+      await worker.start();
+      // The data write already happened; only the heartbeat fails. The round
+      // must finish, the lane must keep ticking, and the failure must stay off
+      // the lane status.
+      await waitFor(() => worker.status().lanes.structure.runs >= 2);
+      expect(worker.status().started).toBe(true);
+      expect(worker.status().lanes.structure.lastError).toBeNull();
+      await waitFor(() => logs.some((entry) => entry.msg === 'lane heartbeat write failed'));
+      expect(logs.find((entry) => entry.msg === 'lane heartbeat write failed')).toMatchObject({
+        lane: 'structure',
+      });
+      const beat = await pool.query<{ id: string }>(
+        `SELECT id FROM service_heartbeat WHERE id = 'structure-lane'`,
+      );
+      expect(beat.rows).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  }, 15_000);
+
+  it('records the in-memory readiness state when the readiness write fails', async () => {
+    indexer.mode = 'error';
+    const { logger, logs } = capturingLogger('error');
+    const failingPool = poolRejectingHeartbeat(pool, 'indexer-readiness');
+    const worker = startWorker(
+      baseDeps({ pool: failingPool, logger, readinessRetryMs: 3_600_000 }),
+    );
+    try {
+      const status = await worker.start();
+      // The startup self-check still refuses to write metrics, and its result
+      // is visible in memory even though the record write failed.
+      expect(status.started).toBe(true);
+      expect(status.indexerReady).toBe(false);
+      expect(status.indexerNotReady?.reason).toContain('lastActivityAt');
+      expect(logs.some((entry) => entry.msg === 'could not record indexer readiness')).toBe(true);
+      const beats = await pool.query<{ id: string }>(
+        'SELECT id FROM service_heartbeat ORDER BY id',
+      );
+      expect(beats.rows.map((row) => row.id)).toEqual(['worker-start']);
+    } finally {
+      await worker.stop();
+    }
+  }, 15_000);
+
+  it('keeps the worker heartbeat timer running after a write failure', async () => {
+    const { logger, logs } = capturingLogger('error');
+    const failingPool = poolRejectingHeartbeat(pool, 'worker');
+    const worker = startWorker(baseDeps({ pool: failingPool, logger, heartbeatMs: 10 }));
+    try {
+      await worker.start();
+      // Two swallowed failures prove the timer fired again after the first.
+      await waitFor(
+        () => logs.filter((entry) => entry.msg === 'heartbeat write failed').length >= 2,
+      );
+      expect(worker.status().started).toBe(true);
+      const beats = await pool.query<{ id: string }>(
+        `SELECT id FROM service_heartbeat WHERE id = 'worker'`,
+      );
+      expect(beats.rows).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  }, 15_000);
+
+  it('stops the worker instead of throwing when the lock probe fails', async () => {
+    const fatal: Error[] = [];
+    const { logger, logs } = capturingLogger('error');
+    const lockClient = new Client({ connectionString: databaseUrl });
+    const realQuery = lockClient.query.bind(lockClient) as (
+      text: string,
+      values?: unknown[],
+    ) => Promise<unknown>;
+    lockClient.query = ((text: string, values?: unknown[]) => {
+      if (text.trim() === 'SELECT 1') {
+        return Promise.reject(new Error('synthetic lock probe failure'));
+      }
+      return realQuery(text, values);
+    }) as Client['query'];
+    const worker = startWorker(
+      baseDeps({
+        createLockClient: () => lockClient,
+        logger,
+        lockHeartbeatMs: 10,
+        onFatal: (error) => fatal.push(error),
+      }),
+    );
+    try {
+      await worker.start();
+      await waitFor(() => fatal.length === 1);
+      // The probe failure takes the same lost-lock path as a server-side
+      // disconnect: the owner is told once and the worker stops cleanly.
+      expect(fatal[0]?.message).toBe('synthetic lock probe failure');
+      expect(worker.status().started).toBe(false);
+      expect(logs.some((entry) => String(entry.msg).includes('advisory lock session lost'))).toBe(
+        true,
+      );
+      await expect(worker.stop()).resolves.toBeUndefined();
+    } finally {
+      await Promise.race([worker.stop(), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      await lockClient.end().catch(() => {});
+    }
+  }, 15_000);
+
+  it('releases the advisory lock through the session close when the unlock statement fails', async () => {
+    const { logger, logs } = capturingLogger('warn');
+    const lockClient = new Client({ connectionString: databaseUrl });
+    const realQuery = lockClient.query.bind(lockClient) as (
+      text: string,
+      values?: unknown[],
+    ) => Promise<unknown>;
+    lockClient.query = ((text: string, values?: unknown[]) => {
+      if (text.includes('pg_advisory_unlock')) {
+        return Promise.reject(new Error('synthetic unlock failure'));
+      }
+      return realQuery(text, values);
+    }) as Client['query'];
+    const worker = startWorker(baseDeps({ createLockClient: () => lockClient, logger }));
+    try {
+      await worker.start();
+      // stop() must swallow the failed unlock and still close the session,
+      // which releases the advisory lock.
+      await expect(worker.stop()).resolves.toBeUndefined();
+      expect(worker.status().started).toBe(false);
+      expect(
+        logs.some((entry) => entry.msg === 'advisory unlock failed; session close releases it'),
+      ).toBe(true);
+      const holders = await pool.query(
+        `SELECT 1 FROM pg_locks
+          WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        [ADVISORY_LOCK_KEY],
+      );
+      expect(holders.rows).toHaveLength(0);
+    } finally {
+      await worker.stop();
+      await lockClient.end().catch(() => {});
+    }
+  }, 15_000);
 });
 
 describe('stopWithinGrace', () => {
