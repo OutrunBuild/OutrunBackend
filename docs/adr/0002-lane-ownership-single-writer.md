@@ -26,8 +26,10 @@ through that writer.
   `treasury_usd`, and `treasury_as_of`; reconcile additionally owns missing-row
   inserts and the daily `local_supply` re-read.
 - `verse_volume_hour` follows the same split: price ingests the current and
-  previous hour buckets, rollup reads the table to compute volume and prunes
-  buckets older than 25 h, and reconcile repairs the 25 h window.
+  previous hour buckets and fills older 25 h history in 6 h chunks while its
+  cursor catches up; rollup reads the table to compute volume, reads only the
+  gap when a chain's cursor lags the last complete hour, and prunes buckets
+  older than 25 h; reconcile repairs the 25 h window.
 - Cross-lane problems are queued as `dirty(lane)` and executed by the owning
   lane. They are never written directly.
 - `recompute` does not implement a second write path. It forces the target verse
