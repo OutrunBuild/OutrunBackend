@@ -2,7 +2,8 @@
 
 This document describes the system as it currently is. It is not a plan and not
 a history. Code and tests are the executable contract; `AGENTS.md` states the
-rules for changing them.
+rules for changing them. This is the single current-state system document:
+README is onboarding, AGENTS is the rules sheet.
 
 ## 1. Role and consumers
 
@@ -29,9 +30,9 @@ onchain/subgraph reads by `pnpm backfill` plus one worker/reconcile cycle.
 | `verse_totals` | `verse_id` | cross-chain market cap, size, `omni_*`, `volume_uasset_24h`, `staking_apr`, `treasury_*` |
 | `verse_volume_hour` | `(verse_id, chain_id, hour_start)` | hourly `VerseHourData` bucket, 25 h retention |
 | `hour_bucket_state` | `chain_id` | monotonic `through_hour` ingestion cursor |
-| `dirty` | `(chain_id, verse_id, lane)` | bounded retry queue (attempts, backoff) |
-| `sync_state` | `chain_id` | backfill cursor/finished and the `backfill_done` gate |
-| `service_heartbeat` | `id` | worker/lane beats and the worker note |
+| `dirty` | `(chain_id, verse_id, lane)` | bounded retry queue (attempts, backoff, `invalidated_at`) |
+| `sync_state` | `chain_id` | backfill cursor/finished, realtime watermark, and the `backfill_done` gate |
+| `service_heartbeat` | `id` | worker/lane beats, readiness, and the worker note |
 | `rollup_apr_state` | `chain_id` | APR watermark, sweep cursor/head, failure counter |
 
 Units and null semantics:
@@ -61,23 +62,49 @@ update the frontend code and tests in the same change.
 
 | Process | Role |
 | --- | --- |
-| `src/worker.ts` | the single resident writer: lane schedules, startup readiness probe, 30 s heartbeat, advisory lock, loopback recompute server |
-| `src/backfill.ts` | resumable batch writer with its own cursor; run manually |
-| `src/health.ts` | read-only snapshot; exit 0 healthy, 2 unhealthy, 1 probe failure |
-| `src/seed.ts` | synthetic seed; refuses non-local databases by default |
+| `src/worker.ts` + `src/worker/` | the single resident writer. `src/worker/runtime.ts` assembles `startWorker`: lane schedules, startup readiness probe, 30 s heartbeat, advisory lock, loopback recompute server. `status.ts`, `lifecycle.ts`, `constants.ts`, `types.ts` hold the stateless helpers and shared types; `src/worker.ts` is the entry point (real dependency assembly, signal handling, `SHUTDOWN_GRACE_MS` hard exit). |
+| `src/runtime.ts` | production dependency assembly: reads `config/chains.json` once, builds viem RPC ports (per-chain `rpc.public` order, failover, `rank: false`), Graph readers, treasury readers, and the USD snapshot. |
+| `src/backfill.ts` | resumable batch writer with its own cursor; run manually. |
+| `src/health.ts` + `src/health/` | `snapshot.ts` builds the read-only report, `parse.ts` parses heartbeat notes, `records.ts` writes them; CLI exits 0 healthy, 2 unhealthy, 1 probe failure. |
+| `src/recompute.ts` | single-verse refresh endpoint; runs the real structure/price lanes, not a second write implementation. |
+| `src/seed.ts` | synthetic seed; refuses non-local databases by default. |
+| `src/config.ts` | zod-validated ENV and `chains.json` at startup; failures throw `ConfigError`. |
+
+Lane implementations live in `src/lanes/<name>/`; `src/lanes/<name>.ts`
+re-exports their public surface.
 
 | Lane | Cadence | Owns |
 | --- | --- | --- |
 | structure | 5 min | verse identity/structure columns, `local_supply`, `omni_*` |
-| price | 10 min | `local_market_value_uasset`, `chain_market_cap_uasset`, `market_cap_uasset`; ingests the current + previous hour bucket |
+| price | 10 min (`PRICE_LANE_MS`) | `local_market_value_uasset`, `chain_market_cap_uasset`, `market_cap_uasset`; ingests the current + previous hour bucket |
 | rollup | 1 h | `volume_uasset_24h`, `staking_apr` |
 | treasury | 20 min | `treasury_assets`, `treasury_usd`, `treasury_as_of` |
 | reconcile | 24 h | sampled verification, missing-row inserts, daily `local_supply` re-read, 25 h bucket repair |
 
 Every lane writes only the columns it owns. Cross-lane problems are queued as
 `dirty(lane)` instead of being written directly. `recompute` feeds the target
-verse through the real structure/price lanes with a scoped dirty store; it is
-not a second write implementation.
+verse through the real structure/price lanes with a scoped dirty store and
+environment scanning suppressed; it is not a second write implementation.
+
+**Ingest primitives.**
+
+- `src/ingest/graph.ts` is a hand-written GraphQL + fetch reader. Keyset
+  pagination is ordered by `(lastActivityAt, id)`; the subgraph page cap is
+  1000. Using `id_gt` alone skips rows, so a timestamp group is drained before
+  advancing. Verse pages also read `_meta.block.number` (the scan watermark);
+  Vault pages read `_meta.block.timestamp`; bucket pages need no header. BigInt
+  fields are converted once in the reader and never pass through `Number`.
+- `src/ingest/dirty.ts` is the `(chain, verse, lane)` retry queue. `takeDirty`
+  does not claim; only a failed attempt calls `markDirtyFailed`, which adds an
+  attempt and backs off. At `DIRTY_MAX_ATTEMPTS` (5) lanes stop taking the row
+  and health reports it. `invalidated_at` keeps a new event that arrives during
+  a read from being settled away.
+- `src/ingest/gate.ts` derives `backfill_done` from two persisted facts:
+  `backfill_cursor.finished === true` and no retryable `dirty(treasury)` row.
+  The gate only opens, never closes; the worker re-derives it on every treasury
+  tick.
+- `src/ingest/watermark.ts` writes the realtime scan watermark and heartbeat
+  rows.
 
 ## 4. Read paths and freshness
 
@@ -146,7 +173,8 @@ from turning into one slow failure per row.
 **Pool.** All pools use `statement_timeout = 5 s` and
 `connectionTimeoutMillis = 1 s`; the worker pool is `max = 8`, shared by the
 five lanes and loopback recompute. Long scans use `queryLong` (120 s,
-`SET LOCAL jit = off`).
+`SET LOCAL jit = off`). Version guards compare rows with
+`readDatabaseNowPrecise()` (microsecond precision), never a JS `Date`.
 
 ## 6. Capacity and Graph cost
 
@@ -191,33 +219,271 @@ vault reads are bounded by the sweep page caps (about 4,000 requests/day at 1M
 vaults, code-derived). Verify against the actual billing dashboard before
 treating these as an SLO.
 
-## 7. Operations
+## 7. Configuration
 
-- **Single writer.** The worker holds an advisory lock; a second worker exits
-  78 (`EX_CONFIG`). Losing the lock session exits 1 immediately. Deployments
-  stop the old instance before starting the new one; supervisors must not
-  auto-restart exit 78.
-- **Migrations** are append-only `migrations/*.sql` applied by a patched
-  `node-pg-migrate` whose ledger order is insertion order. Run them with no
-  lane writing (stop the worker), then start the worker and run
-  `pnpm backfill` once.
-- **Rebuild.** Truncate `verse_metrics`, `verse_totals`, `verse_volume_hour`,
-  clear `hour_bucket_state`, `rollup_apr_state`, the whole per-chain
-  `sync_state` rows, and the `reconcile-start`/`reconcile-lane`
-  `service_heartbeat` rows; then `pnpm backfill` and one worker/reconcile
-  cycle. Clearing the reconcile rows releases the daily gate and its rotation
-  cursors, so the cycle actually runs instead of skipping for a day.
-- **Health.** `pnpm health` is healthy when the indexer is ready, the worker
-  heartbeat is fresh, no chain lags, and every lane is within 2× its cadence
-  with no `lastError`. Data-quality counters do not flip `ok`.
+`src/config.ts` validates ENV and `config/chains.json` once at startup with
+zod; any failure throws `ConfigError` and the process does not start. Every
+runtime script reads `.env` when present through
+`node --env-file-if-exists=.env`; there is no dotenv dependency. The runtime
+requires Node `>=26 <27`, pnpm 12.28, and Postgres 16.
+
+### 7.1 Environment variables
+
+Required:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | none | Postgres connection string. `.env.example` uses `postgres://outrun:outrun@localhost:5433/outrun` for host-run commands; the compose worker overrides it to `postgres://outrun:outrun@postgres:5432/outrun`. |
+| `RECOMPUTE_TOKEN` | none | shared secret for `POST /recompute`; compared in constant time and never logged. |
+| `SUBGRAPH_URL_<chainId>` | none | subgraph endpoint per configured chain (`SUBGRAPH_URL_421614`, `SUBGRAPH_URL_84532`, `SUBGRAPH_URL_11155111`). The ENV value wins over the entry's `subgraphUrl`; a chain with neither is a `ConfigError`. |
+
+Optional overrides (defaults are the effective values):
+
+| Variable | Default | Unit / meaning |
+| --- | --- | --- |
+| `PRICE_LANE_MS` | `600000` | ms between price-lane ticks (10 min). |
+| `WRITE_RATE` | `2000` | row versions/s for the process-wide pacer; the backfill CLI's `--rate` defaults to it. |
+| `RECOMPUTE_TIMEOUT_MS` | `10000` | ms per recompute request, capped at `120000`. |
+| `RECOMPUTE_HOST` | `127.0.0.1` | recompute listener bind address. The compose worker sets `0.0.0.0`; the wire contract stays `127.0.0.1:4176` on the host. |
+| `GRAPH_REQUEST_TIMEOUT_MS` | `15000` | ms per subgraph fetch; a hung endpoint fails the round instead of pinning a lane. |
+| `PRICE_SNAPSHOT_TTL_MS` | `600000` | ms of USD price-snapshot cache lifetime; one feed read per price-lane tick. |
+| `TREASURY_REVALUE_THRESHOLD_BPS` | `300` | basis points (3 %): a revaluation inside this band keeps the stored row version. |
+| `TREASURY_TARGET_CYCLE_SECONDS` | `3600` | s for one full rolling pass over `verse_totals`. |
+| `RECONCILE_COVERAGE_DAYS` | `30` | days for one whole-table reconcile sample cycle; sample size is `max(100, ceil(rows / days))` per chain. |
+
+Operational variables outside `config.ts`:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LOG_LEVEL` | `info` | pino level. |
+| `DATABASE_URL_TEST` | `postgres:///outrun_test?host=/var/run/postgresql` | DB suites' database; empty skips them. CI sets a TCP URL. |
+| `SEED_ALLOW_REMOTE` | unset | `1` allows `pnpm seed` against a non-local database (also `--allow-remote`). |
+| `OUTRUN_TAG` | `local` | image tag for the compose worker build and `up`. |
+
+The recompute port `4176` (`RECOMPUTE_PORT`) and the shutdown grace
+`SHUTDOWN_GRACE_MS` (30 s) are code constants, not environment overrides.
+
+### 7.2 config/chains.json
+
+The manifest mirrors the OutrunDapp testnet deployments and is a cross-repo
+contract. Keep it aligned with:
+
+- Chain ids, names, environments:
+  `OutrunDapp/lib/web3/chains.ts` (`TESTNET_CHAIN_IDS = [421614, 84532,
+  11155111]`).
+- Public RPC defaults: `OutrunDapp/lib/web3/browser-rpc.ts`. `rpc.public` is
+  ordered — the first entry is preferred and the rest are failover. These are
+  testnet/laptop defaults; a production deployment replaces them with dedicated
+  server RPCs.
+- Contract addresses: `OutrunDapp/deployments/<chainId>.json`. The manifest
+  carries the Memeverse-protocol set (Memeverse*, POLend, POLSplitter,
+  PrincipalToken/YieldToken, OmnichainMemecoinStaker, UniswapV4PoolManager,
+  UAsset.*, GenesisCredit*). OutStake-domain (`Outrun*`), faucet, and
+  mock-fixture contracts are excluded. 11155111 is the registration hub
+  (`MemeverseRegistrationCenter`); the two spokes carry
+  `MemeverseRegistrarOmnichain`.
+
+Copy changes manually when deployments change; never import OutrunDapp code at
+runtime. `subgraphUrl` ships as an empty-string placeholder by design; the real
+endpoint is `SUBGRAPH_URL_<chainId>`.
+
+`treasuryWhitelist` is a per-chain subset of the fixed seven-asset universe
+(UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB): a chain lists only assets that exist
+there with a verifiable address. Each entry is
+`{ symbol, address, decimals, priceFamily }` with
+`priceFamily ∈ uusd | native | stable | bnb`; the mapping is fixed (UUSD and
+stablecoins at par, `native` = ETH-family feed for UETH/WETH, `bnb` = BNB-family
+feed for UBNB/WBNB). A missing feed is never substituted with another asset's
+price.
+
+- A held whitelisted asset with no price makes the verse's `treasury_usd` NULL;
+  no partial sum is published.
+- A symbol absent from every landed chain's whitelist is not counted, stays in
+  `treasury_assets` for audit, and does not make the value NULL.
+- A zero-balance asset is omitted; a missing asset has no entry, never a
+  zero-balance placeholder.
+- The current testnet entries are the three uAssets only (18 decimals).
+- UBNB is unpriced: `UsdPriceTable.bnb` is `null` and
+  `src/prices/usd-snapshot.ts` has one native/ETH feed reader. Pricing it
+  requires a `bnbUsdFeed` config and a second aggregator reader; a BNB feed
+  address in `chains.json` is not read.
+- The native family is priced only on 11155111:
+  `NATIVE_FAMILY_CHAIN_ID = 11_155_111`. The 421614 `nativeUsdFeed` is carried
+  but not read. A second native family requires moving the chain id into
+  config.
+- `decimals` is a configuration assertion: `pnpm backfill` samples each
+  whitelisted asset's on-chain `decimals()` once per chain and marks
+  `omni_complete = false` when a successful read returns a non-18 value; a
+  failed read is logged only.
+
+## 8. Deployment
+
+Production runs two containers on one host:
+
+| Service | Image / build | Notes |
+| --- | --- | --- |
+| `postgres` | `postgres:16-alpine` | volume `pgdata`, healthcheck `pg_isready -U outrun -d outrun`, host `5433:5432`. Credentials `outrun/outrun`, database `outrun`. |
+| `worker` | built from `Dockerfile` (`node:26-bookworm-slim`, pnpm 12.28, production deps) | only in `compose.prod.yml`; `depends_on` postgres healthy, `restart: on-failure:5`, `env_file: .env`. |
+
+Compose creates one default bridge network for the project. Inside it the
+worker reaches Postgres at `postgres:5432`; on the host, `pnpm migrate`,
+`pnpm backfill`, and `pnpm health` use the `.env` `DATABASE_URL` at
+`localhost:5433`.
+
+Ports and bind:
+
+- `127.0.0.1:4176:4176` publishes the recompute server on host loopback only.
+- Inside the container the listener binds `0.0.0.0` (`RECOMPUTE_HOST=0.0.0.0`).
+  The site's contract remains `http://127.0.0.1:4176/recompute`.
+- `stop_grace_period: 40s` exceeds the worker's 30 s `SHUTDOWN_GRACE_MS` hard
+  exit.
+
+The worker image entrypoint is `deploy/entrypoint.ts`. It spawns
+`src/worker.ts`, forwards SIGINT/SIGTERM, and maps exit 78 (`EX_CONFIG`,
+`WorkerBusyError`) to 0 after logging
+`worker busy (exit 78): another instance holds the advisory lock; not restarting`.
+Other exit codes pass through (`null` becomes 1), and a child killed by a signal
+makes the entrypoint re-raise that signal, so real crashes still use the
+platform's exponential backoff while a duplicate instance does not loop under
+`restart: on-failure:5`.
+
+Single-instance rule: the worker holds the Postgres advisory lock; a second
+worker exits 78. Stop the old instance before starting the new one. Alert on
+the exit-78 log line rather than the exit code.
+
+`compose.prod.yml` carries the bench-validated 4 vCPU / 8 GB Postgres settings:
+`shared_buffers=2GB`, `effective_cache_size=6GB`, `work_mem=16MB`,
+`maintenance_work_mem=512MB`, `max_connections=50`, `wal_compression=on`,
+`checkpoint_timeout=15min`, `max_wal_size=4GB`, `min_wal_size=1GB`, and
+`shm_size=1gb`. Stock `docker-compose.yml` keeps stock Postgres settings for
+local development. Per-table autovacuum for `verse_metrics`/`verse_totals` and
+`verse_volume_hour` is applied by migrations `016_autovacuum_write_tables` and
+`018_volume_bucket_autovacuum`.
+
+## 9. Observability
+
+`pnpm health` prints one JSON object to stdout. Exit codes: 0 healthy, 2
+unhealthy, 1 the probe itself failed.
+
+| Field | Contents |
+| --- | --- |
+| `ok` | `indexer.ready === true` and `heartbeat.stale === false` and no `laggingChains` and every lane not stale with `lastError === null`. Data-quality counters do not flip it. |
+| `generatedAt` | probe timestamp. |
+| `heartbeat` | `{ id, beatAt, ageSeconds, stale }` for the worker row; stale after 1 h, the same line the site uses. |
+| `indexer` | `{ ready, reason, chainId, checkedAt }`; `reason` is the readiness failure cause. |
+| `lanes` | per lane `{ lane, beatAt, ageSeconds, intervalMs, stale, lastError, runs, skipped }`; stale past 2× cadence, and a missing row is stale only after the `worker-start` grace. |
+| `reconcile` | last diff report: counts, `partial`, `partialChains`, `coverageDays`, dormant candidates. |
+| `dirty` | per lane `{ lane, pending, exhausted }`; `exhausted` rows are at the 5-attempt cap. |
+| `treasury` | revaluation pacing: interval, last duration, freshness, target/measured cycle, budget, cursor, price-snapshot age. |
+| `treasuryEvents` | `{ errorChains, checkedAt, ageSeconds }` for the governance-event feed. |
+| `chains` | per configured chain `{ chainId, backfillDone, lastActivityTs, lastActivityVerse, scannedThroughTs, updatedAt, watermarkAgeSeconds, lagging }`; `backfillDone` is the gate view. |
+| `laggingChains` | chains trailing the newest watermark by more than 1 h. |
+| `sortKeyNullRatios`, `verseSortKeyNullRatios` | sort keys null on more than 5 % of rows. |
+| `unpricedTreasuryAssets`, `unpricedTreasuryAssetTotal` | the treasury lane's unpriced tally. |
+
+Readiness failure is `indexer.reason`; the gate is exposed per chain as
+`chains[].backfillDone` (there is no separate top-level `reason` or `gate`
+field). The worker writes `service_heartbeat` row `id='worker'` every 30 s with note
+`{ ok, reason, lanes }`. `lanes` maps each lane name to its last error or
+`null`. `ok` is false when any lane carries a last error, is stuck in a round
+past 2× its cadence, never completed a first round past that grace, or has not
+completed a round past 2× its cadence; `reason` names the first failing lane.
+The site reads this note's `ok` and the beat age to decide whether to keep
+serving derived data; changing the note shape changes frontend behavior.
+
+The generic lanes (structure, price, rollup) also write per-round notes
+`{ intervalMs, runs, skipped, lastError, lastStartedAt, lastFinishedAt }`; the
+treasury and reconcile lanes persist their own richer reports. A lane's
+`lastError` folds in a treasury event-feed failure or stale poll and a partial
+reconcile round, and clears on the next clean round.
+
+Alert rules:
+
+- **Exit 78.** The log line `worker busy (exit 78)` means a duplicate worker;
+  stop one instance. Do not auto-restart it.
+- **Stale lane.** `lanes[].stale === true` or `lanes[].lastError !== null`, or
+  `heartbeat.stale === true`. Inspect the worker log and the lane's
+  dependencies (subgraph, RPC, price feed); restart only a wedged process.
+- **Gate closed.** A configured chain has `chains[].backfillDone === false`.
+  The site stays out of auto mode. Run a complete `pnpm backfill`; the worker
+  clears the last retryable `dirty(treasury)` on its treasury tick.
+- **Indexer not ready.** `indexer.ready !== true`. The worker writes no metrics
+  until the readiness probe passes; it retries with exponential backoff from
+  5 s to 5 min. The probe requires the subgraph to expose `lastActivityAt` and
+  `totalLeveragedDebt`, and the newest verse's `lastActivityAt` to be non-zero.
+  Fix the subgraph endpoint or deployment; the worker recovers without a
+  restart.
+
+`pnpm health` exiting 2 is the machine-readable form of `ok: false`. The
+data-quality counters (null ratios, unpriced assets, reconcile mismatches) are
+information only and do not flip `ok`.
+
+## 10. Operations
+
+- **Migrations.** `migrations/*.sql` are append-only and applied by a patched
+  `node-pg-migrate` whose ledger sorts by insertion order, not `run_on` (a
+  wall-clock stamp that a backwards clock step can reorder). The patch is
+  pinned to the dependency version and guarded by `tests/migrations.test.ts`.
+  Never delete, reorder, or rewrite an applied migration; append a new numbered
+  file.
+- **No hot upgrade.** Stop the worker, run `pnpm migrate` with no lane writing,
+  then start the worker and run `pnpm backfill` once. The current subgraph must
+  expose `totalLeveragedDebt` or the worker's readiness probe refuses to start.
+  Verify `pnpm health` and the gate afterward.
+- **Backfill.** `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]`
+  walks one chain at a time (default: every configured chain) with a resumable
+  cursor. `--limit` is a soft cap at Graph-page granularity (minimum 1000): a
+  run commits the page it starts before stopping, so it can overshoot by up to
+  one page. The cursor stores the page's last Graph id, so the next run resumes
+  inside the timestamp group instead of at its head. A crash mid-page replays
+  one idempotent page. A `--limit` run or a crash leaves
+  `backfill_cursor.finished` false, so it cannot open the gate.
+- **Gate.** `backfill_done` opens only after a walk reaches its end and no
+  retryable `dirty(treasury)` row remains. Rows parked at the 5-attempt cap are
+  excluded on purpose; the lanes never take them again, so they must not pin
+  the site to live. The daily reconcile or manual cleanup clears them.
+- **Rebuild derived tables.** Stop the worker, then truncate
+  `verse_metrics`/`verse_totals`/`verse_volume_hour`, clear
+  `hour_bucket_state` and `rollup_apr_state`, delete the whole per-chain
+  `sync_state` rows (both `backfill_cursor` and `backfill_done`), and delete the
+  `reconcile-start` and `reconcile-lane` rows from `service_heartbeat` to
+  release the daily gate and its rotation cursors. Clearing only the cursor is
+  not enough: the gate only opens, so the site would keep reading a
+  half-reloaded table. Then run a complete `pnpm backfill` and one
+  worker/reconcile cycle. The backfill writes identity/structural rows, the
+  `verse_totals` identity/size row, and treasury balances (a failure queues
+  `dirty(treasury)`), and queues `dirty(price)` for every row it writes; the
+  price, omni, volume, and APR columns are filled by the lanes and the daily
+  reconcile.
 - **Shutdown.** SIGINT/SIGTERM abort the lanes and let the round reach a
-  checkpoint; `SHUTDOWN_GRACE_MS` (30 s) is the hard exit.
+  checkpoint; `SHUTDOWN_GRACE_MS` (30 s) is the hard exit. A lane does not
+  stack ticks: a tick that arrives while the previous round runs is counted as
+  skipped, not queued.
+- **Seed.** `pnpm seed --synthetic=<rows>` writes rows indistinguishable from
+  real data. It refuses non-local databases by default; on a shared database
+  require `--allow-remote` or `SEED_ALLOW_REMOTE=1`.
 
-## 8. Verification
+## 11. Verification
 
-`pnpm typecheck && pnpm test` is the gate. Database suites run when
-`DATABASE_URL_TEST` is set and share one database with
-`fileParallelism: false`.
+`pnpm check` is the local gate: `pnpm typecheck` (`tsc --noEmit`), `pnpm lint`
+(`biome check .`), then `pnpm test` (`vitest run`). `pnpm coverage` runs
+`vitest run --coverage` (v8, text-summary/json-summary/html) without an
+enforced threshold. CI (`.github/workflows/ci.yml`) provisions Postgres 16,
+sets `DATABASE_URL_TEST` to a TCP URL, runs typecheck, lint, and coverage, and
+uploads the coverage report; a second job builds the Docker image and renders
+the compose configuration. A lefthook pre-commit hook runs
+`biome check --write` on staged `.ts`/`.js`/`.json` files (`pnpm hooks`
+installs it).
+
+Database suites run only when `DATABASE_URL_TEST` is set; the default is a
+unix-socket URL (`postgres:///outrun_test?host=/var/run/postgresql`) and an
+empty value skips them. `vitest.config.ts` fixes `fileParallelism: false`
+because the suites share one test database and `migrations.test` drops the
+schema mid-file; do not parallelize test files. Tests are laid out under
+`tests/` by domain (`tests/price/`, `tests/structure/`, `tests/worker/`,
+`tests/reconcile/`, `tests/treasury/`, `tests/rollup/`, `tests/properties/`)
+with cross-cutting suites at the top level (`tests/derive.test.ts`,
+`tests/recompute.test.ts`, `tests/migrations.test.ts`, and others).
 
 Benchmarks and their interpretation live in `bench/README.md`:
 `bench-price-lane`, `bench-mixed`, `bench-buckets`, `bench-pool`,
