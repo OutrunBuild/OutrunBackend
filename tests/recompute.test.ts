@@ -303,7 +303,7 @@ async function metricsRow(
 async function waitForRow(
   pool: Pool,
   verseId: bigint,
-  deadlineMs = 2000,
+  deadlineMs = 10_000,
 ): Promise<MetricsRow | undefined> {
   const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {

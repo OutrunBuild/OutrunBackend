@@ -8,6 +8,11 @@ export default defineConfig({
   test: {
     setupFiles: ['tests/setup.ts'],
     fileParallelism: false,
+    // The DB pools use statement_timeout = 5s. An async wait for a lane write
+    // or an abandoned recompute run must be allowed at least one statement
+    // timeout plus scheduling margin; 15s leaves room for the 6s helper wait
+    // and the 10s recompute settle wait.
+    testTimeout: 15_000,
     coverage: {
       provider: 'v8',
       reporter: ['text-summary', 'json-summary', 'html'],
