@@ -26,6 +26,9 @@ authoritative current-state description, including the rebuild procedure.
   incident procedures.
 - `docs/validation-plan.md` — production measurements still pending and their
   decision rules.
+- `docs/adr/` — architecture decision records: why the zero-build runtime, lane
+  ownership, derived backfill gate, migration ledger patch, and
+  container/recompute bind are what they are.
 - `bench/README.md` — how to run and interpret the target-machine benchmarks.
 - `AGENTS.md` — rules for changing the repo: cross-repo ABI, commands, and red
   lines.
