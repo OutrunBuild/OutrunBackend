@@ -41,7 +41,10 @@ import { queryLong } from '../../db.ts';
 import { RECONCILE_LANE_ID } from '../../health/records.ts';
 import { beatHeartbeat } from '../../ingest/watermark.ts';
 import { logger as defaultLogger } from '../../logger.ts';
-import { createRaiseAssetResolver, type RaiseAssetResolver } from '../../metrics/treasury-assets.ts';
+import {
+  createRaiseAssetResolver,
+  type RaiseAssetResolver,
+} from '../../metrics/treasury-assets.ts';
 import { createPacer, createSharedWritePacer } from '../../pacing.ts';
 
 import { loadCandidates, compareCandidates } from './candidates.ts';
