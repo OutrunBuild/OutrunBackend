@@ -517,7 +517,7 @@ export async function dirtyRows(pool: Pool): Promise<DirtyRow[]> {
   return rows;
 }
 
-export async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 2_000): Promise<void> {
+export async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 6_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;

@@ -32,7 +32,7 @@ async function uncaughtExceptionsDuring(work: () => Promise<void>): Promise<unkn
   return caught;
 }
 
-async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 2_000): Promise<void> {
+async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 6_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;

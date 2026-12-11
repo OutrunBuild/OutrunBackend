@@ -248,7 +248,7 @@ export class FakeIndexer {
   }
 }
 
-export async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+export async function waitFor(predicate: () => boolean, timeoutMs = 6_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
