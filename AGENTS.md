@@ -39,8 +39,8 @@ pnpm dev                      # node --watch src/worker.ts
 | 目的 | 命令 |
 | --- | --- |
 | 跑全部测试 | `pnpm test` |
-| 跑单个测试文件 | `pnpm exec vitest run tests/price.test.ts` |
-| 跑单个用例 | `pnpm exec vitest run tests/price.test.ts -t "用例名"` |
+| 跑单个测试文件 | `pnpm exec vitest run tests/price/market.test.ts` |
+| 跑单个用例 | `pnpm exec vitest run tests/price/market.test.ts -t "用例名"` |
 | 类型检查 | `pnpm typecheck`（`tsc --noEmit`） |
 | 应用迁移 | `pnpm migrate` |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |

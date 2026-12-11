@@ -1,0 +1,348 @@
+import { Pool } from 'pg';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { type GraphReader, type VerseRow } from '../../src/ingest/graph.ts';
+import { runStructureLane } from '../../src/lanes/structure.ts';
+import {
+  CHAIN_A,
+  CHAIN_B,
+  UUSD,
+  UETH,
+  LAUNCHER_A,
+  MEMECOIN_V7,
+  E18,
+  fakeVerse,
+  databaseUrl,
+  openServers,
+  setupWorld,
+  metricsRow,
+  epochOf,
+  dirtyRows,
+  waitFor,
+  setThreshold,
+} from '../helpers/structure-fixtures.ts';
+import { useDbSuite } from '../helpers/db-suite.ts';
+
+describe.skipIf(!databaseUrl)('structure lane: writes', () => {
+  let pool: Pool;
+  const getPool = useDbSuite([
+    'verse_metrics',
+    'verse_totals',
+    'sync_state',
+    'threshold_state',
+    'dirty',
+    'service_heartbeat',
+  ]);
+  beforeAll(() => {
+    pool = getPool();
+  });
+
+  it('first sight inserts identity columns once and writes structure metrics', async () => {
+    const world = await setupWorld([
+      // preorder is deliberately the largest leg: leakage into size/progress fails loudly
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 7n,
+        ts: 1_700_000_100n,
+        normal: 100n * E18,
+        leverage: 40n * E18,
+        preorder: 999n * E18,
+        holders: 11,
+        landed: [CHAIN_A],
+        flash: true,
+      }),
+      // UETH is not among the configured threshold assets -> progress null
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 11n,
+        ts: 1_700_000_050n,
+        uAsset: UETH,
+        normal: 2n * E18,
+        holders: 3,
+      }),
+    ]);
+    setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
+    try {
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 2, written: 2 });
+
+      const verse7 = await metricsRow(pool, 7n, CHAIN_A);
+      expect(verse7?.stage).toBe('genesis');
+      expect(verse7?.raise_asset).toBe('UUSD');
+      expect(verse7?.flash_genesis).toBe(true);
+      expect(verse7?.landed_chain_ids).toEqual([CHAIN_A]);
+      expect(epochOf(verse7?.created_at ?? null)).toBe(1_700_000_100 - 1_000);
+      expect(verse7?.genesis_raised).toBe((100n * E18).toString());
+      expect(verse7?.leverage_interest).toBe((40n * E18).toString());
+      // the borrowed principal behind the leveraged leg travels with the row
+      expect(verse7?.leverage_debt).toBe((400n * E18).toString());
+      expect(verse7?.preorder_raised).toBe((999n * E18).toString());
+      expect(verse7?.local_holders).toBe(11);
+      // size = normal + leverage, preorder excluded
+      expect(verse7?.size_uasset).toBe((140n * E18).toString());
+      // progress = max(100, 40) / 20 × 100
+      expect(verse7?.progress_sort).toBe('500.000000');
+      expect(epochOf(verse7?.ends_at ?? null)).toBe(1_700_000_100 + 100_000);
+      expect(epochOf(verse7?.unlocks_at ?? null)).toBe(1_700_000_100 + 200_000);
+      // single-chain verse: omni = own values, complete, as-of unknown this round
+      expect(verse7?.omni_raised).toBe((140n * E18).toString());
+      expect(verse7?.omni_holders).toBe(11);
+      expect(verse7?.omni_complete).toBe(true);
+      expect(verse7?.omni_as_of).toBeNull();
+      // supply is a post-lock quantity: genesis publishes omni without it
+      expect(verse7?.omni_supply).toBeNull();
+
+      const verse11 = await metricsRow(pool, 11n, CHAIN_A);
+      expect(verse11?.progress_sort).toBeNull();
+      expect(verse11?.size_uasset).toBe((2n * E18).toString());
+
+      // watermark = (last activity of the walk, verse id); dirty(price) per changed verse
+      const { rows: syncRows } = await pool.query<{
+        chain_id: number;
+        last_activity_ts: string;
+        last_activity_verse: string | null;
+        scanned_through_ts: string;
+        scanned_through_block: string;
+      }>('SELECT * FROM sync_state WHERE chain_id = $1', [CHAIN_A]);
+      expect(syncRows[0]?.last_activity_ts).toBe('1700000100');
+      expect(syncRows[0]?.last_activity_verse).toBe('7');
+      expect(syncRows[0]?.scanned_through_ts).toBe('1700000100');
+      expect(syncRows[0]?.scanned_through_block).toBe('777');
+
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '7', lane: 'price', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '11', lane: 'price', attempts: 0, last_error: null },
+        // First sight requests the treasury snapshot too (one governor lookup,
+        // and a multicall only once the verse has a governor).
+        { chain_id: CHAIN_A, verse_id: '7', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '11', lane: 'treasury', attempts: 0, last_error: null },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('bills the shared pacer per payload row version, not per verse (writeRate pacing)', async () => {
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 1n, ts: 1_700_000_100n }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 2n, ts: 1_700_000_150n }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 3n, ts: 1_700_000_200n }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 4n, ts: 1_700_000_250n }),
+    ]);
+    try {
+      // 4 verses × 3 payload statements (verse_metrics upsert + two verse_totals upserts)
+      // = 12 row versions at 12 rows/s. The first slot is immediate; the
+      // remaining 11 slots hold the round open ≈917ms; assert 850 for timer slack.
+      world.deps.writeRate = 12;
+      const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
+      const result = await world.run();
+      const elapsed = performance.now() - startedAt;
+      expect(result).toEqual({ scanned: 4, written: 4 });
+      expect(elapsed).toBeGreaterThanOrEqual(850);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('advances the watermark after each written page instead of buffering the walk', async () => {
+    const world = await setupWorld();
+    const decoded = (p: Parameters<typeof fakeVerse>[0]): VerseRow => {
+      const row = fakeVerse(p);
+      return {
+        id: row.id,
+        chainId: row.chainId,
+        verseId: BigInt(row.verseId),
+        uAsset: row.uAsset,
+        stage: row.stage,
+        flashGenesis: row.flashGenesis,
+        genesisRaised: BigInt(row.totalGenesisFunds),
+        leverageInterest: BigInt(row.totalLeveragedInterest),
+        leveragedDebt: BigInt(row.totalLeveragedDebt),
+        preorderRaised: BigInt(row.totalPreorderFunds),
+        participantCount: row.participantCount,
+        endTime: BigInt(row.endTime),
+        unlockTime: BigInt(row.unlockTime),
+        registeredAtTimestamp: BigInt(row.registeredAtTimestamp),
+        omnichainIds: row.omnichainIds.map((chainId) => BigInt(chainId)),
+        lastActivityAt: BigInt(row.lastActivityAt),
+      };
+    };
+    const pageOne = [
+      decoded({
+        chainId: CHAIN_A,
+        verseId: 60n,
+        ts: 1_700_001_000n,
+        normal: 1n * E18,
+        holders: 1,
+        landed: [CHAIN_A],
+      }),
+      decoded({
+        chainId: CHAIN_A,
+        verseId: 61n,
+        ts: 1_700_001_100n,
+        normal: 2n * E18,
+        holders: 2,
+        landed: [CHAIN_A],
+      }),
+    ];
+    const pageTwo = [
+      decoded({
+        chainId: CHAIN_A,
+        verseId: 62n,
+        ts: 1_700_001_200n,
+        normal: 3n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
+    ];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reader: GraphReader = {
+      async *fetchChangedVerses(chainId) {
+        if (chainId !== CHAIN_A) return;
+        yield { verses: pageOne, headBlock: 900n };
+        await gate;
+        yield { verses: pageTwo, headBlock: 901n };
+      },
+      async fetchVersesByIds() {
+        return { verses: [], headBlock: 0n };
+      },
+    };
+    const running = runStructureLane({ ...world.deps, reader });
+    try {
+      // Page 1 is durable and the bookmark moved while page 2 is still gated.
+      await waitFor(async () => {
+        const { rows } = await pool.query<{
+          last_activity_ts: string;
+          last_activity_verse: string | null;
+        }>(
+          'SELECT last_activity_ts::text AS last_activity_ts, last_activity_verse::text AS last_activity_verse FROM sync_state WHERE chain_id = $1',
+          [CHAIN_A],
+        );
+        return rows[0]?.last_activity_ts === '1700001100' && rows[0]?.last_activity_verse === '61';
+      });
+      expect(await metricsRow(pool, 60n, CHAIN_A)).toBeDefined();
+      expect(await metricsRow(pool, 62n, CHAIN_A)).toBeUndefined();
+      release();
+      const result = await running;
+      expect(result).toEqual({ scanned: 3, written: 3 });
+      const { rows } = await pool.query<{ last_activity_ts: string }>(
+        'SELECT last_activity_ts::text AS last_activity_ts FROM sync_state WHERE chain_id = $1',
+        [CHAIN_A],
+      );
+      expect(rows[0]?.last_activity_ts).toBe('1700001200');
+    } finally {
+      release();
+      await running.catch(() => {});
+      await world.pool.end();
+    }
+  });
+
+  it('updates stage on change but never overwrites the other identity columns', async () => {
+    const verse = fakeVerse({
+      chainId: CHAIN_A,
+      verseId: 10n,
+      ts: 1_700_000_100n,
+      uAsset: UUSD,
+      stage: 'genesis',
+      flash: true,
+      registeredAt: 1_699_999_000n,
+      landed: [CHAIN_A],
+      normal: 5n * E18,
+    });
+    const world = await setupWorld([verse]);
+    world.rpc.memecoinOf.set('10', MEMECOIN_V7);
+    world.rpc.supplyOf.set(MEMECOIN_V7, 42n * E18);
+    try {
+      await world.run();
+
+      // The Graph now disagrees on every identity field except verse identity.
+      verse.uAsset = UETH;
+      verse.stage = 'locked';
+      verse.flashGenesis = false;
+      verse.registeredAtTimestamp = '1699000000';
+      verse.omnichainIds = [String(CHAIN_A), String(CHAIN_B)];
+      verse.lastActivityAt = '1700000200';
+      await world.run();
+
+      expect(await metricsRow(pool, 10n, CHAIN_A)).toMatchObject({
+        stage: 'locked', // stage tracks the lifecycle
+        raise_asset: 'UUSD', // first-seen verse identity kept
+        flash_genesis: true,
+        // the request list is not a landed source: the changed omnichain list
+        // does not grow the stored set (row presence only).
+        landed_chain_ids: [CHAIN_A],
+        local_supply: (42n * E18).toString(), // locked transition read once
+      });
+      expect(epochOf((await metricsRow(pool, 10n, CHAIN_A))?.created_at ?? null)).toBe(
+        1_699_999_000,
+      );
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('replaying a tie-group tail is idempotent (restart mid tie group)', async () => {
+    const world = await setupWorld([
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 30n,
+        ts: 1_700_000_777n,
+        normal: 30n * E18,
+        holders: 3,
+        landed: [CHAIN_A],
+      }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 31n,
+        ts: 1_700_000_777n,
+        normal: 31n * E18,
+        holders: 4,
+        landed: [CHAIN_A],
+      }),
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 32n,
+        ts: 1_700_000_777n,
+        normal: 32n * E18,
+        holders: 5,
+        landed: [CHAIN_A],
+      }),
+    ]);
+    try {
+      await world.run();
+      const before = await metricsRow(pool, 31n, CHAIN_A);
+
+      // Restart inside the tie group: the watermark sits at verse 31.
+      await pool.query('UPDATE sync_state SET last_activity_verse = $1 WHERE chain_id = $2', [
+        '31',
+        CHAIN_A,
+      ]);
+      const result = await world.run();
+      expect(result.scanned).toBe(3); // the lookback window replays the whole tie group
+
+      const after = await metricsRow(pool, 31n, CHAIN_A);
+      expect(after?.genesis_raised).toBe(before?.genesis_raised);
+      expect(after?.size_uasset).toBe(before?.size_uasset);
+      expect(after?.omni_raised).toBe(before?.omni_raised);
+      expect(after?.omni_holders).toBe(before?.omni_holders);
+      expect(after?.omni_complete).toBe(before?.omni_complete);
+      // re-enqueueing a row is a no-op: one row per (chain, verse, lane)
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '30', lane: 'price', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '31', lane: 'price', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '32', lane: 'price', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '30', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '31', lane: 'treasury', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '32', lane: 'treasury', attempts: 0, last_error: null },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+});
+
+afterEach(async () => {
+  await Promise.all(openServers.splice(0).map((server) => server.close()));
+});
