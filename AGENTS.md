@@ -97,8 +97,7 @@ Lane 实现位于 `src/lanes/<name>/`，`src/lanes/<name>.ts` 只做公开面 re
 - 迁移是 `migrations/*.sql`，由打过补丁的 `node-pg-migrate` 应用：ledger 按插入顺序而不是 `run_on` 排序（`run_on` 是 wall-clock，时钟回拨会乱序）。补丁必须与依赖版本同步更新，并由 `tests/migrations.test.ts` 验证；没有重新证明补丁前不要升级/替换该依赖。
 - 不要删除、重排或改写已应用的迁移；新变化追加新的编号迁移。
 - 迁移不是热升级：先停 worker，再无 lane 写入地跑 `pnpm migrate`。当前 subgraph 必须暴露 `totalLeveragedDebt`，否则 worker 的 readiness probe 拒绝启动；迁移后跑一次 `pnpm backfill`，核对 `pnpm health` 与 gate。
-- 重建派生表：truncate `verse_metrics` / `verse_totals` / `verse_volume_hour`，清空 `hour_bucket_state`（价格/rollup 的 25h 桶游标）与 `rollup_apr_state`（APR 水位/sweep），逐链清空整行 `sync_state`（`backfill_cursor` 与 `backfill_done` 都要清），并删除 `service_heartbeat` 的 `reconcile-start` / `reconcile-lane`（释放日闸门与轮转游标）。只清 cursor 不够，因为 gate 只开不关，前端会继续读半空表。完整步骤见 `docs/spec.md` §10。
-- 完整重建 = `pnpm backfill` 加一个 worker/reconcile 周期。backfill 写身份/结构行、`verse_totals` 的 identity/size 和 treasury 余额（失败投 `dirty(treasury)`），并为每行投 `dirty(price)`；price/omni/volume/APR 列由 lanes 与每日 reconcile 补齐。
+- 重建派生表：只清 `sync_state.backfill_cursor` 不够——gate 只开不关，前端会继续读半空表；完整重建 = `pnpm backfill` 加一个 worker/reconcile 周期。truncate/clear 清单见 `docs/spec.md` §10。
 - `pnpm backfill --limit` 的最小值是 1000（一页 Graph）；它是页粒度的软上限，可能越过一页后停止。
 - `pnpm seed` 写入的行与真实数据不可区分：默认拒绝非本地数据库，别在共享库上随手跑。
 - 单实例：worker 持 advisory lock，第二个实例以退出码 78（`EX_CONFIG`，`WorkerBusyError`）结束；锁会话丢失时 `onFatal` 直接 exit 1。部署先停旧再起新，supervisor 不要自动重启 78，直接告警。

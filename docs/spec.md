@@ -256,7 +256,7 @@ Operational variables outside `config.ts`:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LOG_LEVEL` | `info` | pino level. |
-| `DATABASE_URL_TEST` | `postgres:///outrun_test?host=/var/run/postgresql` | DB suites' database; empty skips them. CI sets a TCP URL. |
+| `DATABASE_URL_TEST` | `postgres:///outrun_test?host=/var/run/postgresql` (set by `tests/setup.ts` when unset) | DB suites' database; explicitly empty skips them. CI sets a TCP URL. |
 | `SEED_ALLOW_REMOTE` | unset | `1` allows `pnpm seed` against a non-local database (also `--allow-remote`). |
 | `OUTRUN_TAG` | `local` | image tag for the compose worker build and `up`. |
 
@@ -475,9 +475,10 @@ the compose configuration. A lefthook pre-commit hook runs
 `biome check --write` on staged `.ts`/`.js`/`.json` files (`pnpm hooks`
 installs it).
 
-Database suites run only when `DATABASE_URL_TEST` is set; the default is a
-unix-socket URL (`postgres:///outrun_test?host=/var/run/postgresql`) and an
-empty value skips them. `vitest.config.ts` fixes `fileParallelism: false`
+Database suites use `DATABASE_URL_TEST`; `tests/setup.ts` defaults it to the
+unix-socket URL `postgres:///outrun_test?host=/var/run/postgresql` when unset,
+so they run by default. An explicitly empty value skips them.
+`vitest.config.ts` fixes `fileParallelism: false`
 because the suites share one test database and `migrations.test` drops the
 schema mid-file; do not parallelize test files. Tests are laid out under
 `tests/` by domain (`tests/price/`, `tests/structure/`, `tests/worker/`,

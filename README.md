@@ -11,12 +11,11 @@ and exposes a loopback refresh endpoint:
   chain), `verse_totals` (one row per verse), plus the `sync_state` and
   `service_heartbeat` state the site reads for freshness and the auto-mode
   gate.
-- **`POST http://127.0.0.1:4176/recompute`:** token-guarded write-after-write
-  refresh for one `(chainId, verseId)`.
+- **`POST http://127.0.0.1:4176/recompute`:** token-guarded endpoint that
+  refreshes one `(chainId, verseId)` immediately after a write.
 
-The tables are derived indexes of onchain/subgraph reads and are rebuildable
-with `pnpm backfill` plus one worker/reconcile cycle. The authoritative
-current-state description is `docs/spec.md`.
+The tables are derived indexes of onchain/subgraph reads; `docs/spec.md` is the
+authoritative current-state description, including the rebuild procedure.
 
 ## Documentation
 
@@ -71,8 +70,9 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm health`    | `node --env-file-if-exists=.env src/health.ts`                  | Health snapshot (JSON; exit 0/2/1). |
 | `pnpm seed`      | `node --env-file-if-exists=.env src/seed.ts --synthetic=<rows>` | Seed a local database. |
 
-`pnpm test` and `pnpm coverage` run database suites only when
-`DATABASE_URL_TEST` is set; they share one database and run sequentially.
+Database suites use `DATABASE_URL_TEST`; `tests/setup.ts` defaults it to the
+local unix-socket URL when unset, so they run by default, and an explicitly
+empty value skips them. They share one database and run sequentially.
 
 ## Configuration
 
