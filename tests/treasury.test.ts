@@ -1755,6 +1755,29 @@ describe.skipIf(!databaseUrl)('treasury lane', () => {
   });
 });
 
+// Whitelist catalog validation needs no database either.
+it('rejects a symbol whose decimals or price family disagree across chains', () => {
+  expect(() =>
+    createTreasuryLane({
+      pool: new Pool({ connectionString: 'postgres://127.0.0.1:1/unused' }),
+      whitelist: {
+        421614: [
+          { symbol: 'UUSD', address: UUSD, decimals: 18, priceFamily: 'uusd', chainId: 421614 },
+        ],
+        84532: [
+          { symbol: 'UUSD', address: UUSD, decimals: 6, priceFamily: 'uusd', chainId: 84532 },
+        ],
+      },
+      balances: { readBalances: async () => new Map() },
+      governors: {
+        resolveGovernor: async () => null,
+        resolveGovernors: async () => ({ resolved: new Map(), failed: 0 }),
+      },
+      prices: () => ({}),
+    }),
+  ).toThrow(/disagrees across chains/);
+});
+
 // Budget arithmetic needs no database, so it stays outside the database-gated suite.
 describe('treasury refresh budget', () => {
   it('derives the refresh budget from the row count and target cycle', () => {

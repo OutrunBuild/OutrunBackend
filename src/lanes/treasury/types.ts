@@ -120,6 +120,17 @@ export type TreasuryLaneDeps = {
   logger?: Logger;
 };
 
+/** Resolved constant settings of one lane instance, shared by the extracted methods. */
+export type TreasuryLaneConfig = {
+  log: Logger;
+  thresholdBps: number;
+  configuredIntervalMs: number;
+  targetCycleSeconds: number;
+  roundSeconds: number;
+  maxWindowRows: number;
+  now: () => number;
+};
+
 export type TreasurySyncOptions = {
   /**
    * A sealed verse (locked/unlocked) with no resolver governor is normally a
