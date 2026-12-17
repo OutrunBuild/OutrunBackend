@@ -67,6 +67,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   const nullThreshold = deps.nullRatioThreshold ?? NULL_RATIO_THRESHOLD;
   const now = deps.now ?? (() => new Date());
   const generatedAt = now();
+  const includeDataQuality = deps.includeDataQuality ?? true;
 
   const heartbeats = await deps.pool.query<HeartbeatRow>(
     `SELECT id, beat_at, note, EXTRACT(EPOCH FROM (now() - beat_at)) AS age_seconds
@@ -223,40 +224,42 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     };
   });
 
-  const nullColumns = SORT_KEY_COLUMNS.map(
-    (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
-  ).join(', ');
-  const ratioRows = await deps.pool.query<Record<string, string | number>>(
-    `SELECT chain_id, count(*)::text AS total, ${nullColumns}
-     FROM verse_metrics GROUP BY chain_id ORDER BY chain_id`,
-  );
   const sortKeyNullRatios: NullRatioEntry[] = [];
-  for (const row of ratioRows.rows) {
-    const rows = Number(row.total);
-    if (rows <= 0) continue;
-    for (const column of SORT_KEY_COLUMNS) {
-      const nulls = Number(row[`null_${column}`] ?? 0);
-      const nullRatio = nulls / rows;
-      if (nulls > 0 && nullRatio > nullThreshold) {
-        sortKeyNullRatios.push({ chainId: Number(row.chain_id), column, rows, nulls, nullRatio });
+  const verseSortKeyNullRatios: VerseNullRatioEntry[] = [];
+  if (includeDataQuality) {
+    const nullColumns = SORT_KEY_COLUMNS.map(
+      (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
+    ).join(', ');
+    const ratioRows = await deps.pool.query<Record<string, string | number>>(
+      `SELECT chain_id, count(*)::text AS total, ${nullColumns}
+       FROM verse_metrics GROUP BY chain_id ORDER BY chain_id`,
+    );
+    for (const row of ratioRows.rows) {
+      const rows = Number(row.total);
+      if (rows <= 0) continue;
+      for (const column of SORT_KEY_COLUMNS) {
+        const nulls = Number(row[`null_${column}`] ?? 0);
+        const nullRatio = nulls / rows;
+        if (nulls > 0 && nullRatio > nullThreshold) {
+          sortKeyNullRatios.push({ chainId: Number(row.chain_id), column, rows, nulls, nullRatio });
+        }
       }
     }
-  }
 
-  const verseNullColumns = VERSE_SORT_KEY_COLUMNS.map(
-    (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
-  ).join(', ');
-  const verseRatioRows = await deps.pool.query<Record<string, string | number>>(
-    `SELECT count(*)::text AS total, ${verseNullColumns} FROM verse_totals`,
-  );
-  const verseSortKeyNullRatios: VerseNullRatioEntry[] = [];
-  const verseRows = Number(verseRatioRows.rows[0]?.total ?? 0);
-  if (verseRows > 0) {
-    for (const column of VERSE_SORT_KEY_COLUMNS) {
-      const nulls = Number(verseRatioRows.rows[0]?.[`null_${column}`] ?? 0);
-      const nullRatio = nulls / verseRows;
-      if (nulls > 0 && nullRatio > nullThreshold) {
-        verseSortKeyNullRatios.push({ column, rows: verseRows, nulls, nullRatio });
+    const verseNullColumns = VERSE_SORT_KEY_COLUMNS.map(
+      (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
+    ).join(', ');
+    const verseRatioRows = await deps.pool.query<Record<string, string | number>>(
+      `SELECT count(*)::text AS total, ${verseNullColumns} FROM verse_totals`,
+    );
+    const verseRows = Number(verseRatioRows.rows[0]?.total ?? 0);
+    if (verseRows > 0) {
+      for (const column of VERSE_SORT_KEY_COLUMNS) {
+        const nulls = Number(verseRatioRows.rows[0]?.[`null_${column}`] ?? 0);
+        const nullRatio = nulls / verseRows;
+        if (nulls > 0 && nullRatio > nullThreshold) {
+          verseSortKeyNullRatios.push({ column, rows: verseRows, nulls, nullRatio });
+        }
       }
     }
   }

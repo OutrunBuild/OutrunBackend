@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the OutrunBackend health alert every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=5
+Unit=outrun-health-alert.service
+
+[Install]
+WantedBy=timers.target

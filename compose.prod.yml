@@ -32,6 +32,12 @@ services:
       - -c
       - min_wal_size=1GB
     shm_size: 1gb
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
   worker:
     build:
       context: .
@@ -48,8 +54,14 @@ services:
     ports:
       - "127.0.0.1:4176:4176"
     stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD", "node", "src/health.ts", "--live"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 120s
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: "50m"
+        max-file: "10"

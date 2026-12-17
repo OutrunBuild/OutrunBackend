@@ -1,0 +1,23 @@
+{
+  "note": "SHA-256 of applied migrations. Append new files; run pnpm invariants:update.",
+  "files": {
+    "001_init.sql": "be55859bafd0c34cb7a5b93418a587d8f6daf45a74afbc04f88bfd05ef43e6a0",
+    "002_backfill_cursor.sql": "c0e03ab46b0158a27658818d0ee2d1ca7af823302164457e39c756fb416e7b2b",
+    "003_dirty_due_index.sql": "34623bfde7a7bf98f6a9a8aa2a7650efc5aceb502b08780faac8d5f3f9f0447e",
+    "004_stage_verse_index.sql": "dbb65369997b905a6d6abe5c30f4a5627979bd289d51391d7feae9e42d27d98e",
+    "005_verse_totals.sql": "dd1f3f88fa24d2b257ecbf0ece2d7eb291d930614706d1035c75b4624cf1e5c6",
+    "006_landed_from_rows.sql": "d5c318d75a28f336f2963665bd4f08e19c423317f76bd7ffb27a47b8e91d535c",
+    "007_omni_supply_backfill.sql": "f0b97e58408f90826ebc1c5b969f407d03d27e2934885de50acc7a728e8a8497",
+    "008_size_uasset_nullable.sql": "57b9b4cbfbc4032c1c29003ce5215903a3d4e564dfbffec39a6f0e55cb1ae455",
+    "009_leverage_debt.sql": "8686ec52a092980979331eed736fd8a06b23306588859ffd34e66f9007e0aab3",
+    "010_threshold_state_zero_repair.sql": "ebd4dc064772f06c17d1ad72ebf3b1b5a29b7735605f355c4138daa63f700fc3",
+    "011_rollup_apr_state.sql": "05e43eae4f72648de14b71031a1e3de04638e7a2872d438d585f1d152c2f7606",
+    "012_dirty_invalidated_at.sql": "3254f368c5d6196975dda1fe29b537e62ba0b8b78323f686bb7b0eb4ec9d7577",
+    "013_treasury_as_of.sql": "6eb3b3f5be4a5ceb53ce76e20d8592281991c579f82ac6ef48b030edb307c1bd",
+    "014_rollup_swept_head.sql": "e46ee4a2dfe06c5c6eefaac27e9d143eeb4b79de7163873ac452c45b16a253e7",
+    "015_volume_default_zero.sql": "e4e3dfaa3b630f60671be07260ad887c4a170992ba950716ecca3640c7e6ce1c",
+    "016_autovacuum_write_tables.sql": "86dbda1f787e10a4f6d59c7f10a7cbe9951831ee7ee2b8a585f543fbab79321a",
+    "017_hour_bucket_state.sql": "16b4c8e472ea393a43b0f27355cf7b1b9d3362279a8b5eda70619a13a2ebece5",
+    "018_volume_bucket_autovacuum.sql": "eebf2b624c0af12ff01cc8a3ee705ee726d4f7718c45f4f067fc46089f261c95"
+  }
+}

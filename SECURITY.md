@@ -33,6 +33,8 @@ server.
   made back-to-back.
 - If the token may have leaked, rotate it immediately. It is the only
   authentication on the endpoint.
+- In production, use at least 32 characters; `loadConfig` rejects a shorter
+  token when `NODE_ENV=production`.
 
 ## Recompute endpoint exposure
 
@@ -71,8 +73,9 @@ server.
   rather than in a committed compose file.
 - Give the site a dedicated read-only role: `SELECT` only on the tables it
   reads (`verse_metrics`, `verse_totals`, `sync_state`, `service_heartbeat`).
-  Do not give the site the worker's credentials; the derived tables are
-  read-only from its side by contract.
+  `deploy/readonly-role.sql` provisions it; run the script as a role with
+  `CREATEROLE`. Do not give the site the worker's credentials; the derived
+  tables are read-only from its side by contract.
 - The worker, `pnpm backfill`, and `pnpm migrate` need write access to the
   schema they maintain. Do not run them as a Postgres superuser when a
   schema-scoped role is sufficient. `pnpm health` and `pnpm seed` are separate

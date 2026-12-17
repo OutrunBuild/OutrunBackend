@@ -16,6 +16,8 @@ export type HealthDeps = {
   heartbeatStaleSeconds?: number;
   /** Null-ratio alarm line, 0..1. */
   nullRatioThreshold?: number;
+  /** Skip the full-table null-ratio scans; liveness/alerting only. Default true. */
+  includeDataQuality?: boolean;
   now?: () => Date;
 };
 

@@ -29,6 +29,14 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ DATABASE_URL: fullEnv.DATABASE_URL })).toThrow(ConfigError);
   });
 
+  it('rejects a short or placeholder token in production', () => {
+    expect(() => loadConfig({ ...fullEnv, NODE_ENV: 'production' })).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ ...fullEnv, NODE_ENV: 'production', RECOMPUTE_TOKEN: 'x'.repeat(32) }),
+    ).not.toThrow();
+    expect(() => loadConfig({ ...fullEnv, NODE_ENV: 'development' })).not.toThrow();
+  });
+
   it('returns pinned defaults for the full environment set', () => {
     const config = loadConfig({ ...fullEnv });
 

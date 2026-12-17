@@ -8,7 +8,8 @@
 // The listener binds loopback by default (RECOMPUTE_HOST widens it for a
 // container); the token never reaches the logs.
 //
-// WIRE CONTRACT (site -> worker), pinned here because it is the only source:
+// WIRE CONTRACT (site -> worker), pinned here and mirrored in
+// contracts/recompute.json for the cross-repo contract test:
 //   POST http://127.0.0.1:4176/recompute
 //   headers: { 'x-recompute-token': <shared secret>, 'content-type': 'application/json' }
 //   body:    { chainId: number, verseId: string /* decimal, no prefix */ }
@@ -38,6 +39,9 @@ export const RECOMPUTE_PATH = '/recompute';
 
 /** The site pins this exact URL; it is a fixed wire-contract value, not config. */
 export const RECOMPUTE_PORT = 4176;
+
+/** The header carrying the shared token; part of the wire contract. */
+export const RECOMPUTE_TOKEN_HEADER = 'x-recompute-token';
 
 /** Default bind address — the endpoint is an internal same-host trigger. */
 const LOOPBACK_HOST = '127.0.0.1';
@@ -256,7 +260,7 @@ async function recomputeVerse(
 // HTTP surface
 // ---------------------------------------------------------------------------
 
-const bodySchema = z.object({
+export const bodySchema = z.object({
   chainId: z.number().int().positive().max(0xffff_ffff),
   // uint256 identifiers travel as decimal strings: a JSON number would already
   // have been rounded by JSON.parse before validation could reject it.
@@ -310,7 +314,7 @@ async function handle(
     send(res, 405, { ok: false, error: 'method not allowed' });
     return;
   }
-  if (!tokenMatches(req.headers['x-recompute-token'], deps.config.recomputeToken)) {
+  if (!tokenMatches(req.headers[RECOMPUTE_TOKEN_HEADER], deps.config.recomputeToken)) {
     send(res, 401, { ok: false, error: 'unauthorized' });
     return;
   }

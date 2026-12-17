@@ -6,6 +6,9 @@
 // explicit record*() helpers the worker/backfill call to persist lane results
 // the report then reads.
 //
+// `--live` skips the full-table null-ratio scans for container liveness and
+// alerting; the default report keeps them.
+//
 // The worker-owned state records live in service_heartbeat (id, beat_at,
 // note) — the schema's generic liveness row. Their notes are JSON so the
 // report stays machine-readable without a schema change:
@@ -30,7 +33,8 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const pool = createDatabasePool(config.databaseUrl);
   try {
-    const report = await health({ pool, config });
+    const live = process.argv.includes('--live');
+    const report = await health({ pool, config, includeDataQuality: !live });
     process.stdout.write(`${renderHealthReport(report)}\n`);
     // A probe can parse JSON, but cron/supervisors also get a meaningful code:
     // 0 healthy, 2 unhealthy (1 stays reserved for the probe itself failing).

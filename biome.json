@@ -5,6 +5,7 @@
       "tests/**",
       "deploy/**",
       "bench/**",
+      "scripts/**",
       "package.json",
       "tsconfig.json",
       "vitest.config.ts"

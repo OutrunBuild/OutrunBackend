@@ -635,3 +635,35 @@ describe('health fallback cadence', () => {
     );
   });
 });
+
+// Liveness mode skips the full-table data-quality scans.
+describe('health liveness mode', () => {
+  function fakePool(queries: string[]): Pool {
+    return {
+      query: async (text: string) => {
+        queries.push(text);
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+  }
+
+  it('skips the null-ratio scans when includeDataQuality is false', async () => {
+    const queries: string[] = [];
+    const report = await health({
+      pool: fakePool(queries),
+      config: { chains: [CHAIN_A] },
+      includeDataQuality: false,
+    });
+    expect(queries.some((query) => query.includes('FROM verse_metrics GROUP BY'))).toBe(false);
+    expect(queries.some((query) => query.includes('FROM verse_totals'))).toBe(false);
+    expect(report.sortKeyNullRatios).toEqual([]);
+    expect(report.verseSortKeyNullRatios).toEqual([]);
+  });
+
+  it('runs the null-ratio scans by default', async () => {
+    const queries: string[] = [];
+    await health({ pool: fakePool(queries), config: { chains: [CHAIN_A] } });
+    expect(queries.some((query) => query.includes('FROM verse_metrics GROUP BY'))).toBe(true);
+    expect(queries.some((query) => query.includes('FROM verse_totals'))).toBe(true);
+  });
+});

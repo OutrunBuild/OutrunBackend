@@ -246,14 +246,26 @@ export async function beatLane(
   }
 }
 
+/**
+ * Serialize the worker heartbeat note. `lanes` is the cross-repo contract the
+ * site reads: each lane name maps to its last error or null. The shape is
+ * mirrored in contracts/heartbeat-note.json.
+ */
+export function workerHeartbeatNote(
+  freshness: WorkerFreshness,
+  lanes: Record<LaneName, string | null>,
+): string {
+  return JSON.stringify({ ...freshness, lanes });
+}
+
 export function beat(runtime: WorkerRuntime): void {
   const freshness = workerFreshness(runtime.lanes, runtime.laneSpecs, runtime.processStartedAtMs);
   const laneErrors = Object.fromEntries(
     runtime.laneSpecs.map((spec) => [spec.name, runtime.lanes[spec.name]?.lastError ?? null]),
-  );
+  ) as Record<LaneName, string | null>;
   beatHeartbeat(runtime.deps.pool, {
     id: WORKER_HEARTBEAT_ID,
-    note: JSON.stringify({ ...freshness, lanes: laneErrors }),
+    note: workerHeartbeatNote(freshness, laneErrors),
   }).catch((error: unknown) => {
     runtime.log.error({ error: errorMessage(error) }, 'heartbeat write failed');
   });

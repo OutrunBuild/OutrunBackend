@@ -29,25 +29,32 @@ authoritative current-state description, including the rebuild procedure.
 - `docs/adr/` — architecture decision records: why the zero-build runtime, lane
   ownership, derived backfill gate, migration ledger patch, and
   container/recompute bind are what they are.
+- `contracts/` — cross-repo wire and schema fixtures pinned by
+  `tests/contracts/`. The frontend vendors them under
+  `contracts/outrun-backend/`; `pnpm invariants` compares the copies when both
+  checkouts exist.
 - `bench/README.md` — how to run and interpret the target-machine benchmarks.
 - `AGENTS.md` — rules for changing the repo: cross-repo ABI, commands, and red
   lines.
 
 ## Local startup
 
-Prerequisites: Node `>=26 <27`, pnpm 12.28, Docker. There is no build step:
-Node 26 native type stripping runs the `.ts` sources directly, and every
-runtime script loads `.env` when present via `--env-file-if-exists=.env`.
+Prerequisites: Node `>=26 <27`, pnpm 12.28, and Postgres 16 (the compose
+service or an existing local instance). There is no build step: Node 26 native
+type stripping runs the `.ts` sources directly. Every runtime script loads
+`.env` then `.env.local` when present via `--env-file-if-exists`; `.env.local`
+overrides and is git-ignored.
 
 ```bash
-# 1. Postgres 16 on host port 5433
+# 1. Postgres 16 on host port 5433 (skip if you already run one; set DATABASE_URL)
 docker compose up -d --wait
 
 # 2. Install dependencies
 pnpm install
 
 # 3. Configure
-cp .env.example .env        # then fill SUBGRAPH_URL_* and RECOMPUTE_TOKEN
+cp .env.example .env        # fill DATABASE_URL, SUBGRAPH_URL_* and RECOMPUTE_TOKEN
+# optional: .env.local overrides .env for this machine (git-ignored)
 
 # 4. Migrate + run
 pnpm migrate
@@ -58,8 +65,12 @@ pnpm dev                    # node --watch src/worker.ts
 
 | Script           | Command                                                        | Purpose |
 | ---------------- | -------------------------------------------------------------- | ------- |
-| `pnpm dev`       | `node --env-file-if-exists=.env --watch src/worker.ts`          | Worker with file-watch restart. |
-| `pnpm check`     | `pnpm typecheck && pnpm lint && pnpm test`                      | Local gate. |
+| `pnpm dev`       | `node --env-file-if-exists=.env --env-file-if-exists=.env.local --watch src/worker.ts`          | Worker with file-watch restart. |
+| `pnpm check`     | `pnpm typecheck && pnpm lint && pnpm invariants && pnpm test`   | Local gate. |
+| `pnpm verify`    | `pnpm typecheck && pnpm lint && pnpm invariants && pnpm coverage` | Delivery gate; same checks as CI. |
+| `pnpm invariants`| `node scripts/check-invariants.ts`                              | Money/verse-id conversions, migration hashes, lane imports, cross-repo chain/address. |
+| `pnpm invariants:update` | `node scripts/check-invariants.ts --update-migrations`   | Append new migration hashes. |
+| `pnpm audit:deps` | `node scripts/check-dependency-audit.mjs`                       | Production dependency advisories vs the accepted-advisories registry. |
 | `pnpm test`      | `vitest run`                                                    | Unit and DB tests. |
 | `pnpm test:watch`| `vitest`                                                        | Watch mode. |
 | `pnpm coverage`  | `vitest run --coverage`                                         | Coverage report (v8); thresholds enforced. |
@@ -67,11 +78,12 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm lint`      | `biome check .`                                                 | Lint and format check. |
 | `pnpm lint:fix`  | `biome check --write .`                                         | Apply lint/format fixes. |
 | `pnpm format`    | `biome format --write .`                                        | Format only. |
-| `pnpm hooks`     | `lefthook install`                                              | Install the pre-commit hook. |
-| `pnpm migrate`   | `node --env-file-if-exists=.env ./node_modules/node-pg-migrate/bin/node-pg-migrate.js up` | Apply SQL migrations. |
-| `pnpm backfill`  | `node --env-file-if-exists=.env src/backfill.ts`                | Backfill from onchain reads. |
-| `pnpm health`    | `node --env-file-if-exists=.env src/health.ts`                  | Health snapshot (JSON; exit 0/2/1). |
-| `pnpm seed`      | `node --env-file-if-exists=.env src/seed.ts --synthetic=<rows>` | Seed a local database. |
+| `pnpm hooks`     | `lefthook install --force`                                      | Install git hooks into `core.hooksPath` (pre-commit Biome, pre-push verify). |
+| `pnpm migrate`   | `node --env-file-if-exists=.env --env-file-if-exists=.env.local ./node_modules/node-pg-migrate/bin/node-pg-migrate.js up` | Apply SQL migrations. |
+| `pnpm backfill`  | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/backfill.ts`                | Backfill from onchain reads. |
+| `pnpm health`    | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/health.ts`                  | Health snapshot (JSON; exit 0/2/1). |
+| `pnpm health:alert` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/health-alert.ts`     | Health probe + healthchecks.io ping / webhook / Telegram; `--dry-run`. |
+| `pnpm seed`      | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/seed.ts --synthetic=<rows>` | Seed a local database. |
 
 Database suites use `DATABASE_URL_TEST`; `tests/setup.ts` defaults it to the
 local unix-socket URL when unset, so they run by default, and an explicitly

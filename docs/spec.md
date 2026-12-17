@@ -223,8 +223,9 @@ treating these as an SLO.
 
 `src/config.ts` validates ENV and `config/chains.json` once at startup with
 zod; any failure throws `ConfigError` and the process does not start. Every
-runtime script reads `.env` when present through
-`node --env-file-if-exists=.env`; there is no dotenv dependency. The runtime
+runtime script reads `.env` then `.env.local` when present through
+`node --env-file-if-exists=.env --env-file-if-exists=.env.local`; `.env.local`
+overrides and is git-ignored. There is no dotenv dependency. The runtime
 requires Node `>=26 <27`, pnpm 12.28, and Postgres 16.
 
 ### 7.1 Environment variables
@@ -233,7 +234,7 @@ Required:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DATABASE_URL` | none | Postgres connection string. `.env.example` uses `postgres://outrun:outrun@localhost:5433/outrun` for host-run commands; the compose worker overrides it to `postgres://outrun:outrun@postgres:5432/outrun`. |
+| `DATABASE_URL` | none | Postgres connection string. `.env.example` leaves it empty; fill it with the host connection string (for the compose Postgres, `postgres://outrun:outrun@localhost:5433/outrun`). The compose worker overrides it to `postgres://outrun:outrun@postgres:5432/outrun`. |
 | `RECOMPUTE_TOKEN` | none | shared secret for `POST /recompute`; compared in constant time and never logged. |
 | `SUBGRAPH_URL_<chainId>` | none | subgraph endpoint per configured chain (`SUBGRAPH_URL_421614`, `SUBGRAPH_URL_84532`, `SUBGRAPH_URL_11155111`). The ENV value wins over the entry's `subgraphUrl`; a chain with neither is a `ConfigError`. |
 
@@ -322,8 +323,8 @@ Production runs two containers on one host:
 
 | Service | Image / build | Notes |
 | --- | --- | --- |
-| `postgres` | `postgres:16-alpine` | volume `pgdata`, healthcheck `pg_isready -U outrun -d outrun`, host `5433:5432`. Credentials `outrun/outrun`, database `outrun`. |
-| `worker` | built from `Dockerfile` (`node:26-bookworm-slim`, pnpm 12.28, production deps) | only in `compose.prod.yml`; `depends_on` postgres healthy, `restart: on-failure:5`, `env_file: .env`. |
+| `postgres` | `postgres:16-alpine` | volume `pgdata`, healthcheck `pg_isready -U outrun -d outrun`, host `5433:5432`, `restart: unless-stopped`, json-file logs 10 MB × 3. Credentials `outrun/outrun`, database `outrun`. |
+| `worker` | built from `Dockerfile` (`node:26-bookworm-slim`, pnpm 12.28, production deps) | only in `compose.prod.yml`; `depends_on` postgres healthy, `restart: on-failure:5`, `env_file: .env`, healthcheck `node src/health.ts --live`, json-file logs 50 MB × 10. |
 
 Compose creates one default bridge network for the project. Inside it the
 worker reaches Postgres at `postgres:5432`; on the host, `pnpm migrate`,
@@ -337,6 +338,9 @@ Ports and bind:
   The site's contract remains `http://127.0.0.1:4176/recompute`.
 - `stop_grace_period: 40s` exceeds the worker's 30 s `SHUTDOWN_GRACE_MS` hard
   exit.
+- The worker healthcheck runs `node src/health.ts --live` every 60 s; exit 2 marks the
+  container unhealthy. Docker's restart policy reacts to exits, not the
+  unhealthy status; the external health-alert timer reports the failure.
 
 The worker image entrypoint is `deploy/entrypoint.ts`. It spawns
 `src/worker.ts`, forwards SIGINT/SIGTERM, and maps exit 78 (`EX_CONFIG`,
@@ -414,6 +418,16 @@ Alert rules:
   Fix the subgraph endpoint or deployment; the worker recovers without a
   restart.
 
+`pnpm health:alert` runs the liveness snapshot (same as `pnpm health --live`,
+without the null-ratio scans) from a 5-minute host systemd timer. It pings
+`HEALTHCHECK_PING_URL` on success and `<url>/fail` on failure, and optionally
+POSTs the report to `HEALTH_ALERT_WEBHOOK` or Telegram
+(`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`). The external dead-man switch
+alerts when pings stop, which is what catches a dead host or timer; the script
+covers `ok: false` and probe failures while the host is alive. The liveness
+report returns empty `sortKeyNullRatios` / `verseSortKeyNullRatios`; run
+`pnpm health` for the full report.
+
 `pnpm health` exiting 2 is the machine-readable form of `ok: false`. The
 data-quality counters (null ratios, unpriced assets, reconcile mismatches) are
 information only and do not flip `ok`.
@@ -425,7 +439,9 @@ information only and do not flip `ok`.
   wall-clock stamp that a backwards clock step can reorder). The patch is
   pinned to the dependency version and guarded by `tests/migrations.test.ts`.
   Never delete, reorder, or rewrite an applied migration; append a new numbered
-  file.
+  file. `migrations/.manifest.json` pins each applied file's SHA-256; register a
+  new file with `pnpm invariants:update`, and changing an applied file fails
+  `pnpm invariants`.
 - **No hot upgrade.** Stop the worker, run `pnpm migrate` with no lane writing,
   then start the worker and run `pnpm backfill` once. The current subgraph must
   expose `totalLeveragedDebt` or the worker's readiness probe refuses to start.
@@ -465,15 +481,26 @@ information only and do not flip `ok`.
 
 ## 11. Verification
 
-`pnpm check` is the local gate: `pnpm typecheck` (`tsc --noEmit`), `pnpm lint`
-(`biome check .`), then `pnpm test` (`vitest run`). `pnpm coverage` runs
+`pnpm check` is the inner gate: `pnpm typecheck` (`tsc --noEmit`), `pnpm lint`
+(`biome check .`), `pnpm invariants`, then `pnpm test` (`vitest run`).
+`pnpm verify` is the delivery gate: the same checks plus `pnpm coverage`, and
+CI runs it. `pnpm invariants` scans source-level red lines: money/verse_id
+conversions, the `migrations/.manifest.json` SHA-256 manifest, lane value
+imports, and the `../OutrunDapp` chain/address cross-check when the sibling
+checkout exists. The frontend vendors the contract fixtures under
+`contracts/outrun-backend/` and its unit tests read them; the same invariants
+check compares the vendored copies. New migrations are registered with
+`pnpm invariants:update`;
+changing an applied migration's hash fails the gate. `pnpm coverage` runs
 `vitest run --coverage` (v8, text-summary/json-summary/html) and enforces the
 `vitest.config.ts` thresholds: lines 88.44, functions 88.65, branches 78.27,
 statements 86.11, plus lines/functions 95 for `src/metrics/derive.ts`; a result
 below any threshold fails the run. CI (`.github/workflows/ci.yml`) provisions
-Postgres 16, sets `DATABASE_URL_TEST` to a TCP URL, runs typecheck, lint, and
-coverage (thresholds enforced), and uploads the coverage report; a second job
-builds the Docker image and renders the compose configuration. A lefthook
+Postgres 16, sets `DATABASE_URL_TEST` to a TCP URL, runs `pnpm audit:deps`
+(production advisories vs `docs/security/accepted-advisories.json`), then
+`pnpm verify`, and uploads the coverage report; a `security` job runs gitleaks
+over the full history, and a `docker` job builds the image and renders the
+compose configuration. A lefthook
 pre-commit hook runs `biome check --write` on staged `.ts`/`.js`/`.json` files
 (`pnpm hooks` installs it).
 
@@ -484,9 +511,10 @@ so they run by default. An explicitly empty value skips them.
 because the suites share one test database and `migrations.test` drops the
 schema mid-file; do not parallelize test files. Tests are laid out under
 `tests/` by domain (`tests/price/`, `tests/structure/`, `tests/worker/`,
-`tests/reconcile/`, `tests/treasury/`, `tests/rollup/`, `tests/properties/`)
-with cross-cutting suites at the top level (`tests/derive.test.ts`,
-`tests/recompute.test.ts`, `tests/migrations.test.ts`, and others).
+`tests/reconcile/`, `tests/treasury/`, `tests/rollup/`, `tests/properties/`,
+`tests/contracts/`) with cross-cutting suites at the top level
+(`tests/derive.test.ts`, `tests/recompute.test.ts`, `tests/migrations.test.ts`,
+`tests/docs.test.ts`, and others).
 
 Benchmarks and their interpretation live in `bench/README.md`:
 `bench-price-lane`, `bench-mixed`, `bench-buckets`, `bench-pool`,

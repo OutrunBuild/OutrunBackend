@@ -120,6 +120,7 @@ const chainsFileSchema = z
   });
 
 const envSchema = z.object({
+  NODE_ENV: z.string().optional(),
   DATABASE_URL: z.string().min(1),
   RECOMPUTE_TOKEN: z.string().min(1),
   PRICE_LANE_MS: z.coerce.number().int().positive().default(600000),
@@ -236,6 +237,13 @@ export function loadConfig(env: Env = process.env, entries?: readonly ChainConfi
       'environment configuration failed validation',
       issueLines(parsedEnv.error),
     );
+  }
+  // The token is the only authentication on the loopback endpoint; a short
+  // placeholder is not a secret. Local development stays permissive.
+  if (parsedEnv.data.NODE_ENV === 'production' && parsedEnv.data.RECOMPUTE_TOKEN.length < 32) {
+    throw new ConfigError('RECOMPUTE_TOKEN is too weak for production', [
+      'use at least 32 characters; do not use change-me or a test token',
+    ]);
   }
   const chainsFile = entries === undefined ? loadChainsFile() : indexEntries(entries);
   const chains = Object.keys(chainsFile)

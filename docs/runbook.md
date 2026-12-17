@@ -17,13 +17,14 @@ docker compose -f docker-compose.yml -f compose.prod.yml <command>
 
 ## Branch protection
 
-Repository branch protection must require the CI `check` job before merging.
+Repository branch protection must require the CI `check` and `security` jobs before merging.
 
 ## First deploy
 
 1. `cp .env.example .env`; set `DATABASE_URL` for host-run commands
-   (`postgres://outrun:outrun@localhost:5433/outrun`), `RECOMPUTE_TOKEN`, and
-   the three `SUBGRAPH_URL_*` values. `chmod 600 .env`.
+   (`postgres://outrun:outrun@localhost:5433/outrun`), `RECOMPUTE_TOKEN` (at
+   least 32 characters in production), and the three `SUBGRAPH_URL_*` values.
+   `chmod 600 .env`.
 2. `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait postgres`
 3. Apply migrations with no worker running. Host: `pnpm migrate` (against
    `localhost:5433`), or in the image:
@@ -42,6 +43,19 @@ Repository branch protection must require the CI `check` job before merging.
    failure. Verify exit 0 and that `chains[].backfillDone` is true for every
    configured chain. Allow one lane cycle before expecting `ok: true` on a
    fresh start.
+
+## Read-only site role
+
+The site reads only `verse_metrics`, `verse_totals`, `sync_state`, and
+`service_heartbeat`. After migrations, provision the role as a database role
+with `CREATEROLE`:
+
+```bash
+psql "$DATABASE_URL" -v ro_password='<secret>' -f deploy/readonly-role.sql
+```
+
+Set the site's server-side `DATABASE_URL` to the `outrun_ro` role. The script
+is idempotent; an existing role keeps its password. Rotate with `ALTER ROLE`.
 
 ## Upgrade
 
@@ -80,9 +94,10 @@ worker busy (exit 78): another instance holds the advisory lock; not restarting
 
 Another worker process holds the Postgres advisory lock. The container exits 0
 because `deploy/entrypoint.ts` maps 78 to 0, so an exit-code monitor sees a
-clean stop; alert on the log line. Container logs use the json-file driver
-(10 MB, 3 files):
-`docker compose -f docker-compose.yml -f compose.prod.yml logs worker`.
+clean stop; alert on the log line. The worker logs use the json-file driver
+(50 MB, 10 files); Postgres uses 10 MB, 3 files. Read them with
+`docker compose -f docker-compose.yml -f compose.prod.yml logs worker`
+(or `... logs postgres`).
 
 Stop the duplicate worker; do not auto-restart in a loop. Exactly one instance
 may hold the lock, so stop the old instance before starting the new one.
@@ -124,6 +139,54 @@ Lane stale: read `docker compose -f docker-compose.yml -f compose.prod.yml logs 
 for the lane's last error, check its dependencies (subgraph, RPC, price feed),
 and restart the worker if it is wedged. Do not edit metric columns by hand;
 fixes go through `dirty` rows and the owning lane.
+
+## Health alerting
+
+`pnpm health:alert` runs the liveness probe (same as `pnpm health --live`; no
+data-quality scans) and delivers the result:
+
+- `HEALTHCHECK_PING_URL` — healthchecks.io-style dead-man switch. Success pings
+  the base URL; failure pings `<url>/fail`.
+- `HEALTH_ALERT_WEBHOOK` — optional JSON webhook, POSTs `{ text, report }`.
+- `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` — optional Telegram message.
+
+Set the channels in `.env` (`chmod 600`; the ping URL and bot token are
+secrets). Run `pnpm health:alert --dry-run` first; it prints the report and
+whether each channel is configured, without sending.
+
+Create the healthchecks.io check with a 5-minute period and a 10-minute grace,
+configure its email/Telegram integration, and copy its ping URL into `.env`.
+The timer runs every 5 minutes with the liveness probe (no null-ratio scans);
+`pnpm health` remains the full report. The timer is what detects a dead host:
+if pings stop, the service alerts after the grace period.
+
+Install the systemd units on the deployment host:
+
+```bash
+sudo cp deploy/systemd/outrun-health-alert.service deploy/systemd/outrun-health-alert.timer /etc/systemd/system/
+# edit WorkingDirectory, EnvironmentFile, ExecStart (absolute node path), User, and Group for the host
+sudo systemctl daemon-reload
+sudo systemctl enable --now outrun-health-alert.timer
+```
+
+Check one run and the timer:
+
+```bash
+sudo systemctl start outrun-health-alert.service
+journalctl -u outrun-health-alert.service -n 20 --no-pager
+systemctl list-timers outrun-health-alert.timer
+```
+
+Test the alert path: stop Postgres to force an immediate probe failure (the
+script exits 1 and pings `/fail` on the next 5-minute tick), or stop the worker
+and wait for the structure/price lane staleness window (10–20 minutes). Confirm
+the notification, recover the service, and confirm the next success ping
+recovers the check.
+
+The timer runs on the host and needs the repo checkout and `pnpm install`; it
+reads `DATABASE_URL` from `.env` (host `localhost:5433`). If the host has no
+checkout, run the same script on the host against the published Postgres port,
+or add it as a sidecar.
 
 ## Recompute unreachable
 

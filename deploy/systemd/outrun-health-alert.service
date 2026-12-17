@@ -1,0 +1,17 @@
+[Unit]
+Description=OutrunBackend health probe and alert
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Edit these paths and the user for the deployment host.
+WorkingDirectory=/opt/outrun-backend
+EnvironmentFile=/opt/outrun-backend/.env
+ExecStart=/usr/bin/env node scripts/health-alert.ts
+User=outrun
+Group=outrun
+Nice=10
+TimeoutStartSec=90
+# Exit 2 is the unhealthy result; the alert itself is the signal, not the unit.
+SuccessExitStatus=0 2
