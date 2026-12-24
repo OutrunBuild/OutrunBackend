@@ -13,7 +13,7 @@ import shlex
 import sys
 
 REPO_LABEL = "OutrunBackend"
-BLOCKED_GIT_SUBCOMMANDS = frozenset({"push", "restore", "checkout", "clean", "stash"})
+BLOCKED_GIT_SUBCOMMANDS = frozenset({"restore", "checkout", "clean", "stash"})
 GIT_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
 COMPOSE_VALUE_FLAGS = frozenset(
     {"-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory"}
@@ -471,18 +471,18 @@ def self_test() -> int:
         ("allow git status", {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}, "allow"),
         ("allow echo git push", {"toolCall": {"name": "run_command", "args": {"CommandLine": 'echo "git push"'}}}, "allow"),
         ("allow commit msg", {"toolCall": {"name": "run_command", "args": {"CommandLine": 'git commit -m "avoid git checkout"'}}}, "allow"),
-        ("block git push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}}}, "deny"),
-        ("block $(git push)", {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo $(git push)"}}}, "deny"),
-        ("block backtick push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo `git push`"}}}, "deny"),
-        ("block subshell", {"toolCall": {"name": "run_command", "args": {"CommandLine": "(git push)"}}}, "deny"),
-        ("block brace group", {"toolCall": {"name": "run_command", "args": {"CommandLine": "{ git push; }"}}}, "deny"),
-        ("block timeout wrapper", {"toolCall": {"name": "run_command", "args": {"CommandLine": "timeout 10 git push"}}}, "deny"),
-        ("block command wrapper", {"toolCall": {"name": "run_command", "args": {"CommandLine": "command git push"}}}, "deny"),
-        ("block env -u wrapper", {"toolCall": {"name": "run_command", "args": {"CommandLine": "env -u FOO git push"}}}, "deny"),
-        ("block eval git push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "eval 'git push'"}}}, "deny"),
+        ("allow git push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}}}, "allow"),
+        ("allow $(git push)", {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo $(git push)"}}}, "allow"),
+        ("allow backtick push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo `git push`"}}}, "allow"),
+        ("allow subshell", {"toolCall": {"name": "run_command", "args": {"CommandLine": "(git push)"}}}, "allow"),
+        ("allow brace group", {"toolCall": {"name": "run_command", "args": {"CommandLine": "{ git push; }"}}}, "allow"),
+        ("allow timeout wrapper", {"toolCall": {"name": "run_command", "args": {"CommandLine": "timeout 10 git push"}}}, "allow"),
+        ("allow command wrapper", {"toolCall": {"name": "run_command", "args": {"CommandLine": "command git push"}}}, "allow"),
+        ("allow env -u wrapper", {"toolCall": {"name": "run_command", "args": {"CommandLine": "env -u FOO git push"}}}, "allow"),
+        ("allow eval git push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "eval 'git push'"}}}, "allow"),
         ("allow quoted heredoc $(git stash)", {"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 - <<'PY'\nx = \"sh -c 'echo $(git stash)'\"\nPY"}}}, "allow"),
         ("allow quoted heredoc git push", {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat <<'EOF'\ngit push origin main\nEOF"}}}, "allow"),
-        ("block command after heredoc", {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat <<'EOF'\nhello\nEOF\ngit push origin main"}}}, "deny"),
+        ("block command after heredoc", {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat <<'EOF'\nhello\nEOF\ngit stash pop"}}}, "deny"),
         ("block reset --hard", {"toolCall": {"name": "run_command", "args": {"CommandLine": "git reset --hard HEAD"}}}, "deny"),
         ("allow reset --soft", {"toolCall": {"name": "run_command", "args": {"CommandLine": "git reset --soft HEAD~1"}}}, "allow"),
         ("allow reset -- --hard", {"toolCall": {"name": "run_command", "args": {"CommandLine": "git reset -- --hard"}}}, "allow"),

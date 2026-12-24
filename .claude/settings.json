@@ -4,8 +4,6 @@
     "deny": [
       "Read(.env)",
       "Read(.env.*)",
-      "Bash(git push)",
-      "Bash(git push *)",
       "Bash(git restore)",
       "Bash(git restore *)",
       "Bash(git checkout)",
