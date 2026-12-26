@@ -3,11 +3,12 @@ import { isAbortError } from '../../redact.ts';
 
 import { errorMessage } from './util.ts';
 
-/** Minimal readiness probe: fails when the deployed indexer lacks either field it
+/** Minimal readiness probe: fails when the deployed indexer lacks any field it
  *  reads (lastActivityAt is the walk cursor; totalLeveragedDebt feeds the genesis
- *  market cap, so an indexer without them must stop the lanes, not be queried). */
+ *  market cap; totalCreditInterest separates GenesisCredit interest from the launch
+ *  threshold, so an indexer without them must stop the lanes, not be queried). */
 const READINESS_QUERY = `query IndexerReadiness {
-  verses(first: 1, orderBy: lastActivityAt, orderDirection: desc) { lastActivityAt totalLeveragedDebt }
+  verses(first: 1, orderBy: lastActivityAt, orderDirection: desc) { lastActivityAt totalLeveragedDebt totalCreditInterest }
 }`;
 
 /**
@@ -47,7 +48,7 @@ export async function probeIndexerReadiness(
   }
   if (!response.ok) return `probe answered HTTP ${response.status}`;
   if (body.errors !== undefined && body.errors.length > 0) {
-    return `indexer lacks lastActivityAt/totalLeveragedDebt: ${body.errors.map((e) => e.message).join('; ')}`;
+    return `indexer lacks lastActivityAt/totalLeveragedDebt/totalCreditInterest: ${body.errors.map((e) => e.message).join('; ')}`;
   }
   const top = body.data?.verses?.[0];
   if (top !== undefined) {

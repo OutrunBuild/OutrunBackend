@@ -46,6 +46,9 @@ export function diffStructure(
   if (row.leverage_interest !== graphRow.leverageInterest.toString()) {
     fields.push('leverage_interest');
   }
+  if (row.credit_interest !== graphRow.creditInterest.toString()) {
+    fields.push('credit_interest');
+  }
   // A stored NULL (unknown value, or a re-read the queue gave up on) differs
   // from every Graph value, so the daily rotation keeps re-queueing it.
   if (row.leverage_debt !== graphRow.leveragedDebt.toString()) fields.push('leverage_debt');
@@ -65,7 +68,7 @@ export function diffStructure(
 
   const threshold = thresholds.get(raiseAsset);
   if (threshold !== undefined && threshold !== null) {
-    const progress = progressOf(legs, threshold);
+    const progress = progressOf(legs, threshold, graphRow.creditInterest);
     if (progress !== null && row.progress_sort !== progress) {
       fields.push('progress_sort');
     }

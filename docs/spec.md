@@ -39,8 +39,12 @@ Units and null semantics:
 
 - Amounts are uAsset 18-decimal base units in `numeric(78,0)`; the code keeps
   the whole path in `BigInt` and never goes through `Number` or floats.
-- `progress_sort` is a 0–100 percentage (6 dp); `staking_apr` is a ratio (the
-  site multiplies by 100); `treasury_usd` is USD with 6 dp.
+- `credit_interest` is the per-chain GenesisCredit-funded slice of
+  `leverage_interest` (indexed from `Verse.totalCreditInterest`); it stays out
+  of the Genesis launch threshold. `progress_sort` is a 0–100 percentage
+  (6 dp) = `(genesis_raised + leverage_interest - credit_interest) /
+  min_total_fund × 100`; `staking_apr` is a ratio (the site multiplies by 100);
+  `treasury_usd` is USD with 6 dp.
 - Unknown is `NULL`, never `0` or an approximation. `size_uasset` NULL means
   never computed. A true zero is stored as `0` only where the schema defines it
   (e.g. `volume_uasset_24h`, an empty `treasury_assets`).
@@ -413,10 +417,10 @@ Alert rules:
   clears the last retryable `dirty(treasury)` on its treasury tick.
 - **Indexer not ready.** `indexer.ready !== true`. The worker writes no metrics
   until the readiness probe passes; it retries with exponential backoff from
-  5 s to 5 min. The probe requires the subgraph to expose `lastActivityAt` and
-  `totalLeveragedDebt`, and the newest verse's `lastActivityAt` to be non-zero.
-  Fix the subgraph endpoint or deployment; the worker recovers without a
-  restart.
+  5 s to 5 min. The probe requires the subgraph to expose `lastActivityAt`,
+  `totalLeveragedDebt`, and `totalCreditInterest`, and the newest verse's
+  `lastActivityAt` to be non-zero. Fix the subgraph endpoint or deployment; the
+  worker recovers without a restart.
 
 `pnpm health:alert` runs the liveness snapshot (same as `pnpm health --live`,
 without the null-ratio scans) from a 5-minute host systemd timer. It pings
@@ -444,8 +448,8 @@ information only and do not flip `ok`.
   `pnpm invariants`.
 - **No hot upgrade.** Stop the worker, run `pnpm migrate` with no lane writing,
   then start the worker and run `pnpm backfill` once. The current subgraph must
-  expose `totalLeveragedDebt` or the worker's readiness probe refuses to start.
-  Verify `pnpm health` and the gate afterward.
+  expose `totalLeveragedDebt` and `totalCreditInterest` or the worker's
+  readiness probe refuses to start. Verify `pnpm health` and the gate afterward.
 - **Backfill.** `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]`
   walks one chain at a time (default: every configured chain) with a resumable
   cursor. `--limit` is a soft cap at Graph-page granularity (minimum 1000): a

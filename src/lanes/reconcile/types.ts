@@ -157,6 +157,7 @@ export type CandidateRow = {
   landed_chain_ids: number[] | null;
   genesis_raised: string;
   leverage_interest: string;
+  credit_interest: string;
   /** NULL means the value is unknown; a diff against the Graph value re-queues the row. */
   leverage_debt: string | null;
   preorder_raised: string;

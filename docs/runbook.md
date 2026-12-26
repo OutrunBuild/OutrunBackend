@@ -123,10 +123,11 @@ reconcile mismatches) do not flip `ok`.
 Indexer not ready: the worker logs `indexer not ready: worker will not write
 metrics until the probe passes` and retries with exponential backoff; until the
 probe passes it writes only the readiness record. The probe requires the
-subgraph to expose `lastActivityAt` and `totalLeveragedDebt`, and the newest
-verse's `lastActivityAt` must be non-zero (zero means the indexer backfill is
-incomplete). Fix the subgraph endpoint or deployment; the worker recovers
-without a restart. Health reports the cause in `indexer.reason`.
+subgraph to expose `lastActivityAt`, `totalLeveragedDebt`, and
+`totalCreditInterest`, and the newest verse's `lastActivityAt` must be non-zero
+(zero means the indexer backfill is incomplete). Fix the subgraph endpoint or
+deployment; the worker recovers without a restart. Health reports the cause in
+`indexer.reason`.
 
 Gate closed: `sync_state.backfill_done` opens only after
 `backfill_cursor.finished === true` and no retryable `dirty(treasury)` row

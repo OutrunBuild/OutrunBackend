@@ -56,6 +56,9 @@ const VERSE_METRICS_COLUMNS: readonly ExpectedColumn[] = [
   // The borrowed principal behind the leveraged leg; NULL means the principal is
   // unknown (no default — unknown is never a fabricated 0).
   ['leverage_debt', 'numeric(78,0)', false, ''],
+  // GenesisCredit-funded slice of leverage interest; excluded from the launch
+  // threshold and 0 until the indexer exposes a credit-funded slice.
+  ['credit_interest', 'numeric(78,0)', true, '0'],
 ];
 
 const VERSE_VOLUME_HOUR_COLUMNS: readonly ExpectedColumn[] = [
@@ -497,14 +500,14 @@ describe('migrations/001_init schema', () => {
   // next run behind the abandoned one instead of racing it for the advisory
   // lock.
   itDb(
-    'steps down the fifteen most recent migrations and restores them on up',
+    'steps down the sixteen most recent migrations and restores them on up',
     async () => {
-      // The fifteen most recent steps: bucket autovacuum, hour-bucket cursor,
+      // The sixteen most recent steps: credit_interest, bucket autovacuum, hour-bucket cursor,
       // autovacuum settings, volume default, rollup sweep head, treasury
       // snapshot, dirty invalidation, rollup APR state, threshold repair,
       // leverage_debt, nullable size, omni_supply backfill, landed rebuild,
       // verse_totals and the stage index.
-      await migrate('down', 15);
+      await migrate('down', 16);
       expect(await publicTables(pool)).toContain('verse_metrics');
       // The rollup-APR down step must remove the lane-state table and its decay index.
       expect(await publicTables(pool)).not.toContain('rollup_apr_state');
@@ -880,16 +883,70 @@ describe('migrations/001_init schema', () => {
       await migrate('up');
       expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
 
-      // Down removes the ten later steps — including the leverage_debt column —
-      // leaving the queued re-reads (they only reprocess rows).
-      await migrate('down', 10);
-      expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
-        'leverage_debt',
-      );
+      // Down removes the eleven later steps — including credit_interest and the
+      // leverage_debt column — leaving the queued re-reads (they only reprocess rows).
+      await migrate('down', 11);
+      const downColumns = (await columnsOf(pool, 'verse_metrics')).map((column) => column[0]);
+      expect(downColumns).not.toContain('credit_interest');
+      expect(downColumns).not.toContain('leverage_debt');
       // The snapshot version column goes with its own down step; the verse_totals
       // row itself survives (the earlier steps stay applied).
       expect((await columnsOf(pool, 'verse_totals')).map((column) => column[0])).not.toContain(
         'treasury_as_of',
+      );
+      expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
+    },
+    20000,
+  );
+
+  itDb(
+    'adds credit_interest and queues every leveraged row for a re-read',
+    async () => {
+      await migrate('down', 0);
+      await migrate('up', 18); // schema before credit_interest; the column does not exist yet
+      // 50: leveraged genesis row -> queued under the real-funds progress rule.
+      // 51: no leveraged interest -> no Credit slice; keeps the 0 default unqueued.
+      // 52: leveraged and already past genesis -> queued too, preserving an organic retry.
+      await pool.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, progress_sort) VALUES
+         ('50', 421614, 'genesis', 20000000000000000000, 2000000000000000000, 100),
+         ('51', 421614, 'genesis', 1000000000000000000, 0, 5),
+         ('52', 84532, 'locked', 5000000000000000000, 1000000000000000000, 50)`,
+      );
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at, last_error)
+       VALUES (84532, '52', 'structure', 3, now(), 'transient')`,
+      );
+
+      await migrate('up', 1);
+
+      const creditRows = await pool.query<{ verse_id: string; credit_interest: string }>(
+        `SELECT verse_id::text AS verse_id, credit_interest::text AS credit_interest
+       FROM verse_metrics ORDER BY verse_id`,
+      );
+      expect(creditRows.rows).toEqual([
+        { verse_id: '50', credit_interest: '0' },
+        { verse_id: '51', credit_interest: '0' },
+        { verse_id: '52', credit_interest: '0' },
+      ]);
+      const queued = await pool.query<{
+        chain_id: number;
+        verse_id: string;
+        attempts: number;
+        last_error: string | null;
+      }>(
+        `SELECT chain_id, verse_id::text AS verse_id, attempts, last_error
+       FROM dirty WHERE lane = 'structure' ORDER BY verse_id`,
+      );
+      expect(queued.rows).toEqual([
+        { chain_id: 421614, verse_id: '50', attempts: 0, last_error: null },
+        { chain_id: 84532, verse_id: '52', attempts: 3, last_error: 'transient' }, // DO NOTHING
+      ]);
+
+      // Down removes the column and leaves the queued re-reads in place.
+      await migrate('down', 1);
+      expect((await columnsOf(pool, 'verse_metrics')).map((column) => column[0])).not.toContain(
+        'credit_interest',
       );
       expect((await pool.query('SELECT count(*)::int AS n FROM dirty')).rows[0]?.n).toBe(2);
     },
@@ -965,15 +1022,11 @@ describe('migrations/001_init schema', () => {
 
         await expect(migrate('up')).resolves.toEqual([]);
         const reverted = await migrate('down', 1);
-        expect(reverted.map((migration) => migration.name)).toEqual([
-          '018_volume_bucket_autovacuum',
-        ]);
+        expect(reverted.map((migration) => migration.name)).toEqual(['019_credit_interest']);
         // The step-shaped ledger does not block anything: the newest migration
         // goes first and comes straight back.
         const reapplied = await migrate('up');
-        expect(reapplied.map((migration) => migration.name)).toEqual([
-          '018_volume_bucket_autovacuum',
-        ]);
+        expect(reapplied.map((migration) => migration.name)).toEqual(['019_credit_interest']);
       } finally {
         for (const row of before.rows) {
           await pool.query('UPDATE pgmigrations SET run_on = $2 WHERE id = $1', [
@@ -1016,6 +1069,7 @@ describe('migrations/001_init schema', () => {
       '016_autovacuum_write_tables',
       '017_hour_bucket_state',
       '018_volume_bucket_autovacuum',
+      '019_credit_interest',
     ]);
 
     const secondUp = await migrate('up');

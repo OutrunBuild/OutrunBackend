@@ -77,6 +77,7 @@ export type FakeVerse = {
   flashGenesis: boolean;
   totalGenesisFunds: string;
   totalLeveragedInterest: string;
+  totalCreditInterest: string;
   totalLeveragedDebt: string;
   totalPreorderFunds: string;
   participantCount: number;
@@ -89,7 +90,7 @@ export type FakeVerse = {
 
 export type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
-export type GraphMode = 'ok' | 'probe-error' | 'probe-zeros' | 'probe-no-debt';
+export type GraphMode = 'ok' | 'probe-error' | 'probe-zeros' | 'probe-no-debt' | 'probe-no-credit';
 
 export function fakeVerse(p: {
   chainId: number;
@@ -100,6 +101,8 @@ export function fakeVerse(p: {
   flash?: boolean;
   normal?: bigint;
   leverage?: bigint;
+  /** GenesisCredit-funded slice of leverage interest; defaults to 0. */
+  credit?: bigint;
   /** Borrowed principal; defaults to ten times the leverage (a 10% rate). */
   debt?: bigint;
   preorder?: bigint;
@@ -118,6 +121,7 @@ export function fakeVerse(p: {
     flashGenesis: p.flash ?? false,
     totalGenesisFunds: (p.normal ?? 0n).toString(),
     totalLeveragedInterest: (p.leverage ?? 0n).toString(),
+    totalCreditInterest: (p.credit ?? 0n).toString(),
     totalLeveragedDebt: (p.debt ?? (p.leverage ?? 0n) * 10n).toString(),
     totalPreorderFunds: (p.preorder ?? 0n).toString(),
     participantCount: p.holders ?? 0,
@@ -180,6 +184,12 @@ export class FakeGraph {
       if (this.mode === 'probe-no-debt') {
         // An indexer that does not expose Verse.totalLeveragedDebt.
         return { errors: [{ message: 'Cannot query field `totalLeveragedDebt` on type `Verse`' }] };
+      }
+      if (this.mode === 'probe-no-credit') {
+        // An indexer that does not expose Verse.totalCreditInterest.
+        return {
+          errors: [{ message: 'Cannot query field `totalCreditInterest` on type `Verse`' }],
+        };
       }
       if (this.mode === 'probe-zeros' && this.rows.length > 0) {
         return { data: { verses: [{ lastActivityAt: '0' }] } };
@@ -464,6 +474,7 @@ export type MetricsRow = {
   created_at: Date | null;
   genesis_raised: string;
   leverage_interest: string;
+  credit_interest: string;
   leverage_debt: string | null;
   preorder_raised: string;
   local_supply: string | null;
@@ -487,7 +498,7 @@ export async function metricsRow(
   const { rows } = await pool.query<MetricsRow>(
     `SELECT m.verse_id::text AS verse_id, m.chain_id, m.stage,
             t.raise_asset, t.flash_genesis, t.landed_chain_ids,
-            m.created_at, m.genesis_raised, m.leverage_interest, m.leverage_debt, m.preorder_raised,
+            m.created_at, m.genesis_raised, m.leverage_interest, m.credit_interest, m.leverage_debt, m.preorder_raised,
             m.local_supply, m.local_holders, t.size_uasset, m.progress_sort,
             t.omni_raised, t.omni_holders, t.omni_supply, t.omni_complete, t.omni_as_of,
             m.ends_at, m.unlocks_at

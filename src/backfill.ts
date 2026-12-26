@@ -216,17 +216,18 @@ async function setBackfillWalkFinished(
 const UPSERT_GUARDED_SQL = `
   INSERT INTO verse_metrics (
     verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
     progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
     $1::numeric, $2, $3, to_timestamp($4::double precision),
-    $5::numeric, $6::numeric, $14::numeric, $7::numeric, $8, $9::numeric,
+    $5::numeric, $6::numeric, $15::numeric, $14::numeric, $7::numeric, $8, $9::numeric,
     $10::numeric, to_timestamp($11::double precision),
     to_timestamp($12::double precision), $13::timestamptz)
   ON CONFLICT (verse_id, chain_id) DO UPDATE SET
     stage = EXCLUDED.stage,
     genesis_raised = EXCLUDED.genesis_raised,
     leverage_interest = EXCLUDED.leverage_interest,
+    credit_interest = EXCLUDED.credit_interest,
     leverage_debt = EXCLUDED.leverage_debt,
     preorder_raised = EXCLUDED.preorder_raised,
     local_holders = EXCLUDED.local_holders,
@@ -437,7 +438,11 @@ async function backfillChain(
       }
       const raiseAsset = resolved ?? verse.uAsset.toLowerCase();
       const threshold = thresholds.get(raiseAsset);
-      const progress = progressOf(legs, threshold === undefined ? null : threshold);
+      const progress = progressOf(
+        legs,
+        threshold === undefined ? null : threshold,
+        verse.creditInterest,
+      );
       const supply = supplies.get(verse.verseId.toString());
       // The shared pacer bills payload rows, not verses: both upserts carry a
       // version guard, so a replayed verse reports 0.
@@ -459,6 +464,7 @@ async function backfillChain(
           verse.unlockTime.toString(),
           versionString,
           verse.leveragedDebt.toString(),
+          verse.creditInterest.toString(),
         ]);
         if ((result.rowCount ?? 0) > 0) written += 1;
         else skipped += 1;

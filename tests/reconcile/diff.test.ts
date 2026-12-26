@@ -269,6 +269,33 @@ describe.skipIf(!databaseUrl)('reconcile lane: diff', () => {
     }
   });
 
+  it('flags a stored credit_interest that does not match the Graph and queues the row', async () => {
+    const graphRow = verse({
+      chainId: CHAIN_A,
+      verseId: 42n,
+      normal: 10n * E18,
+      leverage: 4n * E18,
+      credit: 1n * E18,
+    });
+    const world = await setupWorld([graphRow], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, graphRow, { credit: 0n });
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 1 });
+      expect((await storedRow(pool, CHAIN_A, 42n))?.credit_interest).toBe('0');
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '42', lane: 'structure' },
+      ]);
+      const note = await reconcileNote(pool);
+      expect(note?.mismatches).toEqual([
+        { chainId: CHAIN_A, verseId: '42', fields: ['credit_interest'], dormant: false },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('leaves a matching window untouched and reports a zero diff', async () => {
     const graphRow = verse({
       chainId: CHAIN_A,

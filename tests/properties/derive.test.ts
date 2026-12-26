@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   chainMarketCap,
   progressOf,
+  realFundsOf,
   sumMarketCap,
   type ChainContributionRow,
   type FundraisingLegs,
@@ -15,21 +16,39 @@ const legs = (normal: bigint, leverage: bigint, debt: bigint | null, preorder: b
   ({ normal, leverage, leverageDebt: debt, preorder }) satisfies FundraisingLegs;
 
 describe('derive properties', () => {
-  it('progress is null for a non-positive threshold and bounded when threshold >= peak', () => {
+  it('progress uses real funds and is bounded when threshold >= real funds', () => {
     fc.assert(
-      fc.property(amount, amount, amount, (normal, other, threshold) => {
-        const leverage = other;
-        const peak = normal >= leverage ? normal : leverage;
-        const value = progressOf(legs(normal, leverage, 0n, 0n), threshold);
+      fc.property(amount, amount, amount, amount, (normal, credit, extra, threshold) => {
+        const leverage = credit + extra;
+        const real = realFundsOf(legs(normal, leverage, 0n, 0n), credit);
+        expect(real).toBe(normal + extra);
+        const value = progressOf(legs(normal, leverage, 0n, 0n), threshold, credit);
         if (threshold === 0n) {
           expect(value).toBeNull();
           return;
         }
         expect(value).not.toBeNull();
         expect(value).toMatch(/^\d+\.\d{6}$/);
-        if (threshold >= peak) {
+        if (threshold >= real) {
           expect(Number(value)).toBeLessThanOrEqual(100);
         }
+      }),
+    );
+  });
+
+  it('increasing the credit slice never increases progress for fixed legs', () => {
+    fc.assert(
+      fc.property(amount, amount, amount, amount, (normal, credit, extra, threshold) => {
+        const leverage = credit + extra;
+        const mix = legs(normal, leverage, 0n, 0n);
+        const lowCredit = progressOf(mix, threshold, credit);
+        const highCredit = progressOf(mix, threshold, leverage);
+        if (threshold === 0n) {
+          expect(lowCredit).toBeNull();
+          expect(highCredit).toBeNull();
+          return;
+        }
+        expect(Number(highCredit)).toBeLessThanOrEqual(Number(lowCredit));
       }),
     );
   });

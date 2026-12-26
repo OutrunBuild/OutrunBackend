@@ -61,14 +61,25 @@ export function sizeOf(legs: FundraisingLegs): bigint {
   return legs.normal + legs.leverage;
 }
 
-/** Genesis progress = max(normal, leverage) / threshold × 100, unclamped (>100 stays).
- *  Threshold missing or ≤ 0 → null; a real zero (no raised funds) is 0, not null.
+/** Real uAsset raised toward the Genesis success threshold = normal + (leverage - credit).
+ *  `credit` is the GenesisCredit-funded slice included in `leverage`; preorder and
+ *  borrowed principal never enter the threshold. */
+export function realFundsOf(legs: FundraisingLegs, credit: bigint): bigint {
+  return legs.normal + (legs.leverage - credit);
+}
+
+/** Genesis progress = realFunds / threshold × 100, unclamped (>100 stays).
+ *  Threshold missing or ≤ 0 → null; a real zero (no real funds) is 0, not null.
  *  Truncates at 6 decimals via the single integer division, saturates at numeric(18,6)'s
  *  maximum, and returns the exact decimal text the column expects (six fractional digits). */
-export function progressOf(legs: FundraisingLegs, threshold: bigint | null): string | null {
+export function progressOf(
+  legs: FundraisingLegs,
+  threshold: bigint | null,
+  credit: bigint,
+): string | null {
   if (threshold === null || threshold <= 0n) return null;
-  const peak = legs.normal >= legs.leverage ? legs.normal : legs.leverage;
-  const scaled = (peak * 100n * PROGRESS_SCALE) / threshold;
+  const real = realFundsOf(legs, credit);
+  const scaled = (real * 100n * PROGRESS_SCALE) / threshold;
   const bounded = scaled > PROGRESS_MAX_SCALED ? PROGRESS_MAX_SCALED : scaled;
   const whole = bounded / PROGRESS_SCALE;
   const fraction = (bounded % PROGRESS_SCALE).toString().padStart(6, '0');

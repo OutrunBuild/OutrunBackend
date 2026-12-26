@@ -18,16 +18,17 @@ import type { ExistingVerseRow, RoundContext, SiblingLegRow } from './types.ts';
 const UPSERT_VERSE_SQL = `
   INSERT INTO verse_metrics (
     verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
     progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
     $1::numeric, $2, $3, to_timestamp($4::double precision),
-    $5::numeric, $6::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
+    $5::numeric, $6::numeric, $14::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
     $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO UPDATE SET
     stage = EXCLUDED.stage,
     genesis_raised = EXCLUDED.genesis_raised,
     leverage_interest = EXCLUDED.leverage_interest,
+    credit_interest = EXCLUDED.credit_interest,
     leverage_debt = EXCLUDED.leverage_debt,
     preorder_raised = EXCLUDED.preorder_raised,
     local_holders = EXCLUDED.local_holders,
@@ -108,7 +109,11 @@ export async function writeVerse(
   }
   const raiseAsset = resolved ?? verse.uAsset.toLowerCase();
   const threshold = ctx.thresholds.get(chainId)?.get(raiseAsset);
-  const progress = progressOf(legs, threshold === undefined ? null : threshold);
+  const progress = progressOf(
+    legs,
+    threshold === undefined ? null : threshold,
+    verse.creditInterest,
+  );
 
   // The verse's landed set is derived from verified row presence only — this
   // chain's row (written below) plus every stored sibling row — never from
@@ -213,6 +218,7 @@ export async function writeVerse(
     verse.endTime.toString(),
     verse.unlockTime.toString(),
     verse.leveragedDebt.toString(),
+    verse.creditInterest.toString(),
   ]);
   await ctx.pacer.pace(verseWrite.rowCount ?? 0, ctx.deps.signal);
   // Identity + verse-level size: one row per verse, independent of chain count.

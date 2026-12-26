@@ -82,7 +82,11 @@ export async function insertMissingRow(
   }
   const raiseAsset = resolved ?? graphRow.uAsset.toLowerCase();
   const threshold = thresholds.get(raiseAsset);
-  const progress = progressOf(legs, threshold === undefined ? null : threshold);
+  const progress = progressOf(
+    legs,
+    threshold === undefined ? null : threshold,
+    graphRow.creditInterest,
+  );
   try {
     const result = await query(deps.pool, INSERT_MISSING_SQL, [
       graphRow.verseId.toString(),
@@ -97,6 +101,7 @@ export async function insertMissingRow(
       graphRow.endTime.toString(),
       graphRow.unlockTime.toString(),
       graphRow.leveragedDebt.toString(),
+      graphRow.creditInterest.toString(),
     ]);
     // Each payload insert bills the shared pacer its affected-row count (the
     // budget counts row versions); the dirty enqueues above are bookkeeping and

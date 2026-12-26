@@ -6,6 +6,7 @@ const CANDIDATE_COLUMNS = `
   t.landed_chain_ids,
   m.genesis_raised::text AS genesis_raised,
   m.leverage_interest::text AS leverage_interest,
+  m.credit_interest::text AS credit_interest,
   m.leverage_debt::text AS leverage_debt,
   m.preorder_raised::text AS preorder_raised,
   m.local_holders,
@@ -113,11 +114,11 @@ export const PREVIOUS_STATE_SQL = `
 export const INSERT_MISSING_SQL = `
   INSERT INTO verse_metrics (
     verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
     progress_sort, ends_at, unlocks_at, updated_at)
   VALUES (
     $1::numeric, $2, $3, to_timestamp($4::double precision),
-    $5::numeric, $6::numeric, $12::numeric, $7::numeric, $8, NULL,
+    $5::numeric, $6::numeric, $13::numeric, $12::numeric, $7::numeric, $8, NULL,
     $9::numeric, to_timestamp($10::double precision),
     to_timestamp($11::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO NOTHING`;

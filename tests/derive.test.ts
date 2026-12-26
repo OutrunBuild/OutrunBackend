@@ -4,6 +4,7 @@ import {
   chainMarketCap,
   marketValueUasset,
   progressOf,
+  realFundsOf,
   sizeOf,
   storedLeverageDebt,
   sumMarketCap,
@@ -37,48 +38,68 @@ describe('sizeOf', () => {
   });
 });
 
+describe('realFundsOf', () => {
+  it('sums normal + leverage - credit and excludes preorder/borrowed principal', () => {
+    expect(realFundsOf(legs, 10n * E18)).toBe(130n * E18);
+    expect(
+      realFundsOf(
+        { normal: 0n, leverage: 30n * E18, leverageDebt: 300n * E18, preorder: 999n * E18 },
+        30n * E18,
+      ),
+    ).toBe(0n);
+  });
+});
+
 describe('progressOf', () => {
-  it('divides max(normal, leverage) — not the sum — by threshold × 100', () => {
-    // max(30, 10) / 20 × 100 = 150 (a sum would give 200)
+  it('divides normal + leverage - credit by threshold × 100', () => {
+    // 30 + 10 = 40 / 20 × 100 = 200 (max would give 150; old max semantics are gone)
     const mix: FundraisingLegs = {
       normal: 30n * E18,
       leverage: 10n * E18,
       leverageDebt: 0n,
       preorder: 0n,
     };
-    expect(progressOf(mix, 20n * E18)).toBe('150.000000');
+    expect(progressOf(mix, 20n * E18, 0n)).toBe('200.000000');
   });
 
-  it('takes the leverage leg when it is the larger one', () => {
-    const mix: FundraisingLegs = {
-      normal: 10n * E18,
+  it('excludes the GenesisCredit slice from the threshold numerator', () => {
+    const creditOnly: FundraisingLegs = {
+      normal: 0n,
       leverage: 30n * E18,
-      leverageDebt: 0n,
+      leverageDebt: 300n * E18,
       preorder: 0n,
     };
-    expect(progressOf(mix, 20n * E18)).toBe('150.000000');
+    expect(progressOf(creditOnly, 20n * E18, 30n * E18)).toBe('0.000000');
+    const mixed: FundraisingLegs = {
+      normal: 30n * E18,
+      leverage: 30n * E18,
+      leverageDebt: 300n * E18,
+      preorder: 0n,
+    };
+    // Real funds = 30 + (30 - 10) = 50; 50 / 25 × 100 = 200.
+    expect(progressOf(mixed, 25n * E18, 10n * E18)).toBe('200.000000');
   });
 
   it('does not clamp above 100%', () => {
-    expect(progressOf(legs, 50n * E18)).toBe('200.000000'); // max(100, 40) / 50 × 100
+    expect(progressOf(legs, 50n * E18, 0n)).toBe('280.000000'); // (100 + 40) / 50 × 100
   });
 
-  it('returns 0 for zero legs over a positive threshold (real zero, not null)', () => {
-    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18)).toBe(
+  it('returns 0 for zero real funds over a positive threshold (real zero, not null)', () => {
+    expect(progressOf({ normal: 0n, leverage: 0n, leverageDebt: 0n, preorder: 0n }, E18, 0n)).toBe(
       '0.000000',
     );
   });
 
   it('returns null when threshold is 0, negative, or missing', () => {
-    expect(progressOf(legs, 0n)).toBeNull();
-    expect(progressOf(legs, -1n)).toBeNull();
-    expect(progressOf(legs, null)).toBeNull();
+    expect(progressOf(legs, 0n, 0n)).toBeNull();
+    expect(progressOf(legs, -1n, 0n)).toBeNull();
+    expect(progressOf(legs, null, 0n)).toBeNull();
   });
 
   it('truncates to the numeric(18,6) persisted precision, integer math first', () => {
     // 1 / 3 × 100 = 33.333333… → truncates at 6 decimals, never through a float sum
     const one: FundraisingLegs = { normal: 1n, leverage: 0n, leverageDebt: 0n, preorder: 0n };
-    expect(progressOf(one, 3n)).toBe('33.333333');
+    expect(progressOf(one, 3n, 0n)).toBe('33.333333');
   });
 
   it('keeps the 6th decimal exact above a 2^33 quotient (Number division would round it)', () => {
@@ -90,7 +111,7 @@ describe('progressOf', () => {
       leverageDebt: 0n,
       preorder: 0n,
     };
-    expect(progressOf(extreme, 100_000_000n)).toBe('8589934592.000001');
+    expect(progressOf(extreme, 100_000_000n, 0n)).toBe('8589934592.000001');
   });
 
   it('saturates at numeric(18,6) max instead of returning an unstorable value', () => {
@@ -101,9 +122,9 @@ describe('progressOf', () => {
       leverageDebt: 0n,
       preorder: 0n,
     };
-    expect(progressOf(dust, 1n)).toBe('999999999999.999999');
+    expect(progressOf(dust, 1n, 0n)).toBe('999999999999.999999');
     // One raw unit less still fits the column exactly.
-    expect(progressOf({ ...dust, normal: 9_999_999_999n }, 1n)).toBe('999999999900.000000');
+    expect(progressOf({ ...dust, normal: 9_999_999_999n }, 1n, 0n)).toBe('999999999900.000000');
   });
 });
 

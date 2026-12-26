@@ -29,6 +29,7 @@ type FakeVerse = {
   flashGenesis: boolean;
   totalGenesisFunds: string;
   totalLeveragedInterest: string;
+  totalCreditInterest: string;
   totalLeveragedDebt: string;
   totalPreorderFunds: string;
   participantCount: number;
@@ -114,6 +115,7 @@ function buildDataset(): FakeVerse[] {
       flashGenesis: i % 2 === 0,
       totalGenesisFunds: (BigInt(i + 1) * 10n ** 18n).toString(),
       totalLeveragedInterest: (BigInt(i) * 5n * 10n ** 17n).toString(),
+      totalCreditInterest: (BigInt(i) * 3n * 10n ** 17n).toString(),
       totalLeveragedDebt: (BigInt(i) * 5n * 10n ** 18n).toString(),
       totalPreorderFunds: (BigInt(i) * 10n ** 17n).toString(),
       participantCount: i,
@@ -366,6 +368,7 @@ describe('createGraphReader / fetchChangedVerses', () => {
       flashGenesis: false,
       genesisRaised: 1_500n * 10n ** 18n,
       leverageInterest: 1_499n * 5n * 10n ** 17n,
+      creditInterest: 1_499n * 3n * 10n ** 17n,
       leveragedDebt: 1_499n * 5n * 10n ** 18n,
       preorderRaised: 1_499n * 10n ** 17n,
       participantCount: 1499,

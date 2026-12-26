@@ -46,6 +46,7 @@ describe.skipIf(!databaseUrl)('reconcile lane: missing rows', () => {
       stage: 'genesis',
       normal: 100n * E18,
       leverage: 40n * E18,
+      credit: 10n * E18,
       preorder: 999n * E18,
       holders: 11,
       landed: [CHAIN_A],
@@ -60,6 +61,7 @@ describe.skipIf(!databaseUrl)('reconcile lane: missing rows', () => {
       expect(stored?.stage).toBe('genesis');
       expect(stored?.genesis_raised).toBe((100n * E18).toString());
       expect(stored?.leverage_interest).toBe((40n * E18).toString());
+      expect(stored?.credit_interest).toBe((10n * E18).toString());
       // The borrowed principal comes with the first-sight insert (10x the interest here).
       expect(stored?.leverage_debt).toBe((400n * E18).toString());
       expect(stored?.local_holders).toBe(11);

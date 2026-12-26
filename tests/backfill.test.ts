@@ -55,6 +55,7 @@ function verseRow(
     flashGenesis: false,
     genesisRaised: E18,
     leverageInterest: 0n,
+    creditInterest: 0n,
     leveragedDebt: 0n,
     preorderRaised: 0n,
     participantCount: 3,
@@ -497,9 +498,13 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(ids.rows.map((row) => row.verse_id)).toEqual(['3', '5', '9']);
   });
 
-  it('stores the leveraged principal the indexer reports next to the interest', async () => {
+  it('stores the leveraged principal and credit slice the indexer reports next to the interest', async () => {
     const rows = [
-      verseRow(CHAIN_A, 12n, 1_000n, { leverageInterest: 4n * E18, leveragedDebt: 40n * E18 }),
+      verseRow(CHAIN_A, 12n, 1_000n, {
+        leverageInterest: 4n * E18,
+        creditInterest: 1n * E18,
+        leveragedDebt: 40n * E18,
+      }),
     ];
     const reader = new FakeReader(rows, 10);
     const treasury = createFakeTreasury(new Set(['12']));
@@ -508,14 +513,18 @@ describe.skipIf(!databaseUrl)('backfill', () => {
     expect(result.chains[0]).toMatchObject({ written: 1, done: true });
     const { rows: stored } = await pool.query<{
       leverage_interest: string;
+      credit_interest: string;
       leverage_debt: string;
     }>(
-      `SELECT leverage_interest::text AS leverage_interest, leverage_debt::text AS leverage_debt
+      `SELECT leverage_interest::text AS leverage_interest,
+              credit_interest::text AS credit_interest,
+              leverage_debt::text AS leverage_debt
        FROM verse_metrics WHERE chain_id = $1 AND verse_id = '12'`,
       [CHAIN_A],
     );
     expect(stored[0]).toEqual({
       leverage_interest: (4n * E18).toString(),
+      credit_interest: (1n * E18).toString(),
       leverage_debt: (40n * E18).toString(),
     });
   });

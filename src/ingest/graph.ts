@@ -38,7 +38,12 @@ export type VerseRow = {
   stage: string;
   flashGenesis: boolean;
   genesisRaised: bigint;
+  /** Leveraged interest leg (totalLeveragedInterest): real-uAsset interest plus
+   *  GenesisCredit-funded interest. */
   leverageInterest: bigint;
+  /** GenesisCredit-funded slice included in leverageInterest (totalCreditInterest);
+   *  excluded from the genesis launch threshold. */
+  creditInterest: bigint;
   /** Leveraged principal the launcher borrowed into genesis (schema
    *  `totalLeveragedDebt` = POLend `getTotalLeveragedDebt`). The genesis market cap is
    *  funded from normal + this; `leverageInterest` is only the interest the user paid. */
@@ -149,6 +154,7 @@ const VERSE_FIELDS = `
     flashGenesis
     totalGenesisFunds
     totalLeveragedInterest
+    totalCreditInterest
     totalLeveragedDebt
     totalPreorderFunds
     participantCount
@@ -276,6 +282,7 @@ type GraphVersePayload = {
   flashGenesis: boolean;
   totalGenesisFunds: string;
   totalLeveragedInterest: string;
+  totalCreditInterest: string;
   totalLeveragedDebt: string;
   totalPreorderFunds: string;
   participantCount: number;
@@ -461,6 +468,7 @@ function decodeVerse(payload: GraphVersePayload, chainId: number): VerseRow {
     flashGenesis: payload.flashGenesis,
     genesisRaised: BigInt(payload.totalGenesisFunds),
     leverageInterest: BigInt(payload.totalLeveragedInterest),
+    creditInterest: BigInt(payload.totalCreditInterest),
     leveragedDebt: BigInt(payload.totalLeveragedDebt),
     preorderRaised: BigInt(payload.totalPreorderFunds),
     participantCount: payload.participantCount,

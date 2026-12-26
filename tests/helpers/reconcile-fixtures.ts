@@ -315,6 +315,8 @@ export type VerseSpec = {
   flash?: boolean;
   normal?: bigint;
   leverage?: bigint;
+  /** GenesisCredit-funded slice of leverage interest; defaults to 0. */
+  credit?: bigint;
   /** Leveraged principal; defaults to ten times the interest (a 10% rate). */
   debt?: bigint;
   preorder?: bigint;
@@ -336,6 +338,7 @@ export function verse(spec: VerseSpec): VerseRow {
     flashGenesis: spec.flash ?? false,
     genesisRaised: spec.normal ?? 0n,
     leverageInterest: spec.leverage ?? 0n,
+    creditInterest: spec.credit ?? 0n,
     leveragedDebt: spec.debt ?? (spec.leverage ?? 0n) * 10n,
     preorderRaised: spec.preorder ?? 0n,
     participantCount: spec.holders ?? 0,
@@ -355,6 +358,8 @@ export type InsertOverrides = {
   createdAt?: number;
   normal?: bigint;
   leverage?: bigint;
+  /** Stored credit_interest; defaults to 0. */
+  credit?: bigint;
   /** Stored leverage_debt; defaults to ten times the leverage, null = unknown. */
   debt?: bigint | null;
   preorder?: bigint;
@@ -379,11 +384,11 @@ export async function insertRow(
   await pool.query(
     `INSERT INTO verse_metrics (
        verse_id, chain_id, stage, created_at,
-       genesis_raised, leverage_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+       genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
        progress_sort, ends_at, unlocks_at
      ) VALUES (
        $1::numeric, $2, $3, to_timestamp($4::double precision),
-       $5::numeric, $6::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
+       $5::numeric, $6::numeric, $14::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
        $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision)
      )`,
     [
@@ -402,6 +407,7 @@ export async function insertRow(
       overrides.debt === null
         ? null
         : (overrides.debt ?? (overrides.leverage ?? 0n) * 10n).toString(),
+      (overrides.credit ?? 0n).toString(),
     ],
   );
   const defaultSize = (overrides.normal ?? 0n) + (overrides.leverage ?? 0n);
@@ -448,6 +454,7 @@ export async function insertFromVerse(
     createdAt: Number(graphRow.registeredAtTimestamp),
     normal: graphRow.genesisRaised,
     leverage: graphRow.leverageInterest,
+    credit: graphRow.creditInterest,
     debt: graphRow.leveragedDebt,
     preorder: graphRow.preorderRaised,
     holders: graphRow.participantCount,
@@ -479,6 +486,7 @@ export type StoredRow = {
   local_holders: number | null;
   genesis_raised: string;
   leverage_interest: string;
+  credit_interest: string;
   leverage_debt: string | null;
   treasury_assets: unknown;
   treasury_usd: string | null;
@@ -493,7 +501,9 @@ export async function storedRow(
     `SELECT m.stage, t.size_uasset::text AS size_uasset,
             m.local_supply::text AS local_supply,
             m.local_holders, m.genesis_raised::text AS genesis_raised,
-            m.leverage_interest::text AS leverage_interest, m.leverage_debt::text AS leverage_debt,
+            m.leverage_interest::text AS leverage_interest,
+            m.credit_interest::text AS credit_interest,
+            m.leverage_debt::text AS leverage_debt,
             t.treasury_assets, t.treasury_usd::text AS treasury_usd
      FROM verse_metrics m
      LEFT JOIN verse_totals t ON t.verse_id = m.verse_id

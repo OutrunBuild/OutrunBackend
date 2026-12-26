@@ -51,7 +51,7 @@ describe.skipIf(!databaseUrl)('structure lane: readiness', () => {
           {
             chainId: CHAIN_A,
             reason:
-              'indexer lacks lastActivityAt/totalLeveragedDebt: Cannot query field `lastActivityAt` on type `Verse`',
+              'indexer lacks lastActivityAt/totalLeveragedDebt/totalCreditInterest: Cannot query field `lastActivityAt` on type `Verse`',
           },
         ],
       });
@@ -110,7 +110,34 @@ describe.skipIf(!databaseUrl)('structure lane: readiness', () => {
           {
             chainId: CHAIN_A,
             reason:
-              'indexer lacks lastActivityAt/totalLeveragedDebt: Cannot query field `totalLeveragedDebt` on type `Verse`',
+              'indexer lacks lastActivityAt/totalLeveragedDebt/totalCreditInterest: Cannot query field `totalLeveragedDebt` on type `Verse`',
+          },
+        ],
+      });
+      expect(await metricsCount(pool)).toBe(0);
+      expect(await syncStateCount(pool)).toBe(0);
+      expect(await dirtyRows(pool)).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('writes nothing when the indexer lacks totalCreditInterest', async () => {
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ]);
+    world.graphA.mode = 'probe-no-credit';
+    try {
+      expect(await probeIndexerReadiness(world.graphA.url, 1_000)).toContain('totalCreditInterest');
+      const result = await world.run();
+      expect(result).toEqual({
+        scanned: 0,
+        written: 0,
+        notReady: [
+          {
+            chainId: CHAIN_A,
+            reason:
+              'indexer lacks lastActivityAt/totalLeveragedDebt/totalCreditInterest: Cannot query field `totalCreditInterest` on type `Verse`',
           },
         ],
       });
@@ -214,7 +241,7 @@ describe.skipIf(!databaseUrl)('structure lane: readiness', () => {
       );
       expect(result.notReady?.map((chain) => chain.chainId)).toEqual(probed);
       const reasonOf: Record<number, RegExp> = {
-        [CHAIN_A]: /indexer lacks lastActivityAt\/totalLeveragedDebt/,
+        [CHAIN_A]: /indexer lacks lastActivityAt\/totalLeveragedDebt\/totalCreditInterest/,
         [CHAIN_B]: /lastActivityAt = 0/,
       };
       for (const chain of result.notReady ?? [])

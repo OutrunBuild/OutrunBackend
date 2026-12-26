@@ -45,6 +45,7 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         ts: 1_700_000_100n,
         normal: 100n * E18,
         leverage: 40n * E18,
+        credit: 10n * E18,
         preorder: 999n * E18,
         holders: 11,
         landed: [CHAIN_A],
@@ -73,14 +74,15 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       expect(epochOf(verse7?.created_at ?? null)).toBe(1_700_000_100 - 1_000);
       expect(verse7?.genesis_raised).toBe((100n * E18).toString());
       expect(verse7?.leverage_interest).toBe((40n * E18).toString());
+      expect(verse7?.credit_interest).toBe((10n * E18).toString());
       // the borrowed principal behind the leveraged leg travels with the row
       expect(verse7?.leverage_debt).toBe((400n * E18).toString());
       expect(verse7?.preorder_raised).toBe((999n * E18).toString());
       expect(verse7?.local_holders).toBe(11);
       // size = normal + leverage, preorder excluded
       expect(verse7?.size_uasset).toBe((140n * E18).toString());
-      // progress = max(100, 40) / 20 × 100
-      expect(verse7?.progress_sort).toBe('500.000000');
+      // progress = real funds (100 + 40 - 10) / 20 × 100; credit is excluded
+      expect(verse7?.progress_sort).toBe('650.000000');
       expect(epochOf(verse7?.ends_at ?? null)).toBe(1_700_000_100 + 100_000);
       expect(epochOf(verse7?.unlocks_at ?? null)).toBe(1_700_000_100 + 200_000);
       // single-chain verse: omni = own values, complete, as-of unknown this round
@@ -156,6 +158,7 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
         flashGenesis: row.flashGenesis,
         genesisRaised: BigInt(row.totalGenesisFunds),
         leverageInterest: BigInt(row.totalLeveragedInterest),
+        creditInterest: BigInt(row.totalCreditInterest),
         leveragedDebt: BigInt(row.totalLeveragedDebt),
         preorderRaised: BigInt(row.totalPreorderFunds),
         participantCount: row.participantCount,

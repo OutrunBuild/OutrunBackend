@@ -37,12 +37,13 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
     try {
       // Seed rows directly: the threshold path must not need any verse activity.
       await pool.query(
-        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, preorder_raised, progress_sort)
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, credit_interest, preorder_raised, progress_sort)
          VALUES
-           (1, $1::int, 'genesis', 10, 4, 0, 1),
-           (2, $1::int, 'genesis', 1, 0, 0, 2),
-           (3, $1::int, 'genesis', 2, 2, 0, 3),
-           (5, $2::int, 'genesis', 5, 5, 0, 4)`,
+           (1, $1::int, 'genesis', 10, 4, 1, 0, 1),
+           (2, $1::int, 'genesis', 1, 0, 0, 0, 2),
+           (3, $1::int, 'genesis', 2, 2, 0, 0, 3),
+           (5, $2::int, 'genesis', 5, 5, 0, 0, 4),
+           (6, $1::int, 'genesis', 0, 5, 5, 0, 5)`,
         [CHAIN_A, CHAIN_B],
       );
       await pool.query(
@@ -51,7 +52,8 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
            (1, 'UUSD', false, ARRAY[$1::int], 14),
            (2, 'UUSD', false, ARRAY[$1::int], 1),
            (3, 'UETH', false, ARRAY[$1::int], 4),
-           (5, 'UUSD', false, ARRAY[$2::int], 10)`,
+           (5, 'UUSD', false, ARRAY[$2::int], 10),
+           (6, 'UUSD', false, ARRAY[$1::int], 5)`,
         [CHAIN_A, CHAIN_B],
       );
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n);
@@ -78,9 +80,10 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
         );
         return rows[0]?.observed_at?.getTime() ?? Number.NaN;
       };
-      expect(await progressOf1('1')).toBe('50.000000'); // max(10, 4) / 20 × 100
+      expect(await progressOf1('1')).toBe('65.000000'); // (10 + 4 - 1) / 20 × 100
       expect(await progressOf1('2')).toBe('5.000000');
       expect(await progressOf1('3')).toBe('3.000000'); // (A, UETH) untouched: threshold not configured
+      expect(await progressOf1('6')).toBe('0.000000'); // pure GenesisCredit leverage: excluded
       // Park both markers on one fixed instant: round 2 is judged against that constant,
       // never against an earlier wall-clock reading (this host's clock steps backwards).
       const parkedAt = Date.UTC(2000, 0, 1);
@@ -89,7 +92,7 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
       // Round 2: only chain A's threshold changes.
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 25n);
       await world.run();
-      expect(await progressOf1('1')).toBe('40.000000'); // max(10,4) / 25 × 100
+      expect(await progressOf1('1')).toBe('52.000000'); // 13 / 25 × 100
       expect(await progressOf1('2')).toBe('4.000000');
       // The changed chain's marker is rewritten; the unchanged chain's is left alone —
       // an already-synced threshold skips its batch instead of recomputing the same values.
@@ -103,12 +106,12 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
         'SELECT progress_sort::text FROM verse_metrics WHERE chain_id = $1 AND verse_id = 5',
         [CHAIN_B],
       );
-      expect(chainB[0]?.progress_sort).toBe('25.000000'); // max(5,5) / 20 × 100, set in round 1, untouched in round 2
+      expect(chainB[0]?.progress_sort).toBe('50.000000'); // (5 + 5) / 20 × 100, set in round 1, untouched in round 2
 
-      // Round 3: a threshold of 3 exercises the truncation at 6 decimals (1/3).
+      // Round 3: a threshold of 3 exercises the truncation at 6 decimals.
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 3n);
       await world.run();
-      expect(await progressOf1('1')).toBe('333.333333'); // 10 / 3 × 100 truncated
+      expect(await progressOf1('1')).toBe('433.333333'); // 13 / 3 × 100 truncated
       expect(await progressOf1('2')).toBe('33.333333');
     } finally {
       await world.pool.end();

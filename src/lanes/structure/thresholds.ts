@@ -18,8 +18,8 @@ const PROGRESS_BATCH_WRITE_SQL = `
         WHEN $3::numeric <= 0 THEN NULL
         ELSE LEAST(
           trunc(
-            ((GREATEST(m.genesis_raised, m.leverage_interest) * 100000000
-              - (GREATEST(m.genesis_raised, m.leverage_interest) * 100000000) % $3::numeric)
+            (((m.genesis_raised + m.leverage_interest - m.credit_interest) * 100000000
+              - ((m.genesis_raised + m.leverage_interest - m.credit_interest) * 100000000) % $3::numeric)
              / $3::numeric) / 1000000, 6),
           999999999999.999999)
       END,

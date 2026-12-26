@@ -53,6 +53,7 @@ type FakeVerse = {
   flashGenesis: boolean;
   totalGenesisFunds: string;
   totalLeveragedInterest: string;
+  totalCreditInterest: string;
   totalLeveragedDebt: string;
   totalPreorderFunds: string;
   participantCount: number;
@@ -68,6 +69,7 @@ function fakeVerse(p: {
   ts: bigint;
   normal?: bigint;
   leverage?: bigint;
+  credit?: bigint;
   holders?: number;
   stage?: string;
 }): FakeVerse {
@@ -80,6 +82,7 @@ function fakeVerse(p: {
     flashGenesis: false,
     totalGenesisFunds: (p.normal ?? 0n).toString(),
     totalLeveragedInterest: (p.leverage ?? 0n).toString(),
+    totalCreditInterest: (p.credit ?? 0n).toString(),
     totalLeveragedDebt: ((p.leverage ?? 0n) * 10n).toString(),
     totalPreorderFunds: '0',
     participantCount: p.holders ?? 0,
@@ -574,7 +577,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
     expect(await response.json()).toEqual({
       ok: false,
       error:
-        'indexer not ready on chain 421614: indexer lacks lastActivityAt/totalLeveragedDebt: ' +
+        'indexer not ready on chain 421614: indexer lacks lastActivityAt/totalLeveragedDebt/totalCreditInterest: ' +
         'Cannot query field `lastActivityAt` on type `Verse`',
     });
     expect(await rowCount(world.pool)).toBe(0);
