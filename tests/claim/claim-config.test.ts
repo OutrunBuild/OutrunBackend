@@ -1,0 +1,644 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  campaignStatus,
+  chainStatus,
+  defaultTargetChainId,
+  ENVIRONMENT_CHAINS,
+  resolveChainId,
+  type ClaimChainStatus,
+} from '../../src/claim/chains.ts';
+import {
+  ClaimConfigError,
+  loadClaimConfig,
+  parseClaimChainsConfig,
+  type ClaimChainConfig,
+} from '../../src/claim/config.ts';
+import {
+  API_TOKEN,
+  BASE_CREDIT,
+  BASE_DISTRIBUTOR,
+  ETH_CREDIT,
+  ETH_DISTRIBUTOR,
+} from '../helpers/claim-fixtures.ts';
+
+function mainnetChainTemplate(): ClaimChainConfig[] {
+  return parseClaimChainsConfig(
+    {
+      chains: [
+        {
+          key: 'ethereum',
+          chainId: ENVIRONMENT_CHAINS.mainnet.ethereum,
+          enabled: true,
+          tracked: true,
+          distributor: '0x0000000000000000000000000000000000000001',
+          credit: '0x0000000000000000000000000000000000000002',
+          rpcUrl: 'https://ethereum.invalid',
+          capWei: '1',
+          startBlock: '1',
+          voucherPool: {
+            poolId: '1',
+            claimChainId: 1,
+            capWei: '1',
+            maxClaimAmountWei: '1',
+          },
+        },
+        {
+          key: 'bsc',
+          chainId: ENVIRONMENT_CHAINS.mainnet.bsc,
+          enabled: true,
+          tracked: true,
+          distributor: '0x0000000000000000000000000000000000000003',
+          credit: '0x0000000000000000000000000000000000000004',
+          rpcUrl: 'https://bsc.invalid',
+          capWei: '1',
+          startBlock: '2',
+        },
+        {
+          key: 'base',
+          chainId: ENVIRONMENT_CHAINS.mainnet.base,
+          enabled: true,
+          tracked: true,
+          distributor: '0x0000000000000000000000000000000000000005',
+          credit: '0x0000000000000000000000000000000000000006',
+          rpcUrl: 'https://base.invalid',
+          capWei: '1',
+          startBlock: '3',
+        },
+      ],
+    },
+    'mainnet',
+  );
+}
+
+function baseEnv(): Record<string, string | undefined> {
+  return {
+    CLAIM_ENVIRONMENT: 'testnet',
+    CLAIM_API_TOKEN: API_TOKEN,
+    CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+    CLAIM_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
+    CLAIM_ETHEREUM_CREDIT: ETH_CREDIT,
+    CLAIM_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
+    CLAIM_BASE_CREDIT: BASE_CREDIT,
+    CLAIM_ETHEREUM_START_BLOCK: '100',
+    CLAIM_BASE_START_BLOCK: '200',
+  };
+}
+
+function jsonEnv(
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  return {
+    CLAIM_ENVIRONMENT: 'testnet',
+    CLAIM_API_TOKEN: API_TOKEN,
+    CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+    ...extra,
+  };
+}
+
+const ethChainJson = {
+  key: 'ethereum',
+  chainId: 11155111,
+  enabled: true,
+  tracked: true,
+  distributor: ETH_DISTRIBUTOR,
+  credit: ETH_CREDIT,
+  rpcUrl: 'http://fake-eth',
+  capWei: '160000000000000000000',
+  startBlock: '100',
+  voucherPool: {
+    poolId: '1',
+    claimChainId: 11155111,
+    capWei: '25000000000000000000',
+    maxClaimAmountWei: '300000000000000000000',
+  },
+};
+
+const baseChainJson = {
+  key: 'base',
+  chainId: 84532,
+  enabled: true,
+  tracked: true,
+  distributor: BASE_DISTRIBUTOR,
+  credit: BASE_CREDIT,
+  rpcUrl: 'http://fake-base',
+  capWei: '160000000000000000000',
+  startBlock: '200',
+};
+
+describe('claim chains helpers', () => {
+  it('derives status and default target chain rules', () => {
+    expect(chainStatus(100, false, 0, 0)).toBe('active');
+    expect(chainStatus(100, false, 200, 0)).toBe('not_started');
+    expect(chainStatus(100, false, 0, 50)).toBe('ended');
+    expect(chainStatus(100, true, 0, 0)).toBe('paused');
+    expect(campaignStatus(['ended', 'paused'])).toBe('paused');
+    expect(campaignStatus(['ended'])).toBe('ended');
+    expect(campaignStatus(['not_started', 'ended'])).toBe('not_started');
+    expect(campaignStatus(['unavailable'])).toBe('unavailable');
+    expect(campaignStatus([] as ClaimChainStatus[])).toBe('unavailable');
+    expect(defaultTargetChainId('testnet', 'bsc', [11155111, 84532])).toBe(11155111);
+    expect(defaultTargetChainId('testnet', 'base', [11155111, 84532])).toBe(84532);
+    expect(defaultTargetChainId('mainnet', 'bsc', [1, 56, 8453])).toBe(56);
+    expect(defaultTargetChainId('testnet', 'base', [11155111])).toBe(11155111);
+    expect(defaultTargetChainId('testnet', 'ethereum', [])).toBeNull();
+    expect(resolveChainId('testnet', 'bsc')).toBeNull();
+    expect(resolveChainId('mainnet', 'bsc')).toBe(56);
+  });
+});
+
+describe('parseClaimChainsConfig', () => {
+  it('parses the mainnet three-chain template and testnet passthrough', () => {
+    const mainnet = mainnetChainTemplate();
+    expect(mainnet.map((chain) => chain.chainId)).toEqual([1, 56, 8453]);
+    expect(mainnet[0]?.displayName).toBe('Ethereum');
+    expect(
+      parseClaimChainsConfig(
+        { chains: [{ ...mainnet[0]!, key: 'ethereum', chainId: 11155111 }] },
+        'testnet',
+      ),
+    ).toHaveLength(1);
+    const disabledTracked = parseClaimChainsConfig(
+      {
+        chains: [
+          {
+            ...baseChainJson,
+            enabled: false,
+            tracked: true,
+            displayName: 'Custom Base',
+            capWei: 5,
+            startBlock: 7,
+          },
+        ],
+      },
+      'testnet',
+    )[0]!;
+    expect(disabledTracked.enabled).toBe(false);
+    expect(disabledTracked.tracked).toBe(true);
+    expect(disabledTracked.capWei).toBe(5n);
+    expect(disabledTracked.startBlock).toBe(7n);
+    expect(disabledTracked.displayName).toBe('Custom Base');
+    expect(disabledTracked.startTime).toBe(0);
+    expect(disabledTracked.endTime).toBe(0);
+    const defaultTracked = parseClaimChainsConfig(
+      { chains: [{ ...baseChainJson, tracked: undefined }] },
+      'testnet',
+    )[0]!;
+    expect(defaultTracked.tracked).toBe(true);
+    const defaultPoolId = parseClaimChainsConfig(
+      {
+        chains: [
+          { ...ethChainJson, voucherPool: { ...ethChainJson.voucherPool, poolId: undefined } },
+        ],
+      },
+      'testnet',
+    )[0]!;
+    expect(defaultPoolId.voucherPool?.poolId).toBe(1n);
+  });
+
+  it('rejects malformed chain JSON values and unsafe bigint coercion', () => {
+    const parseOne = (patch: Record<string, unknown>) =>
+      parseClaimChainsConfig({ chains: [{ ...baseChainJson, ...patch }] }, 'testnet');
+    for (const capWei of [true, '0x10', '', ' 1', '01', -1, 1.5, 1e20, null]) {
+      expect(() => parseOne({ capWei }), `capWei=${String(capWei)}`).toThrow(ClaimConfigError);
+    }
+    for (const startBlock of [true, '0x10', '', -1, 1e20]) {
+      expect(() => parseOne({ startBlock }), `startBlock=${String(startBlock)}`).toThrow(
+        ClaimConfigError,
+      );
+    }
+    expect(() =>
+      parseOne({
+        voucherPool: { ...ethChainJson.voucherPool, poolId: '0' },
+      }),
+    ).toThrow(ClaimConfigError);
+    expect(() =>
+      parseOne({
+        voucherPool: { ...ethChainJson.voucherPool, poolId: -1 },
+      }),
+    ).toThrow(ClaimConfigError);
+    expect(() =>
+      parseOne({
+        voucherPool: { ...ethChainJson.voucherPool, maxClaimAmountWei: '0' },
+      }),
+    ).toThrow(ClaimConfigError);
+    expect(() => parseOne({ chainId: 84532.5 })).toThrow(ClaimConfigError);
+    expect(() => parseOne({ distributor: 'not-an-address' })).toThrow(ClaimConfigError);
+    expect(() => parseOne({ enabled: 'yes' })).toThrow(ClaimConfigError);
+  });
+
+  it('rejects duplicate, mis-mapped, untracked-enabled and Season 1-unlisted chains', () => {
+    expect(() =>
+      parseClaimChainsConfig({ chains: [baseChainJson, baseChainJson] }, 'testnet'),
+    ).toThrow(/duplicate chainId/);
+    expect(() =>
+      parseClaimChainsConfig({ chains: [{ ...baseChainJson, chainId: 11155111 }] }, 'testnet'),
+    ).toThrow(/must map to/);
+    expect(() =>
+      parseClaimChainsConfig({ chains: [{ ...baseChainJson, tracked: false }] }, 'testnet'),
+    ).toThrow(/must be tracked/);
+    expect(() =>
+      parseClaimChainsConfig(
+        {
+          chains: [
+            {
+              ...baseChainJson,
+              key: 'bsc',
+              chainId: 56,
+            },
+          ],
+        },
+        'testnet',
+      ),
+    ).toThrow(/must map to/);
+    expect(() => parseClaimChainsConfig({ chains: [] }, 'testnet')).toThrow(ClaimConfigError);
+  });
+});
+
+describe('loadClaimConfig', () => {
+  it('loads dedicated testnet defaults and explicit overrides', () => {
+    const config = loadClaimConfig(baseEnv());
+    expect(config.environment).toBe('testnet');
+    expect(config.apiHost).toBe('127.0.0.1');
+    expect(config.apiPort).toBe(4177);
+    expect(config.campaignId).toBe(1n);
+    expect(config.poolId).toBe(1n);
+    expect(config.signingEnabled).toBe(false);
+    expect(config.signerProvider).toBe('local');
+    expect(config.chains.map((chain) => chain.chainId)).toEqual([11155111, 84532]);
+    expect(config.chains[0]).toMatchObject({
+      key: 'ethereum',
+      enabled: true,
+      tracked: true,
+      displayName: 'Ethereum Sepolia',
+      startBlock: 100n,
+      capWei: 160_000_000_000_000_000_000n,
+    });
+    expect(config.chains[0]?.voucherPool).toEqual({
+      poolId: 1n,
+      claimChainId: 11155111,
+      capWei: 25_000_000_000_000_000_000n,
+      maxClaimAmountWei: 300_000_000_000_000_000_000n,
+    });
+    expect(config.chains[1]).toMatchObject({
+      key: 'base',
+      startBlock: 200n,
+    });
+    expect(config.chains[1]?.voucherPool).toBeUndefined();
+    expect(config.finalityConfirmations).toBe(12);
+    expect(config.logBlockRange).toBe(2000n);
+    expect(config.rateLimit).toEqual({
+      windowMs: 60_000,
+      globalMax: 600,
+      perAddressMax: 30,
+      perSolanaMax: 30,
+    });
+
+    const overridden = loadClaimConfig({
+      ...baseEnv(),
+      CLAIM_API_HOST: '0.0.0.0',
+      CLAIM_API_PORT: '5000',
+      CLAIM_CAMPAIGN_ID: '9',
+      CLAIM_POOL_ID: '1',
+      CLAIM_SIGNING_ENABLED: 'true',
+      CLAIM_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
+      CLAIM_SIGNER_VOUCHER_ADDRESS: BASE_DISTRIBUTOR,
+      CLAIM_FINALITY_CONFIRMATIONS: '0',
+      CLAIM_LOG_BLOCK_RANGE: '500',
+      CLAIM_RATE_WINDOW_MS: '1000',
+      CLAIM_RATE_GLOBAL_MAX: '10',
+      CLAIM_RATE_ADDRESS_MAX: '2',
+      CLAIM_RATE_SOLANA_MAX: '3',
+      CLAIM_ETHEREUM_ENABLED: 'false',
+      CLAIM_BASE_ENABLED: 'true',
+      CLAIM_ETHEREUM_RPC: 'http://override-eth',
+      CLAIM_BASE_RPC: 'http://override-base',
+      CLAIM_START_TIME: '10',
+      CLAIM_END_TIME: '20',
+      CLAIM_CAMPAIGN_CAP_WEI: '123',
+      CLAIM_SOLANA_POOL_CAP_WEI: '456',
+      CLAIM_SOLANA_MAX_CLAIM_WEI: '789',
+      CLAIM_EVM_KMS_KEY_ARN: 'arn:aws:kms:evm',
+      CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:aws:kms:voucher',
+    });
+    expect(overridden.apiHost).toBe('0.0.0.0');
+    expect(overridden.apiPort).toBe(5000);
+    expect(overridden.campaignId).toBe(9n);
+    expect(overridden.signingEnabled).toBe(true);
+    expect(overridden.expectedEvmSignerAddress).toBe(ETH_DISTRIBUTOR);
+    expect(overridden.expectedVoucherSignerAddress).toBe(BASE_DISTRIBUTOR);
+    expect(overridden.evmKmsKeyArn).toBe('arn:aws:kms:evm');
+    expect(overridden.voucherKmsKeyArn).toBe('arn:aws:kms:voucher');
+    expect(overridden.finalityConfirmations).toBe(0);
+    expect(overridden.logBlockRange).toBe(500n);
+    expect(overridden.rateLimit).toEqual({
+      windowMs: 1000,
+      globalMax: 10,
+      perAddressMax: 2,
+      perSolanaMax: 3,
+    });
+    expect(overridden.chains[0]?.enabled).toBe(false);
+    expect(overridden.chains[0]?.tracked).toBe(true);
+    expect(overridden.chains[0]?.rpcUrl).toBe('http://override-eth');
+    expect(overridden.chains[1]?.rpcUrl).toBe('http://override-base');
+    expect(overridden.chains[0]?.startTime).toBe(10);
+    expect(overridden.chains[0]?.endTime).toBe(20);
+    expect(overridden.chains[0]?.capWei).toBe(123n);
+    expect(overridden.chains[0]?.voucherPool?.capWei).toBe(456n);
+    expect(overridden.chains[0]?.voucherPool?.maxClaimAmountWei).toBe(789n);
+  });
+
+  it('rejects static configuration errors', () => {
+    const env = baseEnv();
+    expect(() => loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: 'mainnet' })).toThrow(
+      /CLAIM_ENVIRONMENT must be testnet/,
+    );
+    expect(() => loadClaimConfig({ ...env, CLAIM_API_TOKEN: 'short' })).toThrow(
+      /at least 32 bytes/,
+    );
+    expect(() => loadClaimConfig({ ...env, CLAIM_API_TOKEN: undefined })).toThrow(
+      /CLAIM_API_TOKEN is required/,
+    );
+    expect(() => loadClaimConfig({ ...env, CLAIM_APP_DOMAIN: '' })).toThrow(/required/);
+    for (const port of ['abc', '0', '-1', '65536', '1.5', '']) {
+      expect(() => loadClaimConfig({ ...env, CLAIM_API_PORT: port }), `port=${port}`).toThrow(
+        /valid port/i,
+      );
+    }
+    for (const campaignId of ['0', 'abc', '1'.repeat(79)]) {
+      expect(() => loadClaimConfig({ ...env, CLAIM_CAMPAIGN_ID: campaignId })).toThrow(
+        /CLAIM_CAMPAIGN_ID/,
+      );
+    }
+    for (const poolId of ['0', 'abc', '1'.repeat(79)]) {
+      expect(() => loadClaimConfig({ ...env, CLAIM_POOL_ID: poolId })).toThrow(/CLAIM_POOL_ID/);
+    }
+    expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_PROVIDER: 'nope' })).toThrow(
+      /CLAIM_SIGNER_PROVIDER/,
+    );
+    expect(() =>
+      loadClaimConfig({ ...env, NODE_ENV: 'production', CLAIM_SIGNER_PROVIDER: 'local' }),
+    ).toThrow(/aws-kms/);
+    expect(() => loadClaimConfig({ ...env, CLAIM_RATE_GLOBAL_MAX: '1x' })).toThrow(
+      /CLAIM_RATE_GLOBAL_MAX/,
+    );
+    expect(loadClaimConfig({ ...env, CLAIM_RATE_GLOBAL_MAX: '' }).rateLimit.globalMax).toBe(600);
+    for (const key of [
+      'CLAIM_RATE_WINDOW_MS',
+      'CLAIM_RATE_GLOBAL_MAX',
+      'CLAIM_RATE_ADDRESS_MAX',
+      'CLAIM_RATE_SOLANA_MAX',
+    ]) {
+      expect(() => loadClaimConfig({ ...env, [key]: 'abc' })).toThrow(new RegExp(key));
+      expect(() => loadClaimConfig({ ...env, [key]: '0' })).toThrow(new RegExp(key));
+      expect(() => loadClaimConfig({ ...env, [key]: '-1' })).toThrow(new RegExp(key));
+    }
+    expect(() => loadClaimConfig({ ...env, CLAIM_LOG_BLOCK_RANGE: '0' })).toThrow(
+      /CLAIM_LOG_BLOCK_RANGE/,
+    );
+    for (const confirmations of ['abc', '-1', '1.5', '0x10']) {
+      expect(() =>
+        loadClaimConfig({ ...env, CLAIM_FINALITY_CONFIRMATIONS: confirmations }),
+      ).toThrow(/CLAIM_FINALITY_CONFIRMATIONS/);
+    }
+    expect(
+      loadClaimConfig({ ...env, CLAIM_FINALITY_CONFIRMATIONS: '' }).finalityConfirmations,
+    ).toBe(12);
+    expect(
+      loadClaimConfig({ ...env, CLAIM_FINALITY_CONFIRMATIONS: '   ' }).finalityConfirmations,
+    ).toBe(12);
+    expect(() => loadClaimConfig({ ...env, CLAIM_ETHEREUM_ENABLED: 'yes' })).toThrow(
+      /CLAIM_ETHEREUM_ENABLED must be true or false/,
+    );
+    expect(() =>
+      loadClaimConfig({
+        ...env,
+        CLAIM_ETHEREUM_ENABLED: 'false',
+        CLAIM_BASE_ENABLED: 'false',
+      }),
+    ).toThrow(/at least one enabled claim chain/);
+    expect(() => loadClaimConfig({ ...env, CLAIM_ETHEREUM_START_BLOCK: undefined })).toThrow(
+      /tracked chain 11155111 requires startBlock/,
+    );
+    expect(() => loadClaimConfig({ ...env, CLAIM_BASE_START_BLOCK: '0x10' })).toThrow(
+      /uint256 decimal string/,
+    );
+    expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_EVM_ADDRESS: 'not-address' })).toThrow(
+      /not an address/,
+    );
+    expect(() =>
+      loadClaimConfig({
+        ...env,
+        CLAIM_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
+        CLAIM_SIGNER_VOUCHER_ADDRESS: ETH_DISTRIBUTOR.toUpperCase().replace('0X', '0x'),
+      }),
+    ).toThrow(/must be distinct/);
+    expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_PROVIDER: 'aws-kms' })).toThrow(
+      /KMS_KEY_ARN/,
+    );
+    expect(() =>
+      loadClaimConfig({
+        ...env,
+        CLAIM_SIGNER_PROVIDER: 'aws-kms',
+        CLAIM_EVM_KMS_KEY_ARN: 'arn:same',
+        CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:same',
+      }),
+    ).toThrow(/must be distinct/);
+  });
+
+  it('loads JSON chain configs and rejects conflicting dedicated env keys', () => {
+    const config = loadClaimConfig(
+      jsonEnv({
+        CLAIM_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
+      }),
+    );
+    expect(config.chains.map((chain) => chain.chainId)).toEqual([11155111, 84532]);
+    expect(config.chains[0]?.startBlock).toBe(100n);
+
+    const disabledVoucher = loadClaimConfig(
+      jsonEnv({
+        CLAIM_CHAINS_JSON: JSON.stringify({
+          chains: [
+            { ...ethChainJson, enabled: false, tracked: true },
+            { ...baseChainJson, enabled: true, tracked: true },
+          ],
+        }),
+      }),
+    );
+    expect(disabledVoucher.chains[0]?.enabled).toBe(false);
+    expect(disabledVoucher.chains[0]?.voucherPool?.poolId).toBe(1n);
+
+    const untrackedNoStartBlock = loadClaimConfig(
+      jsonEnv({
+        CLAIM_CHAINS_JSON: JSON.stringify({
+          chains: [
+            { ...ethChainJson, enabled: false, tracked: false, startBlock: undefined },
+            baseChainJson,
+          ],
+        }),
+      }),
+    );
+    expect(untrackedNoStartBlock.chains).toHaveLength(2);
+    expect(untrackedNoStartBlock.chains[0]?.startBlock).toBeUndefined();
+
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: '{not json',
+        }),
+      ),
+    ).toThrow(/not valid JSON/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({ chains: [baseEnv()] }),
+        }),
+      ),
+    ).toThrow(/failed validation/);
+    expect(() =>
+      loadClaimConfig({
+        ...baseEnv(),
+        CLAIM_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
+      }),
+    ).toThrow(/conflicts with dedicated chain env/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
+          CLAIM_START_TIME: '5',
+        }),
+      ),
+    ).toThrow(/CLAIM_START_TIME/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({
+            chains: [
+              {
+                ...ethChainJson,
+                voucherPool: { ...ethChainJson.voucherPool, claimChainId: 84532 },
+              },
+              baseChainJson,
+            ],
+          }),
+        }),
+      ),
+    ).toThrow(/voucherPool.claimChainId must equal/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({
+            chains: [ethChainJson, baseChainJson],
+          }),
+          CLAIM_POOL_ID: '2',
+        }),
+      ),
+    ).toThrow(/CLAIM_POOL_ID must equal/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({
+            chains: [
+              ethChainJson,
+              {
+                ...baseChainJson,
+                voucherPool: {
+                  poolId: '1',
+                  claimChainId: 84532,
+                  capWei: '1',
+                  maxClaimAmountWei: '1',
+                },
+              },
+            ],
+          }),
+        }),
+      ),
+    ).toThrow(/only one VoucherPool chain/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({
+            chains: [
+              { ...ethChainJson, enabled: false },
+              { ...baseChainJson, enabled: false },
+            ],
+          }),
+        }),
+      ),
+    ).toThrow(/at least one enabled claim chain/);
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({
+            chains: [ethChainJson, { ...baseChainJson, startBlock: undefined }],
+          }),
+        }),
+      ),
+    ).toThrow(/tracked chain 84532 requires startBlock/);
+
+    const dir = mkdtempSync(join(tmpdir(), 'claim-config-'));
+    try {
+      const path = join(dir, 'chains.json');
+      writeFileSync(path, JSON.stringify({ chains: [ethChainJson, baseChainJson] }));
+      const fromFile = loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: path }));
+      expect(fromFile.chains).toHaveLength(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unsupported channel/chain fields and accepts 32-byte tokens', () => {
+    expect(loadClaimConfig({ ...baseEnv(), CLAIM_API_TOKEN: 'a'.repeat(32) }).apiToken).toBe(
+      'a'.repeat(32),
+    );
+    expect(() => loadClaimConfig({ ...baseEnv(), CLAIM_ENVIRONMENT: 'staging' })).toThrow(
+      /CLAIM_ENVIRONMENT/,
+    );
+    expect(() =>
+      loadClaimConfig({
+        ...baseEnv(),
+        CLAIM_ETHEREUM_DISTRIBUTOR: '0x1234',
+      }),
+    ).toThrow(/not an address/);
+    expect(() =>
+      loadClaimConfig({
+        ...baseEnv(),
+        CLAIM_ETHEREUM_START_BLOCK: 'abc',
+      }),
+    ).toThrow(/uint256 decimal string/);
+    const parsed = loadClaimConfig({
+      ...baseEnv(),
+      CLAIM_ETHEREUM_ENABLED: 'false',
+    });
+    expect(parsed.chains[0]?.enabled).toBe(false);
+    expect(parsed.chains[1]?.enabled).toBe(true);
+    const emptyRpc = loadClaimConfig({
+      ...baseEnv(),
+      CLAIM_ETHEREUM_RPC: '   ',
+    });
+    expect(emptyRpc.chains[0]?.rpcUrl).toContain('ethereum-sepolia');
+    expect(() =>
+      loadClaimConfig(
+        jsonEnv({
+          CLAIM_CHAINS_JSON: JSON.stringify({
+            chains: [
+              {
+                ...ethChainJson,
+                key: 'bsc',
+                chainId: 56,
+                enabled: false,
+                tracked: true,
+                startBlock: '1',
+                voucherPool: undefined,
+              },
+            ],
+          }),
+        }),
+      ),
+    ).toThrow(/must map to/);
+  });
+});

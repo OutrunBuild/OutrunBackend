@@ -1,0 +1,1087 @@
+import { resolve } from 'node:path';
+
+import type { Pool, PoolClient } from 'pg';
+import type { Hex } from 'viem';
+
+import type { EvmAddress } from './chains.ts';
+import { ClaimError } from './errors.ts';
+import type { EvmAllocationRow, SolanaAllocationRow, ValidatedSnapshot } from './manifest.ts';
+import { voucherIdFor } from './merkle.ts';
+
+export interface SnapshotRow {
+  id: number;
+  environment: string;
+  campaignId: bigint;
+  solanaPoolId: bigint;
+  snapshotUtc: string;
+  manifestSha256: string;
+  reviewSha256: string | null;
+  merkleRoot: Hex;
+  evmLeafCount: number;
+  evmTotalWei: bigint;
+  solanaCount: number;
+  solanaTotalWei: bigint;
+  sourceDir: string;
+  allocationSha256: unknown;
+  active: boolean;
+  approvedBy: string | null;
+  approvalRef: string | null;
+  approvedAt: string | null;
+  createdAt: string;
+}
+
+export interface AllocationRecord extends EvmAllocationRow {
+  environment: string;
+  campaignId: bigint;
+}
+
+export interface SolanaAllocationRecord extends SolanaAllocationRow {
+  environment: string;
+}
+
+export interface ChainLockRecord {
+  environment: string;
+  campaignId: bigint;
+  account: EvmAddress;
+  targetChainId: number;
+  lockedAt: string;
+}
+
+export interface BindingRecord {
+  environment: string;
+  poolId: bigint;
+  solanaPubkeyHex: Hex;
+  solanaAddress: string;
+  evmAddress: EvmAddress;
+  createdAt: string;
+}
+
+export interface ClaimRecord {
+  environment: string;
+  campaignId: bigint;
+  account: EvmAddress;
+  chainId: number;
+  amountWei: bigint;
+  txHash: Hex;
+  blockNumber: bigint;
+  claimedAt: string;
+}
+
+export interface VoucherRecord {
+  environment: string;
+  poolId: bigint;
+  voucherId: Hex;
+  evmAddress: EvmAddress;
+  solanaPubkeyHex: Hex;
+  amountWei: bigint;
+  txHash: Hex;
+  blockNumber: bigint;
+  claimedAt: string;
+}
+
+export interface IntentRecord {
+  id: number;
+  environment: string;
+  action: 'merkle_authorize' | 'solana_bind' | 'voucher_authorize';
+  actor: EvmAddress;
+  nonce: string;
+  requestHash: string;
+  snapshotId: number;
+  manifestSha256: string;
+  deadline: number;
+  responseJson: unknown;
+  createdAt: string;
+}
+
+type Queryable = Pool | PoolClient;
+
+function toIso(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+function toBytesHex(value: unknown): Hex {
+  if (value instanceof Uint8Array) return `0x${Buffer.from(value).toString('hex')}` as Hex;
+  if (typeof value === 'string') {
+    return (value.startsWith('0x') ? value : `0x${value}`).toLowerCase() as Hex;
+  }
+  throw new Error('invalid bytea value');
+}
+
+export function mapSnapshot(row: Record<string, unknown>): SnapshotRow {
+  return {
+    id: Number(row.id),
+    environment: String(row.environment),
+    campaignId: BigInt(String(row.campaign_id)),
+    solanaPoolId: BigInt(String(row.solana_pool_id)),
+    snapshotUtc: toIso(row.snapshot_utc),
+    manifestSha256: String(row.manifest_sha256),
+    reviewSha256: row.review_sha256 === null ? null : String(row.review_sha256),
+    merkleRoot: String(row.merkle_root).toLowerCase() as Hex,
+    evmLeafCount: Number(row.evm_leaf_count),
+    evmTotalWei: BigInt(String(row.evm_total_wei)),
+    solanaCount: Number(row.solana_count),
+    solanaTotalWei: BigInt(String(row.solana_total_wei)),
+    sourceDir: String(row.source_dir),
+    allocationSha256: row.allocation_sha256,
+    active: Boolean(row.active),
+    approvedBy: row.approved_by === null ? null : String(row.approved_by),
+    approvalRef: row.approval_ref === null ? null : String(row.approval_ref),
+    approvedAt: row.approved_at === null ? null : toIso(row.approved_at),
+    createdAt: toIso(row.created_at),
+  };
+}
+
+export function mapAllocation(row: Record<string, unknown>): AllocationRecord {
+  return {
+    environment: String(row.environment),
+    campaignId: BigInt(String(row.campaign_id)),
+    account: String(row.account).toLowerCase() as EvmAddress,
+    amountUsd: String(row.amount_usd),
+    amountWei: BigInt(String(row.amount_wei)),
+    tier: String(row.tier),
+    primaryChain: String(row.primary_chain),
+    protocols: (row.protocols as string[] | null) ?? [],
+    proof: ((row.proof as string[] | null) ?? []).map((item) => item.toLowerCase() as Hex),
+    leafHash: String(row.leaf_hash).toLowerCase() as Hex,
+  };
+}
+
+export function mapSolanaAllocation(row: Record<string, unknown>): SolanaAllocationRecord {
+  return {
+    environment: String(row.environment),
+    poolId: BigInt(String(row.pool_id)),
+    solanaAddress: String(row.solana_address),
+    solanaPubkey: row.solana_pubkey as Uint8Array,
+    solanaPubkeyHex: toBytesHex(row.solana_pubkey),
+    amountUsd: String(row.amount_usd),
+    amountWei: BigInt(String(row.amount_wei)),
+    tier: String(row.tier),
+    protocols: (row.protocols as string[] | null) ?? [],
+    claimChain: 'ethereum',
+    requiresEvmBinding: true,
+  };
+}
+
+export function mapLock(row: Record<string, unknown>): ChainLockRecord {
+  return {
+    environment: String(row.environment),
+    campaignId: BigInt(String(row.campaign_id)),
+    account: String(row.account).toLowerCase() as EvmAddress,
+    targetChainId: Number(row.target_chain_id),
+    lockedAt: toIso(row.locked_at),
+  };
+}
+
+export function mapBinding(row: Record<string, unknown>): BindingRecord {
+  return {
+    environment: String(row.environment),
+    poolId: BigInt(String(row.pool_id)),
+    solanaPubkeyHex: toBytesHex(row.solana_pubkey),
+    solanaAddress: String(row.base58_address),
+    evmAddress: String(row.evm_address).toLowerCase() as EvmAddress,
+    createdAt: toIso(row.created_at),
+  };
+}
+
+export function mapClaimRecord(row: Record<string, unknown>): ClaimRecord {
+  return {
+    environment: String(row.environment),
+    campaignId: BigInt(String(row.campaign_id)),
+    account: String(row.account).toLowerCase() as EvmAddress,
+    chainId: Number(row.chain_id),
+    amountWei: BigInt(String(row.amount_wei)),
+    txHash: String(row.tx_hash).toLowerCase() as Hex,
+    blockNumber: BigInt(String(row.block_number)),
+    claimedAt: toIso(row.claimed_at),
+  };
+}
+
+export function mapVoucherRecord(row: Record<string, unknown>): VoucherRecord {
+  return {
+    environment: String(row.environment),
+    poolId: BigInt(String(row.pool_id)),
+    voucherId: String(row.voucher_id).toLowerCase() as Hex,
+    evmAddress: String(row.evm_address).toLowerCase() as EvmAddress,
+    solanaPubkeyHex: toBytesHex(row.solana_pubkey),
+    amountWei: BigInt(String(row.amount_wei)),
+    txHash: String(row.tx_hash).toLowerCase() as Hex,
+    blockNumber: BigInt(String(row.block_number)),
+    claimedAt: toIso(row.claimed_at),
+  };
+}
+
+export function mapIntent(row: Record<string, unknown>): IntentRecord {
+  return {
+    id: Number(row.id),
+    environment: String(row.environment),
+    action: String(row.action) as IntentRecord['action'],
+    actor: String(row.actor).toLowerCase() as EvmAddress,
+    nonce: String(row.nonce).toLowerCase(),
+    requestHash: String(row.request_hash),
+    snapshotId: Number(row.snapshot_id),
+    manifestSha256: String(row.manifest_sha256),
+    deadline: Number(row.deadline),
+    responseJson: row.response_json,
+    createdAt: toIso(row.created_at),
+  };
+}
+
+export async function insertAllocations(
+  client: PoolClient,
+  environment: string,
+  snapshot: ValidatedSnapshot,
+): Promise<void> {
+  const evmBatchSize = 1000;
+  for (let offset = 0; offset < snapshot.allocations.length; offset += evmBatchSize) {
+    const batch = snapshot.allocations.slice(offset, offset + evmBatchSize).map((row) => ({
+      account: row.account,
+      amount_usd: row.amountUsd,
+      amount_wei: row.amountWei.toString(),
+      tier: row.tier,
+      primary_chain: row.primaryChain,
+      protocols: row.protocols,
+      proof: row.proof,
+      leaf_hash: row.leafHash,
+    }));
+    await client.query(
+      `INSERT INTO claim_evm_allocation
+         (environment, campaign_id, account, amount_usd, amount_wei, tier, primary_chain, protocols, proof, leaf_hash)
+       SELECT $1, $2::numeric, x.account, x.amount_usd, x.amount_wei::numeric, x.tier,
+              x.primary_chain, x.protocols, x.proof, x.leaf_hash
+       FROM jsonb_to_recordset($3::jsonb) AS x(
+         account text, amount_usd text, amount_wei text, tier text, primary_chain text,
+         protocols text[], proof text[], leaf_hash text
+       )`,
+      [environment, snapshot.campaignId.toString(), JSON.stringify(batch)],
+    );
+  }
+  const solanaBatchSize = 1000;
+  for (let offset = 0; offset < snapshot.solanaAllocations.length; offset += solanaBatchSize) {
+    const batch = snapshot.solanaAllocations.slice(offset, offset + solanaBatchSize).map((row) => ({
+      solana_pubkey_hex: row.solanaPubkeyHex.slice(2),
+      solana_address: row.solanaAddress,
+      voucher_id: voucherIdFor(snapshot.solanaPoolId, row.solanaPubkeyHex),
+      amount_usd: row.amountUsd,
+      amount_wei: row.amountWei.toString(),
+      tier: row.tier,
+      protocols: row.protocols,
+    }));
+    await client.query(
+      `INSERT INTO claim_solana_allocation
+         (environment, pool_id, solana_pubkey, solana_address, voucher_id, amount_usd, amount_wei, tier, protocols)
+       SELECT $1, $2::numeric, decode(x.solana_pubkey_hex, 'hex'), x.solana_address, x.voucher_id,
+              x.amount_usd, x.amount_wei::numeric, x.tier, x.protocols
+       FROM jsonb_to_recordset($3::jsonb) AS x(
+         solana_pubkey_hex text, solana_address text, voucher_id text, amount_usd text, amount_wei text,
+         tier text, protocols text[]
+       )`,
+      [environment, snapshot.solanaPoolId.toString(), JSON.stringify(batch)],
+    );
+  }
+}
+
+export interface ImportResult {
+  snapshotId: number;
+  created: boolean;
+  active: boolean;
+}
+
+export interface DependentStateCounts {
+  counts: Record<string, string>;
+  total: bigint;
+}
+
+export async function countDependentState(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+): Promise<DependentStateCounts> {
+  const { rows } = await db.query(
+    `SELECT
+       (SELECT count(*) FROM claim_chain_lock WHERE environment = $1 AND campaign_id = $2::numeric) AS chain_locks,
+       (SELECT count(*) FROM claim_intent WHERE environment = $1) AS intents,
+       (SELECT count(*) FROM claim_authorization WHERE environment = $1) AS authorizations,
+       (SELECT count(*) FROM claim_record WHERE environment = $1 AND campaign_id = $2::numeric) AS claims,
+       (SELECT count(*) FROM solana_binding WHERE environment = $1) AS bindings,
+       (SELECT count(*) FROM voucher_record WHERE environment = $1) AS vouchers`,
+    [environment, campaignId.toString()],
+  );
+  const counts = rows[0] as Record<string, string>;
+  const total = Object.values(counts).reduce((sum, value) => sum + BigInt(value), 0n);
+  return { counts, total };
+}
+
+export async function importValidatedSnapshot(
+  pool: Pool,
+  environment: string,
+  snapshot: ValidatedSnapshot,
+  options: { activate: boolean; approvedBy?: string; approvalRef?: string },
+): Promise<ImportResult> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const existing = await client.query(
+      `SELECT * FROM claim_snapshot
+       WHERE environment = $1 AND campaign_id = $2::numeric
+       FOR UPDATE`,
+      [environment, snapshot.campaignId.toString()],
+    );
+    if (existing.rows.length > 0) {
+      const row = mapSnapshot(existing.rows[0] as Record<string, unknown>);
+      if (row.manifestSha256 === snapshot.manifestSha256) {
+        if (options.activate && !row.active) {
+          if (options.approvedBy === undefined && snapshot.mode === 'production') {
+            throw new ClaimError('INVALID_REQUEST', 'explicit approvedBy is required', {}, 400);
+          }
+          const dependent = await countDependentState(client, environment, snapshot.campaignId);
+          if (dependent.total > 0n) {
+            throw new ClaimError(
+              'INVALID_REQUEST',
+              'cannot activate a snapshot after claim state exists',
+              { counts: dependent.counts },
+              409,
+            );
+          }
+          const updated = await client.query(
+            `UPDATE claim_snapshot
+             SET active = true, approved_by = $1, approval_ref = $2, approved_at = now()
+             WHERE id = $3
+             RETURNING *`,
+            [options.approvedBy ?? null, options.approvalRef ?? null, row.id],
+          );
+          await client.query('COMMIT');
+          return {
+            snapshotId: row.id,
+            created: false,
+            active: Boolean((updated.rows[0] as { active: boolean }).active),
+          };
+        }
+        await client.query('COMMIT');
+        return { snapshotId: row.id, created: false, active: row.active };
+      }
+      if (resolve(row.sourceDir) === resolve(snapshot.sourceDir)) {
+        throw new ClaimError(
+          'INVALID_REQUEST',
+          'snapshot for this environment and campaign already exists with different content',
+          { snapshotId: row.id },
+          409,
+        );
+      }
+      if (row.active) {
+        throw new ClaimError(
+          'INVALID_REQUEST',
+          'snapshot for this environment and campaign already exists with different content',
+          { snapshotId: row.id },
+          409,
+        );
+      }
+      const dependent = await countDependentState(client, environment, snapshot.campaignId);
+      if (dependent.total > 0n) {
+        throw new ClaimError(
+          'INVALID_REQUEST',
+          'cannot replace a snapshot after claim state exists',
+          { counts: dependent.counts },
+          409,
+        );
+      }
+      if (options.activate && options.approvedBy === undefined && snapshot.mode === 'production') {
+        throw new ClaimError('INVALID_REQUEST', 'explicit approvedBy is required', {}, 400);
+      }
+      await client.query(
+        `DELETE FROM claim_evm_allocation WHERE environment = $1 AND campaign_id = $2::numeric`,
+        [environment, snapshot.campaignId.toString()],
+      );
+      await client.query(
+        `DELETE FROM claim_solana_allocation WHERE environment = $1 AND pool_id = ANY($2::numeric[])`,
+        [environment, [row.solanaPoolId.toString(), snapshot.solanaPoolId.toString()]],
+      );
+      const updated = await client.query(
+        `UPDATE claim_snapshot
+         SET solana_pool_id = $1::numeric, snapshot_utc = $2, manifest_sha256 = $3, review_sha256 = $4,
+             merkle_root = $5, evm_leaf_count = $6, evm_total_wei = $7::numeric, solana_count = $8,
+             solana_total_wei = $9::numeric, source_dir = $10, allocation_sha256 = $11::jsonb,
+             active = $12, approved_by = $13, approval_ref = $14,
+             approved_at = CASE WHEN $12 THEN now() ELSE NULL END
+         WHERE id = $15
+         RETURNING *`,
+        [
+          snapshot.solanaPoolId.toString(),
+          snapshot.snapshotUtc,
+          snapshot.manifestSha256,
+          snapshot.reviewSha256,
+          snapshot.merkleRoot,
+          snapshot.evmLeafCount,
+          snapshot.evmTotalWei.toString(),
+          snapshot.solanaCount,
+          snapshot.solanaTotalWei.toString(),
+          snapshot.sourceDir,
+          JSON.stringify(snapshot.summary.allocation_sha256 ?? null),
+          options.activate,
+          options.activate ? (options.approvedBy ?? null) : null,
+          options.activate ? (options.approvalRef ?? null) : null,
+          row.id,
+        ],
+      );
+      await insertAllocations(client, environment, snapshot);
+      await client.query('COMMIT');
+      return {
+        snapshotId: row.id,
+        created: false,
+        active: Boolean((updated.rows[0] as { active: boolean }).active),
+      };
+    }
+    if (options.activate) {
+      if (options.approvedBy === undefined && snapshot.mode === 'production') {
+        throw new ClaimError('INVALID_REQUEST', 'explicit approvedBy is required', {}, 400);
+      }
+      const dependent = await countDependentState(client, environment, snapshot.campaignId);
+      if (dependent.total > 0n) {
+        throw new ClaimError(
+          'INVALID_REQUEST',
+          'cannot activate a snapshot after claim state exists',
+          { counts: dependent.counts },
+          409,
+        );
+      }
+    }
+    const inserted = await client.query(
+      `INSERT INTO claim_snapshot
+         (environment, campaign_id, solana_pool_id, snapshot_utc, manifest_sha256, review_sha256,
+          merkle_root, evm_leaf_count, evm_total_wei, solana_count, solana_total_wei, source_dir,
+          allocation_sha256, active, approved_by, approval_ref, approved_at)
+       VALUES ($1, $2::numeric, $3::numeric, $4, $5, $6, $7, $8, $9::numeric, $10, $11::numeric,
+               $12, $13::jsonb, $14, $15, $16, CASE WHEN $14 THEN now() ELSE NULL END)
+       RETURNING *`,
+      [
+        environment,
+        snapshot.campaignId.toString(),
+        snapshot.solanaPoolId.toString(),
+        snapshot.snapshotUtc,
+        snapshot.manifestSha256,
+        snapshot.reviewSha256,
+        snapshot.merkleRoot,
+        snapshot.evmLeafCount,
+        snapshot.evmTotalWei.toString(),
+        snapshot.solanaCount,
+        snapshot.solanaTotalWei.toString(),
+        snapshot.sourceDir,
+        JSON.stringify(snapshot.summary.allocation_sha256 ?? null),
+        options.activate,
+        options.approvedBy ?? null,
+        options.approvalRef ?? null,
+      ],
+    );
+    const snapshotId = Number((inserted.rows[0] as { id: string | number }).id);
+    await insertAllocations(client, environment, snapshot);
+    await client.query('COMMIT');
+    return { snapshotId, created: true, active: options.activate };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function activateSnapshot(
+  pool: Pool,
+  input: {
+    environment: string;
+    campaignId: bigint;
+    snapshotId?: number | undefined;
+    approvedBy: string;
+    approvalRef: string;
+  },
+): Promise<SnapshotRow> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      `SELECT * FROM claim_snapshot
+       WHERE environment = $1 AND campaign_id = $2::numeric
+       FOR UPDATE`,
+      [input.environment, input.campaignId.toString()],
+    );
+    if (locked.rows.length === 0) {
+      throw new ClaimError('NOT_FOUND', 'snapshot not found', {}, 404);
+    }
+    const row = mapSnapshot(locked.rows[0] as Record<string, unknown>);
+    if (input.snapshotId !== undefined && row.id !== input.snapshotId) {
+      throw new ClaimError('NOT_FOUND', 'snapshot id does not match current snapshot', {}, 404);
+    }
+    if (row.active) {
+      await client.query('COMMIT');
+      return row;
+    }
+    const dependent = await countDependentState(client, input.environment, input.campaignId);
+    if (dependent.total > 0n) {
+      throw new ClaimError(
+        'INVALID_REQUEST',
+        'cannot activate snapshot while claim state exists',
+        { counts: dependent.counts },
+        409,
+      );
+    }
+    const updated = await client.query(
+      `UPDATE claim_snapshot
+       SET active = true, approved_by = $1, approval_ref = $2, approved_at = now()
+       WHERE id = $3
+       RETURNING *`,
+      [input.approvedBy, input.approvalRef, row.id],
+    );
+    await client.query('COMMIT');
+    return mapSnapshot(updated.rows[0] as Record<string, unknown>);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function findActiveSnapshot(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+): Promise<SnapshotRow | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_snapshot
+     WHERE environment = $1 AND campaign_id = $2::numeric AND active = true`,
+    [environment, campaignId.toString()],
+  );
+  if (rows.length === 0) return null;
+  return mapSnapshot(rows[0] as Record<string, unknown>);
+}
+
+export async function lockActiveSnapshot(
+  client: PoolClient,
+  environment: string,
+  campaignId: bigint,
+): Promise<SnapshotRow | null> {
+  const { rows } = await client.query(
+    `SELECT * FROM claim_snapshot
+     WHERE environment = $1 AND campaign_id = $2::numeric AND active = true
+     FOR UPDATE`,
+    [environment, campaignId.toString()],
+  );
+  if (rows.length === 0) return null;
+  return mapSnapshot(rows[0] as Record<string, unknown>);
+}
+
+export async function findEligibleAllocation(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+): Promise<AllocationRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_evm_allocation
+     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3`,
+    [environment, campaignId.toString(), account.toLowerCase()],
+  );
+  if (rows.length === 0) return null;
+  return mapAllocation(rows[0] as Record<string, unknown>);
+}
+
+export async function findSolanaAllocation(
+  db: Queryable,
+  environment: string,
+  poolId: bigint,
+  solanaPubkey: Uint8Array,
+): Promise<SolanaAllocationRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_solana_allocation
+     WHERE environment = $1 AND pool_id = $2::numeric AND solana_pubkey = $3`,
+    [environment, poolId.toString(), Buffer.from(solanaPubkey)],
+  );
+  if (rows.length === 0) return null;
+  return mapSolanaAllocation(rows[0] as Record<string, unknown>);
+}
+
+export async function findSolanaAllocationByVoucherId(
+  db: Queryable,
+  environment: string,
+  poolId: bigint,
+  voucherId: Hex,
+): Promise<SolanaAllocationRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_solana_allocation
+     WHERE environment = $1 AND pool_id = $2::numeric AND voucher_id = $3`,
+    [environment, poolId.toString(), voucherId.toLowerCase()],
+  );
+  if (rows.length === 0) return null;
+  return mapSolanaAllocation(rows[0] as Record<string, unknown>);
+}
+
+export async function backfillVoucherIds(pool: Pool, batchSize = 1000): Promise<number> {
+  let updated = 0;
+  for (;;) {
+    const { rows } = await pool.query(
+      `SELECT environment, pool_id::text AS pool_id, encode(solana_pubkey, 'hex') AS solana_pubkey_hex
+       FROM claim_solana_allocation
+       WHERE voucher_id IS NULL
+       ORDER BY environment, pool_id, solana_pubkey
+       LIMIT $1`,
+      [batchSize],
+    );
+    if (rows.length === 0) break;
+    const batch = rows.map((row) => {
+      const record = row as {
+        environment: string;
+        pool_id: string;
+        solana_pubkey_hex: string;
+      };
+      const poolId = BigInt(record.pool_id);
+      const hex = `0x${record.solana_pubkey_hex}`.toLowerCase() as Hex;
+      return {
+        environment: record.environment,
+        pool_id: record.pool_id,
+        solana_pubkey_hex: record.solana_pubkey_hex.toLowerCase(),
+        voucher_id: voucherIdFor(poolId, hex),
+      };
+    });
+    await pool.query(
+      `UPDATE claim_solana_allocation AS a
+       SET voucher_id = v.voucher_id
+       FROM jsonb_to_recordset($1::jsonb)
+         AS v(environment text, pool_id text, solana_pubkey_hex text, voucher_id text)
+       WHERE a.environment = v.environment
+         AND a.pool_id = v.pool_id::numeric
+         AND a.solana_pubkey = decode(v.solana_pubkey_hex, 'hex')
+         AND a.voucher_id IS NULL`,
+      [JSON.stringify(batch)],
+    );
+    updated += rows.length;
+  }
+  return updated;
+}
+
+export async function countMissingVoucherIds(pool: Pool): Promise<number> {
+  const { rows } = await pool.query(
+    `SELECT count(*)::text AS count FROM claim_solana_allocation WHERE voucher_id IS NULL`,
+  );
+  return Number((rows[0] as { count: string }).count);
+}
+
+export async function findLock(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+): Promise<ChainLockRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_chain_lock
+     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3`,
+    [environment, campaignId.toString(), account.toLowerCase()],
+  );
+  if (rows.length === 0) return null;
+  return mapLock(rows[0] as Record<string, unknown>);
+}
+
+export async function insertLock(
+  client: PoolClient,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+  targetChainId: number,
+): Promise<ChainLockRecord> {
+  const inserted = await client.query(
+    `INSERT INTO claim_chain_lock (environment, campaign_id, account, target_chain_id)
+     VALUES ($1, $2::numeric, $3, $4)
+     ON CONFLICT (environment, campaign_id, account) DO NOTHING
+     RETURNING *`,
+    [environment, campaignId.toString(), account.toLowerCase(), targetChainId],
+  );
+  if (inserted.rows.length > 0) {
+    return mapLock(inserted.rows[0] as Record<string, unknown>);
+  }
+  const existing = await findLock(client, environment, campaignId, account);
+  if (existing === null) throw new Error('chain lock insert lost its row');
+  return existing;
+}
+
+export async function findBinding(
+  db: Queryable,
+  environment: string,
+  poolId: bigint,
+  solanaPubkey: Uint8Array,
+): Promise<BindingRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM solana_binding
+     WHERE environment = $1 AND pool_id = $2::numeric AND solana_pubkey = $3`,
+    [environment, poolId.toString(), Buffer.from(solanaPubkey)],
+  );
+  if (rows.length === 0) return null;
+  return mapBinding(rows[0] as Record<string, unknown>);
+}
+
+export async function insertBinding(
+  client: PoolClient,
+  environment: string,
+  poolId: bigint,
+  solanaPubkey: Uint8Array,
+  evmAddress: EvmAddress,
+  base58Address: string,
+): Promise<BindingRecord> {
+  const inserted = await client.query(
+    `INSERT INTO solana_binding
+       (environment, pool_id, solana_pubkey, evm_address, base58_address)
+     VALUES ($1, $2::numeric, $3, $4, $5)
+     ON CONFLICT (environment, pool_id, solana_pubkey) DO NOTHING
+     RETURNING *`,
+    [
+      environment,
+      poolId.toString(),
+      Buffer.from(solanaPubkey),
+      evmAddress.toLowerCase(),
+      base58Address,
+    ],
+  );
+  if (inserted.rows.length > 0) {
+    return mapBinding(inserted.rows[0] as Record<string, unknown>);
+  }
+  const existing = await findBinding(client, environment, poolId, solanaPubkey);
+  if (existing === null) throw new Error('binding insert lost its row');
+  return existing;
+}
+
+export interface SolanaVoucherRow {
+  poolId: bigint;
+  solanaPubkeyHex: Hex;
+  solanaAddress: string;
+  evmAddress: EvmAddress;
+  boundAt: string;
+  amountUsd: string;
+  amountWei: bigint;
+  tier: string;
+  protocols: string[];
+  voucherId: Hex;
+  txHash: Hex | null;
+}
+
+export async function listSolanaVoucherRowsForEvm(
+  db: Queryable,
+  environment: string,
+  evmAddress: EvmAddress,
+): Promise<SolanaVoucherRow[]> {
+  const { rows } = await db.query(
+    `SELECT
+       b.pool_id,
+       b.solana_pubkey,
+       b.base58_address,
+       b.evm_address,
+       b.created_at,
+       a.amount_usd,
+       a.amount_wei,
+       a.tier,
+       a.protocols,
+       v.tx_hash AS voucher_tx_hash
+     FROM solana_binding b
+     JOIN claim_solana_allocation a
+       ON a.environment = b.environment
+      AND a.pool_id = b.pool_id
+      AND a.solana_pubkey = b.solana_pubkey
+     LEFT JOIN voucher_record v
+       ON v.environment = b.environment
+      AND v.pool_id = b.pool_id
+      AND v.voucher_id = a.voucher_id
+     WHERE b.environment = $1 AND b.evm_address = $2
+     ORDER BY b.created_at ASC, b.solana_pubkey ASC`,
+    [environment, evmAddress.toLowerCase()],
+  );
+  return rows.map((row) => {
+    const record = row as Record<string, unknown>;
+    const poolId = BigInt(String(record.pool_id));
+    const solanaPubkeyHex = toBytesHex(record.solana_pubkey);
+    return {
+      poolId,
+      solanaPubkeyHex,
+      solanaAddress: String(record.base58_address),
+      evmAddress: String(record.evm_address).toLowerCase() as EvmAddress,
+      boundAt: toIso(record.created_at),
+      amountUsd: String(record.amount_usd),
+      amountWei: BigInt(String(record.amount_wei)),
+      tier: String(record.tier),
+      protocols: (record.protocols as string[] | null) ?? [],
+      voucherId: voucherIdFor(poolId, solanaPubkeyHex),
+      txHash:
+        record.voucher_tx_hash === null || record.voucher_tx_hash === undefined
+          ? null
+          : (String(record.voucher_tx_hash).toLowerCase() as Hex),
+    };
+  });
+}
+
+export async function findClaimRecord(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+): Promise<ClaimRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_record
+     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3`,
+    [environment, campaignId.toString(), account.toLowerCase()],
+  );
+  if (rows.length === 0) return null;
+  return mapClaimRecord(rows[0] as Record<string, unknown>);
+}
+
+export async function insertClaimRecord(
+  pool: Pool,
+  input: {
+    environment: string;
+    campaignId: bigint;
+    account: EvmAddress;
+    chainId: number;
+    amountWei: bigint;
+    txHash: Hex;
+    blockNumber: bigint;
+  },
+): Promise<{ record: ClaimRecord; created: boolean }> {
+  const inserted = await pool.query(
+    `INSERT INTO claim_record
+       (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number)
+     VALUES ($1, $2::numeric, $3, $4, $5::numeric, $6, $7)
+     ON CONFLICT (environment, campaign_id, account) DO NOTHING
+     RETURNING *`,
+    [
+      input.environment,
+      input.campaignId.toString(),
+      input.account.toLowerCase(),
+      input.chainId,
+      input.amountWei.toString(),
+      input.txHash.toLowerCase(),
+      input.blockNumber.toString(),
+    ],
+  );
+  if (inserted.rows.length > 0) {
+    return { record: mapClaimRecord(inserted.rows[0] as Record<string, unknown>), created: true };
+  }
+  const existing = await findClaimRecord(pool, input.environment, input.campaignId, input.account);
+  if (existing === null) throw new Error('claim record insert lost its row');
+  return { record: existing, created: false };
+}
+
+export async function findVoucherRecord(
+  db: Queryable,
+  environment: string,
+  poolId: bigint,
+  voucherId: Hex,
+): Promise<VoucherRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM voucher_record
+     WHERE environment = $1 AND pool_id = $2::numeric AND voucher_id = $3`,
+    [environment, poolId.toString(), voucherId.toLowerCase()],
+  );
+  if (rows.length === 0) return null;
+  return mapVoucherRecord(rows[0] as Record<string, unknown>);
+}
+
+export async function insertVoucherRecord(
+  pool: Pool,
+  input: {
+    environment: string;
+    poolId: bigint;
+    voucherId: Hex;
+    evmAddress: EvmAddress;
+    solanaPubkey: Uint8Array;
+    amountWei: bigint;
+    txHash: Hex;
+    blockNumber: bigint;
+  },
+): Promise<{ record: VoucherRecord; created: boolean }> {
+  const inserted = await pool.query(
+    `INSERT INTO voucher_record
+       (environment, pool_id, voucher_id, evm_address, solana_pubkey, amount_wei, tx_hash, block_number)
+     VALUES ($1, $2::numeric, $3, $4, $5, $6::numeric, $7, $8)
+     ON CONFLICT (environment, pool_id, voucher_id) DO NOTHING
+     RETURNING *`,
+    [
+      input.environment,
+      input.poolId.toString(),
+      input.voucherId.toLowerCase(),
+      input.evmAddress.toLowerCase(),
+      Buffer.from(input.solanaPubkey),
+      input.amountWei.toString(),
+      input.txHash.toLowerCase(),
+      input.blockNumber.toString(),
+    ],
+  );
+  if (inserted.rows.length > 0) {
+    return { record: mapVoucherRecord(inserted.rows[0] as Record<string, unknown>), created: true };
+  }
+  const existing = await findVoucherRecord(pool, input.environment, input.poolId, input.voucherId);
+  if (existing === null) throw new Error('voucher record insert lost its row');
+  return { record: existing, created: false };
+}
+
+export async function findIntent(
+  db: Queryable,
+  environment: string,
+  action: IntentRecord['action'],
+  actor: EvmAddress,
+  nonce: string,
+): Promise<IntentRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_intent
+     WHERE environment = $1 AND action = $2 AND actor = $3 AND nonce = $4`,
+    [environment, action, actor.toLowerCase(), nonce.toLowerCase()],
+  );
+  if (rows.length === 0) return null;
+  return mapIntent(rows[0] as Record<string, unknown>);
+}
+
+export async function insertIntent(
+  client: PoolClient,
+  input: {
+    environment: string;
+    action: IntentRecord['action'];
+    actor: EvmAddress;
+    nonce: string;
+    requestHash: string;
+    snapshotId: number;
+    manifestSha256: string;
+    deadline: number;
+    chainId?: number | undefined;
+    voucherId?: string | undefined;
+    amountWei?: bigint | undefined;
+    responseJson?: unknown;
+  },
+): Promise<IntentRecord> {
+  const inserted = await client.query(
+    `INSERT INTO claim_intent
+       (environment, action, actor, nonce, request_hash, snapshot_id, manifest_sha256,
+        deadline, chain_id, voucher_id, amount_wei, response_json)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::jsonb)
+     ON CONFLICT (environment, action, actor, nonce) DO NOTHING
+     RETURNING *`,
+    [
+      input.environment,
+      input.action,
+      input.actor.toLowerCase(),
+      input.nonce.toLowerCase(),
+      input.requestHash,
+      input.snapshotId,
+      input.manifestSha256,
+      input.deadline,
+      input.chainId ?? null,
+      input.voucherId?.toLowerCase() ?? null,
+      input.amountWei?.toString() ?? null,
+      input.responseJson === undefined ? null : JSON.stringify(input.responseJson),
+    ],
+  );
+  if (inserted.rows.length > 0) return mapIntent(inserted.rows[0] as Record<string, unknown>);
+  const existing = await findIntent(
+    client,
+    input.environment,
+    input.action,
+    input.actor,
+    input.nonce,
+  );
+  if (existing === null) throw new Error('intent insert lost its row');
+  return existing;
+}
+
+export async function storeIntentResponse(
+  db: Queryable,
+  intent: { environment: string; action: IntentRecord['action']; actor: EvmAddress; nonce: string },
+  responseJson: unknown,
+): Promise<void> {
+  await db.query(
+    `UPDATE claim_intent SET response_json = $1::jsonb
+     WHERE environment = $2 AND action = $3 AND actor = $4 AND nonce = $5`,
+    [
+      JSON.stringify(responseJson),
+      intent.environment,
+      intent.action,
+      intent.actor.toLowerCase(),
+      intent.nonce.toLowerCase(),
+    ],
+  );
+}
+
+export async function recordSignedAuthorization(
+  pool: Pool,
+  input: {
+    environment: string;
+    mode: 'merkle_signer' | 'voucher';
+    chainId: number;
+    account: EvmAddress;
+    voucherId: Hex | null;
+    deadline: number;
+    signature: Hex;
+    action: IntentRecord['action'];
+    nonce: string;
+  },
+  responseJson: unknown,
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `INSERT INTO claim_authorization
+         (environment, mode, chain_id, account, voucher_id, deadline, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        input.environment,
+        input.mode,
+        input.chainId,
+        input.account.toLowerCase(),
+        input.voucherId?.toLowerCase() ?? null,
+        input.deadline,
+        input.signature.toLowerCase(),
+      ],
+    );
+    const updated = await client.query(
+      `UPDATE claim_intent SET response_json = $1::jsonb
+       WHERE environment = $2 AND action = $3 AND actor = $4 AND nonce = $5`,
+      [
+        JSON.stringify(responseJson),
+        input.environment,
+        input.action,
+        input.account.toLowerCase(),
+        input.nonce.toLowerCase(),
+      ],
+    );
+    if (updated.rowCount !== 1) {
+      throw new Error('signed authorization intent update lost its row');
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function readSyncState(
+  db: Queryable,
+  environment: string,
+  chainId: number,
+): Promise<bigint | null> {
+  const { rows } = await db.query(
+    'SELECT finalized_block FROM claim_sync_state WHERE environment = $1 AND chain_id = $2',
+    [environment, chainId],
+  );
+  if (rows.length === 0) return null;
+  return BigInt(String((rows[0] as { finalized_block: string }).finalized_block));
+}
+
+export async function writeSyncState(
+  pool: Pool,
+  environment: string,
+  chainId: number,
+  finalizedBlock: bigint,
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO claim_sync_state (environment, chain_id, finalized_block, updated_at)
+     VALUES ($1, $2, $3, now())
+     ON CONFLICT (environment, chain_id)
+     DO UPDATE SET finalized_block = GREATEST(claim_sync_state.finalized_block, EXCLUDED.finalized_block),
+                   updated_at = now()`,
+    [environment, chainId, finalizedBlock.toString()],
+  );
+}

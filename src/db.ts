@@ -35,11 +35,12 @@ export function createDatabasePool(
   connectionString: string,
   max?: number,
   onIdleError: (error: Error) => void = () => {},
+  timeouts: { statementTimeoutMs?: number; connectionTimeoutMs?: number } = {},
 ): Pool {
   const config: PoolConfig = {
     connectionString,
-    statement_timeout: DB_STATEMENT_TIMEOUT_MS,
-    connectionTimeoutMillis: DB_CONNECTION_TIMEOUT_MS,
+    statement_timeout: timeouts.statementTimeoutMs ?? DB_STATEMENT_TIMEOUT_MS,
+    connectionTimeoutMillis: timeouts.connectionTimeoutMs ?? DB_CONNECTION_TIMEOUT_MS,
   };
   if (max !== undefined) config.max = max;
   const pool = new Pool(config);

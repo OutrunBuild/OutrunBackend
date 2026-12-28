@@ -27,9 +27,11 @@
     "backfill": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/backfill.ts",
     "health": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/health.ts",
     "health:alert": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/health-alert.ts",
-    "seed": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/seed.ts"
+    "seed": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/seed.ts",
+    "claim-api": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-api.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-kms": "^3.1197.0",
     "node-pg-migrate": "9.0.1",
     "pg": "8.23.1",
     "pino": "10.4.0",

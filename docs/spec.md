@@ -524,3 +524,85 @@ Benchmarks and their interpretation live in `bench/README.md`:
 `bench-price-lane`, `bench-mixed`, `bench-buckets`, `bench-pool`,
 `bench-apr`, plus the rate matrix runner. Production-only measurements are
 tracked in `docs/validation-plan.md`.
+
+## 12. Claim API
+
+`src/claim-api.ts` is a separate loopback Claim API process (`127.0.0.1:4177`,
+bearer token from `CLAIM_API_TOKEN`, no browser CORS) serving `/v1/airdrop/*`.
+Its tables (`claim_snapshot`, `claim_evm_allocation`,
+`claim_solana_allocation`, `claim_chain_lock`, `claim_intent`,
+`claim_authorization`, `claim_record`, `solana_binding`, `voucher_record`,
+`claim_sync_state`) live in migration `020_claim_api.sql`; migration
+`021_claim_voucher_id.sql` adds the nullable `voucher_id` unique key on Solana
+allocations and `022_claim_query_indexes.sql` adds
+`solana_binding(environment, evm_address)`. They never share the metrics write
+locks. The process backfills missing `voucher_id` values before listening and
+refuses to start while any row remains NULL.
+
+- Testnet runtime exposes only the enabled Season 1 claim chains `11155111`
+  (`ethereum`) and `84532` (`base`), with `VoucherPool(1)` only on `11155111`.
+  Mainnet chain definitions are parseable for tests but the runtime refuses
+  `CLAIM_ENVIRONMENT=mainnet`. A chain has independent `enabled` (user-facing
+  selection and new signing: `/config` `claimChains`, `merkle_authorize`,
+  `voucher_authorize`) and `tracked` (permanent campaign participation:
+  account claimed reads, reconciliation, `reportMerkleClaim`,
+  `reportVoucherClaim`, Solana voucher reads/binding). A disabled but tracked
+  voucher chain remains queryable and reconciled. `CLAIM_ETHEREUM_ENABLED` and
+  `CLAIM_BASE_ENABLED` toggle the default testnet chains; `CLAIM_CHAINS_JSON`
+  is mutually exclusive with the dedicated chain env keys and rejects mixed
+  configuration.
+- Every tracked chain requires an explicit `startBlock`; configuration without
+  it fails to load. Reconciliation scans `eth_getLogs` in adaptive chunks
+  starting at `CLAIM_LOG_BLOCK_RANGE` (default 2000 blocks, minimum 100), halves
+  the span on range-limit errors, treats pruned-history errors as
+  `CONFIG_MISMATCH`, and advances the persisted cursor only after a chunk's
+  events are recorded. `CLAIM_FINALITY_CONFIRMATIONS` defines the finalized
+  head as `latest - confirmations` (floored at zero); receipts above the
+  finalized head return `TX_PENDING` with HTTP 202.
+- Snapshot imports validate the `claim_manifest.json` file hashes, rebuild the
+  EVM Merkle root from double-hash leaves, verify every proof, validate Solana
+  addresses/base58 and totals, and reject `simulation=true` or missing/mismatched
+  `review.json` in the production path. The testnet fixture uses the separate
+  `seed-fixture` path, which refuses non-local databases unless
+  `--allow-remote` or `CLAIM_FIXTURE_ALLOW_REMOTE=1` is set and optionally pins
+  `CLAIM_FIXTURE_MANIFEST_SHA256`. Importing a different snapshot directory
+  replaces an inactive snapshot row in place only while all claim state tables
+  are empty; an active snapshot or same-directory content change conflicts.
+  Re-activating an active snapshot is idempotent and never overwrites its
+  approval fields.
+- `merkle_authorize`, `solana_bind`, and `voucher_authorize` lock the active
+  `claim_snapshot` row (`active = true`), persist intent/lock/binding state in a
+  transaction with bounded statement/lock timeouts, commit and release before
+  calling a signer, and record the signed authorization plus stored intent
+  response atomically. Activation locks the same row and refuses while any
+  lock, binding, intent, authorization, or claim record exists.
+- Signing uses `ClaimSigner.getAddress/signDigest`: local viem keys are allowed
+  only for non-production testnet, while `CLAIM_SIGNER_PROVIDER=aws-kms` uses
+  two distinct `ECC_SECG_P256K1` KMS keys (`CLAIM_EVM_KMS_KEY_ARN` and
+  `CLAIM_VOUCHER_KMS_KEY_ARN`) through an injected client, and the two signer
+  addresses must be distinct and match their expected addresses when configured.
+  Read endpoints start and answer with degraded `status`/`reasonCode` values
+  when a signer, RPC, or config prerequisite is unavailable; all signing
+  endpoints fail closed with `503` (`SIGNER_UNAVAILABLE`, `RPC_UNAVAILABLE`, or
+  `CONFIG_MISMATCH`) until startup validation succeeds.
+- `GET` routes consume only the global rate-limit bucket; `POST` subject buckets
+  are checked before service work and charged atomically only after the request
+  passes pre-verification (invalid requests, signatures, expired intents,
+  unavailable signers, and unsupported targets do not consume a victim's
+  bucket). `GET /accounts` and `GET /solana` do not key buckets by arbitrary
+  addresses. All authenticated routes share `CLAIM_RATE_WINDOW_MS`,
+  `CLAIM_RATE_GLOBAL_MAX`, `CLAIM_RATE_ADDRESS_MAX`, and
+  `CLAIM_RATE_SOLANA_MAX`.
+- The reconciliation loop scans `MerkleClaimed` and `VoucherClaimed` on all
+  tracked chains from the persisted cursor/finalized cursor and only writes
+  `claim_record`/`voucher_record` from verified chain events and readbacks;
+  voucher records do not depend on a stored Solana binding. Reconcile failures
+  log redacted error messages and distinguish RPC failures from database errors.
+  Shutdown stops the reconcile loop, drains in-flight HTTP requests up to
+  `CLAIM_SHUTDOWN_GRACE_MS` before forcing sockets closed, and then ends the
+  pool.
+
+`pnpm claim-api` runs the server; `pnpm claim-api import <global-dir>`,
+`pnpm claim-api seed-fixture <global-dir>`, and `pnpm claim-api activate
+<snapshot-id> --approved-by ... --approval-ref ...` handle offline lifecycle
+operations.

@@ -1,0 +1,505 @@
+import { existsSync, readFileSync } from 'node:fs';
+
+import { z } from 'zod';
+
+import {
+  CHAIN_DISPLAY_NAMES,
+  resolveChainId,
+  type ClaimChainKey,
+  type ClaimEnvironment,
+  type EvmAddress,
+} from './chains.ts';
+
+export const DEFAULT_API_PORT = 4177;
+export const DEFAULT_API_HOST = '127.0.0.1';
+export const TOKEN_SYMBOL = 'crUUSD';
+export const TOKEN_DECIMALS = 18;
+
+export interface ClaimVoucherPoolConfig {
+  poolId: bigint;
+  claimChainId: number;
+  capWei: bigint;
+  maxClaimAmountWei: bigint;
+}
+
+export interface ClaimChainConfig {
+  key: ClaimChainKey;
+  chainId: number;
+  displayName: string;
+  /** Whether the chain is selectable by users (in /v1/airdrop/config claimChains). */
+  enabled: boolean;
+  /** Whether the campaign was deployed there; tracked chains always participate in claimed checks. */
+  tracked: boolean;
+  distributor: EvmAddress;
+  credit: EvmAddress;
+  rpcUrl: string;
+  startTime: number;
+  endTime: number;
+  capWei: bigint;
+  startBlock?: bigint | undefined;
+  voucherPool?: ClaimVoucherPoolConfig | undefined;
+}
+
+export interface RateLimitConfig {
+  windowMs: number;
+  globalMax: number;
+  perAddressMax: number;
+  perSolanaMax: number;
+}
+
+export interface ClaimConfig {
+  environment: 'testnet';
+  appDomain: string;
+  apiHost: string;
+  apiPort: number;
+  apiToken: string;
+  campaignId: bigint;
+  poolId: bigint;
+  signingEnabled: boolean;
+  signerProvider: 'local' | 'aws-kms';
+  expectedEvmSignerAddress?: EvmAddress | undefined;
+  expectedVoucherSignerAddress?: EvmAddress | undefined;
+  evmKmsKeyArn?: string | undefined;
+  voucherKmsKeyArn?: string | undefined;
+  chains: readonly ClaimChainConfig[];
+  finalityConfirmations: number;
+  logBlockRange: bigint;
+  rateLimit: RateLimitConfig;
+}
+
+export class ClaimConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ClaimConfigError';
+  }
+}
+
+const hexAddress = z
+  .string()
+  .regex(/^0x[0-9a-fA-F]{40}$/, 'not a hook address')
+  .transform((value) => value.toLowerCase() as EvmAddress);
+
+const decimalBigInt = (label: string, positive = false) =>
+  z
+    .union([
+      z.string().regex(/^(0|[1-9][0-9]{0,77})$/, `${label} must be a decimal integer string`),
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .refine((value) => Number.isSafeInteger(value), `${label} must be a safe integer`),
+      z.bigint().refine((value) => value >= 0n, `${label} must be a non-negative integer`),
+    ])
+    .transform((value) => BigInt(value))
+    .refine((value) => !positive || value > 0n, `${label} must be positive`);
+
+const chainJsonSchema = z.object({
+  key: z.enum(['ethereum', 'base', 'bsc']),
+  chainId: z.coerce.number().int().positive(),
+  displayName: z.string().min(1).optional(),
+  enabled: z.boolean(),
+  tracked: z.boolean().optional(),
+  distributor: hexAddress,
+  credit: hexAddress,
+  rpcUrl: z.string().min(1),
+  startTime: z.coerce.number().int().min(0).default(0),
+  endTime: z.coerce.number().int().min(0).default(0),
+  capWei: decimalBigInt('capWei'),
+  startBlock: decimalBigInt('startBlock').optional(),
+  voucherPool: z
+    .object({
+      poolId: decimalBigInt('poolId', true)
+        .optional()
+        .transform((value) => value ?? 1n),
+      claimChainId: z.coerce.number().int().positive(),
+      capWei: decimalBigInt('capWei'),
+      maxClaimAmountWei: decimalBigInt('maxClaimAmountWei', true),
+    })
+    .optional(),
+});
+
+const chainsJsonSchema = z.object({
+  chains: z.array(chainJsonSchema).min(1),
+});
+
+export type ClaimChainsJson = z.infer<typeof chainsJsonSchema>;
+
+export function parseClaimChainsConfig(
+  raw: unknown,
+  environment: ClaimEnvironment,
+): ClaimChainConfig[] {
+  const parsed = chainsJsonSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ClaimConfigError(
+      `claim chains config failed validation: ${parsed.error.issues
+        .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+        .join('; ')}`,
+    );
+  }
+  const result: ClaimChainConfig[] = [];
+  const seenChainIds = new Set<number>();
+  for (const entry of parsed.data.chains) {
+    const expectedChainId = resolveChainId(environment, entry.key);
+    if (expectedChainId === null || expectedChainId !== entry.chainId) {
+      throw new ClaimConfigError(
+        `chain ${entry.key} must map to ${String(expectedChainId)} in ${environment}, got ${entry.chainId}`,
+      );
+    }
+    if (seenChainIds.has(entry.chainId)) {
+      throw new ClaimConfigError(`duplicate chainId ${entry.chainId}`);
+    }
+    seenChainIds.add(entry.chainId);
+    const tracked = entry.tracked ?? true;
+    if (entry.enabled && !tracked) {
+      throw new ClaimConfigError(`enabled chain ${entry.chainId} must be tracked`);
+    }
+    if (
+      environment === 'testnet' &&
+      entry.enabled &&
+      entry.chainId !== 11155111 &&
+      entry.chainId !== 84532
+    ) {
+      throw new ClaimConfigError(`testnet claim chain ${entry.chainId} is not enabled in Season 1`);
+    }
+    result.push({
+      key: entry.key,
+      chainId: entry.chainId,
+      displayName: entry.displayName ?? CHAIN_DISPLAY_NAMES[environment][entry.key],
+      enabled: entry.enabled,
+      tracked,
+      distributor: entry.distributor,
+      credit: entry.credit,
+      rpcUrl: entry.rpcUrl,
+      startTime: entry.startTime,
+      endTime: entry.endTime,
+      capWei: entry.capWei,
+      startBlock: entry.startBlock,
+      voucherPool: entry.voucherPool,
+    });
+  }
+  return result;
+}
+
+function parseChainsJsonValue(env: Record<string, string | undefined>): unknown | null {
+  const raw = env.CLAIM_CHAINS_JSON?.trim();
+  if (raw === undefined || raw.length === 0) return null;
+  const text = existsSync(raw) ? readFileSync(raw, 'utf8') : raw;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new ClaimConfigError('CLAIM_CHAINS_JSON is not valid JSON or a readable file path');
+  }
+}
+
+function parseRequiredEnv(env: Record<string, string | undefined>, key: string): string {
+  const value = env[key]?.trim();
+  if (value === undefined || value.length === 0) {
+    throw new ClaimConfigError(`${key} is required`);
+  }
+  return value;
+}
+
+function parseBigIntEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: bigint,
+): bigint {
+  const raw = env[key]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  if (!/^[0-9]{1,78}$/.test(raw))
+    throw new ClaimConfigError(`${key} must be a uint256 decimal string`);
+  return BigInt(raw);
+}
+
+function parseOptionalBigIntEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+): bigint | undefined {
+  const raw = env[key]?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (!/^[0-9]{1,78}$/.test(raw)) {
+    throw new ClaimConfigError(`${key} must be a uint256 decimal string`);
+  }
+  return BigInt(raw);
+}
+
+function parseAddressEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: EvmAddress,
+): EvmAddress {
+  const raw = env[key]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(raw)) throw new ClaimConfigError(`${key} is not an address`);
+  return raw.toLowerCase() as EvmAddress;
+}
+
+function parsePositiveIntEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: number,
+): number {
+  const raw = env[key]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new ClaimConfigError(`${key} must be a positive integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ClaimConfigError(`${key} must be a positive integer`);
+  }
+  return value;
+}
+
+function parseBooleanEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: boolean,
+): boolean {
+  const raw = env[key]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new ClaimConfigError(`${key} must be true or false`);
+}
+
+const RPC_BY_CHAIN: Readonly<Record<number, readonly string[]>> = {
+  11155111: ['https://ethereum-sepolia-rpc.publicnode.com'],
+  84532: ['https://base-sepolia-rpc.publicnode.com'],
+};
+
+function resolveRpcUrl(
+  env: Record<string, string | undefined>,
+  chainId: number,
+  key: string,
+): string {
+  const candidates = [env[`CLAIM_${key.toUpperCase()}_RPC`], ...(RPC_BY_CHAIN[chainId] ?? [])];
+  for (const candidate of candidates) {
+    if (candidate !== undefined && candidate.trim().length > 0) return candidate.trim();
+  }
+  throw new ClaimConfigError(`no RPC URL configured for chain ${chainId}`);
+}
+
+/** Build the default testnet chain list from dedicated claim env values. */
+function defaultTestnetChains(env: Record<string, string | undefined>): ClaimChainConfig[] {
+  const campaignCap = parseBigIntEnv(env, 'CLAIM_CAMPAIGN_CAP_WEI', 160_000_000_000_000_000_000n);
+  const poolCap = parseBigIntEnv(env, 'CLAIM_SOLANA_POOL_CAP_WEI', 25_000_000_000_000_000_000n);
+  const maxClaim = parseBigIntEnv(env, 'CLAIM_SOLANA_MAX_CLAIM_WEI', 300_000_000_000_000_000_000n);
+  const poolId = parseBigIntEnv(env, 'CLAIM_POOL_ID', 1n);
+  const startTime = Number(env.CLAIM_START_TIME ?? '0');
+  const endTime = Number(env.CLAIM_END_TIME ?? '0');
+  const chains: ClaimChainConfig[] = [
+    {
+      key: 'ethereum',
+      chainId: 11155111,
+      displayName: CHAIN_DISPLAY_NAMES.testnet.ethereum,
+      enabled: parseBooleanEnv(env, 'CLAIM_ETHEREUM_ENABLED', true),
+      tracked: true,
+      distributor: parseAddressEnv(
+        env,
+        'CLAIM_ETHEREUM_DISTRIBUTOR',
+        '0x0000000000000000000000000000000000000000',
+      ),
+      credit: parseAddressEnv(
+        env,
+        'CLAIM_ETHEREUM_CREDIT',
+        '0x0000000000000000000000000000000000000000',
+      ),
+      rpcUrl: resolveRpcUrl(env, 11155111, 'ethereum'),
+      startTime,
+      endTime,
+      capWei: campaignCap,
+      startBlock: parseOptionalBigIntEnv(env, 'CLAIM_ETHEREUM_START_BLOCK'),
+      voucherPool: {
+        poolId,
+        claimChainId: 11155111,
+        capWei: poolCap,
+        maxClaimAmountWei: maxClaim,
+      },
+    },
+    {
+      key: 'base',
+      chainId: 84532,
+      displayName: CHAIN_DISPLAY_NAMES.testnet.base,
+      enabled: parseBooleanEnv(env, 'CLAIM_BASE_ENABLED', true),
+      tracked: true,
+      distributor: parseAddressEnv(
+        env,
+        'CLAIM_BASE_DISTRIBUTOR',
+        '0x0000000000000000000000000000000000000000',
+      ),
+      credit: parseAddressEnv(
+        env,
+        'CLAIM_BASE_CREDIT',
+        '0x0000000000000000000000000000000000000000',
+      ),
+      rpcUrl: resolveRpcUrl(env, 84532, 'base'),
+      startTime,
+      endTime,
+      capWei: campaignCap,
+      startBlock: parseOptionalBigIntEnv(env, 'CLAIM_BASE_START_BLOCK'),
+    },
+  ];
+  return parseClaimChainsConfig(
+    {
+      chains: chains.map((chain) => ({
+        ...chain,
+        capWei: chain.capWei.toString(),
+        voucherPool: chain.voucherPool
+          ? {
+              poolId: chain.voucherPool.poolId.toString(),
+              claimChainId: chain.voucherPool.claimChainId,
+              capWei: chain.voucherPool.capWei.toString(),
+              maxClaimAmountWei: chain.voucherPool.maxClaimAmountWei.toString(),
+            }
+          : undefined,
+        startBlock: chain.startBlock?.toString(),
+      })),
+    },
+    'testnet',
+  );
+}
+
+export function loadClaimConfig(env: Record<string, string | undefined>): ClaimConfig {
+  const environmentRaw = env.CLAIM_ENVIRONMENT?.trim() ?? 'testnet';
+  if (environmentRaw !== 'testnet') {
+    throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
+  }
+  const apiToken = parseRequiredEnv(env, 'CLAIM_API_TOKEN');
+  if (Buffer.byteLength(apiToken, 'utf8') < 32) {
+    throw new ClaimConfigError('CLAIM_API_TOKEN must be at least 32 bytes');
+  }
+  const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
+  const apiPortRaw = env.CLAIM_API_PORT?.trim() ?? String(DEFAULT_API_PORT);
+  const apiPort = Number(apiPortRaw);
+  if (!Number.isInteger(apiPort) || apiPort <= 0 || apiPort > 65535) {
+    throw new ClaimConfigError('CLAIM_API_PORT must be a valid port');
+  }
+  const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
+  if (!/^[0-9]{1,78}$/.test(campaignIdRaw) || BigInt(campaignIdRaw) <= 0n) {
+    throw new ClaimConfigError('CLAIM_CAMPAIGN_ID must be a positive uint256');
+  }
+  const poolIdRaw = env.CLAIM_POOL_ID?.trim() ?? '1';
+  if (!/^[0-9]{1,78}$/.test(poolIdRaw) || BigInt(poolIdRaw) <= 0n) {
+    throw new ClaimConfigError('CLAIM_POOL_ID must be a positive uint256');
+  }
+  const poolId = BigInt(poolIdRaw);
+  const providerRaw = env.CLAIM_SIGNER_PROVIDER?.trim() ?? 'local';
+  if (providerRaw !== 'local' && providerRaw !== 'aws-kms') {
+    throw new ClaimConfigError('CLAIM_SIGNER_PROVIDER must be local or aws-kms');
+  }
+  if (env.NODE_ENV === 'production' && providerRaw !== 'aws-kms') {
+    throw new ClaimConfigError('NODE_ENV=production requires CLAIM_SIGNER_PROVIDER=aws-kms');
+  }
+  const rawChains = parseChainsJsonValue(env);
+  if (rawChains !== null) {
+    const dedicatedKeys = [
+      'CLAIM_ETHEREUM_DISTRIBUTOR',
+      'CLAIM_ETHEREUM_CREDIT',
+      'CLAIM_ETHEREUM_RPC',
+      'CLAIM_ETHEREUM_START_BLOCK',
+      'CLAIM_ETHEREUM_ENABLED',
+      'CLAIM_BASE_DISTRIBUTOR',
+      'CLAIM_BASE_CREDIT',
+      'CLAIM_BASE_RPC',
+      'CLAIM_BASE_START_BLOCK',
+      'CLAIM_BASE_ENABLED',
+      'CLAIM_START_TIME',
+      'CLAIM_END_TIME',
+      'CLAIM_CAMPAIGN_CAP_WEI',
+      'CLAIM_SOLANA_POOL_CAP_WEI',
+      'CLAIM_SOLANA_MAX_CLAIM_WEI',
+    ];
+    const conflicts = dedicatedKeys.filter((key) => {
+      const value = env[key]?.trim();
+      return value !== undefined && value.length > 0;
+    });
+    if (conflicts.length > 0) {
+      throw new ClaimConfigError(
+        `CLAIM_CHAINS_JSON conflicts with dedicated chain env: ${conflicts.join(', ')}`,
+      );
+    }
+  }
+  const chains =
+    rawChains === null ? defaultTestnetChains(env) : parseClaimChainsConfig(rawChains, 'testnet');
+  if (!chains.some((chain) => chain.enabled)) {
+    throw new ClaimConfigError('at least one enabled claim chain is required');
+  }
+  for (const chain of chains) {
+    if (chain.tracked && chain.startBlock === undefined) {
+      throw new ClaimConfigError(`tracked chain ${chain.chainId} requires startBlock`);
+    }
+  }
+  const voucherChains = chains.filter((chain) => chain.voucherPool !== undefined);
+  if (voucherChains.length > 1) {
+    throw new ClaimConfigError('only one VoucherPool chain is supported');
+  }
+  if (voucherChains.length === 1) {
+    const voucher = voucherChains[0]!;
+    if (voucher.voucherPool?.claimChainId !== voucher.chainId) {
+      throw new ClaimConfigError('voucherPool.claimChainId must equal its chainId');
+    }
+    if (voucher.voucherPool?.poolId !== poolId) {
+      throw new ClaimConfigError('CLAIM_POOL_ID must equal the voucherPool poolId');
+    }
+  }
+  const confirmationsTrimmed = env.CLAIM_FINALITY_CONFIRMATIONS?.trim();
+  const confirmationsRaw =
+    confirmationsTrimmed === undefined || confirmationsTrimmed === '' ? '12' : confirmationsTrimmed;
+  if (!/^[0-9]+$/.test(confirmationsRaw)) {
+    throw new ClaimConfigError('CLAIM_FINALITY_CONFIRMATIONS must be a non-negative integer');
+  }
+  const finalityConfirmations = Number(confirmationsRaw);
+  if (!Number.isSafeInteger(finalityConfirmations)) {
+    throw new ClaimConfigError('CLAIM_FINALITY_CONFIRMATIONS must be a non-negative integer');
+  }
+  const evmKmsKeyArn = env.CLAIM_EVM_KMS_KEY_ARN?.trim() || undefined;
+  const voucherKmsKeyArn = env.CLAIM_VOUCHER_KMS_KEY_ARN?.trim() || undefined;
+  if (providerRaw === 'aws-kms') {
+    if (evmKmsKeyArn === undefined || voucherKmsKeyArn === undefined) {
+      throw new ClaimConfigError(
+        'CLAIM_EVM_KMS_KEY_ARN and CLAIM_VOUCHER_KMS_KEY_ARN are required for aws-kms',
+      );
+    }
+    if (evmKmsKeyArn === voucherKmsKeyArn) {
+      throw new ClaimConfigError('EVM and voucher KMS key ARNs must be distinct');
+    }
+  }
+  const expectedEvmSignerAddress = env.CLAIM_SIGNER_EVM_ADDRESS
+    ? parseAddressEnv(env, 'CLAIM_SIGNER_EVM_ADDRESS', '0x' as EvmAddress)
+    : undefined;
+  const expectedVoucherSignerAddress = env.CLAIM_SIGNER_VOUCHER_ADDRESS
+    ? parseAddressEnv(env, 'CLAIM_SIGNER_VOUCHER_ADDRESS', '0x' as EvmAddress)
+    : undefined;
+  if (
+    expectedEvmSignerAddress !== undefined &&
+    expectedVoucherSignerAddress !== undefined &&
+    expectedEvmSignerAddress === expectedVoucherSignerAddress
+  ) {
+    throw new ClaimConfigError('EVM and voucher expected signer addresses must be distinct');
+  }
+  return {
+    environment: 'testnet',
+    appDomain,
+    apiHost: env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST,
+    apiPort,
+    apiToken,
+    campaignId: BigInt(campaignIdRaw),
+    poolId,
+    signingEnabled: env.CLAIM_SIGNING_ENABLED?.trim() === 'true',
+    signerProvider: providerRaw,
+    expectedEvmSignerAddress,
+    expectedVoucherSignerAddress,
+    evmKmsKeyArn,
+    voucherKmsKeyArn,
+    chains,
+    finalityConfirmations,
+    logBlockRange: BigInt(parsePositiveIntEnv(env, 'CLAIM_LOG_BLOCK_RANGE', 2000)),
+    rateLimit: {
+      windowMs: parsePositiveIntEnv(env, 'CLAIM_RATE_WINDOW_MS', 60_000),
+      globalMax: parsePositiveIntEnv(env, 'CLAIM_RATE_GLOBAL_MAX', 600),
+      perAddressMax: parsePositiveIntEnv(env, 'CLAIM_RATE_ADDRESS_MAX', 30),
+      perSolanaMax: parsePositiveIntEnv(env, 'CLAIM_RATE_SOLANA_MAX', 30),
+    },
+  };
+}

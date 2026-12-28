@@ -19,6 +19,9 @@
     "016_autovacuum_write_tables.sql": "86dbda1f787e10a4f6d59c7f10a7cbe9951831ee7ee2b8a585f543fbab79321a",
     "017_hour_bucket_state.sql": "16b4c8e472ea393a43b0f27355cf7b1b9d3362279a8b5eda70619a13a2ebece5",
     "018_volume_bucket_autovacuum.sql": "eebf2b624c0af12ff01cc8a3ee705ee726d4f7718c45f4f067fc46089f261c95",
-    "019_credit_interest.sql": "95ca5a71983b498c202a9ead91a33c617e2d8cad76b0b70d9e877f6306c650e2"
+    "019_credit_interest.sql": "95ca5a71983b498c202a9ead91a33c617e2d8cad76b0b70d9e877f6306c650e2",
+    "020_claim_api.sql": "4462961e07581b8932d0423f991d14467b3213cf06d083e180b515b764a71f7d",
+    "021_claim_voucher_id.sql": "833eac93fb14b442d48504ee4e330b1d52792247581ab1ffbade2b1d6eaf9878",
+    "022_claim_query_indexes.sql": "128bbd268caee0434229e41d7d67e6ad286160905294f9ed254204509f7b0193"
   }
 }

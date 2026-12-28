@@ -14,6 +14,7 @@ export function useDbSuite(tables: readonly string[]): () => Pool {
   };
 
   beforeAll(async () => {
+    if (!databaseUrl) return;
     pool = new Pool({ connectionString: databaseUrl });
     await runner({
       databaseUrl,
@@ -26,6 +27,7 @@ export function useDbSuite(tables: readonly string[]): () => Pool {
   });
 
   beforeEach(async () => {
+    if (!databaseUrl) return;
     await getPool().query(`TRUNCATE ${tables.join(', ')}`);
   });
 
