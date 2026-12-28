@@ -1,0 +1,14 @@
+{
+  "fixtureOnly": true,
+  "evmTotalWei": "160000000000000000000",
+  "solanaTotalWei": "25000000000000000000",
+  "sepoliaCampaignCapWei": "160000000000000000000",
+  "baseCampaignCapWei": "160000000000000000000",
+  "sepoliaMintCapWei": "185000000000000000000",
+  "baseMintCapWei": "160000000000000000000",
+  "solanaPoolCapWei": "25000000000000000000",
+  "solanaMaxClaimWei": "300000000000000000000",
+  "solanaAddress": "FAe4sisG95oZ42w7buUn5qEE4TAnfTTFPiguZUHmhiF",
+  "solanaTestSigningSeedHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "claimManifestSha256": "29cb85507954200568ea39c641c29accb968dbc820a73f8d70ece3b5059b4b54"
+}

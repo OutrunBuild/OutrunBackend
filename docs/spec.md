@@ -556,9 +556,11 @@ refuses to start while any row remains NULL.
   starting at `CLAIM_LOG_BLOCK_RANGE` (default 2000 blocks, minimum 100), halves
   the span on range-limit errors, treats pruned-history errors as
   `CONFIG_MISMATCH`, and advances the persisted cursor only after a chunk's
-  events are recorded. `CLAIM_FINALITY_CONFIRMATIONS` defines the finalized
-  head as `latest - confirmations` (floored at zero); receipts above the
-  finalized head return `TX_PENDING` with HTTP 202.
+  events are recorded. The finalized head is the lower of the chain's
+  `finalized` block tag and `latest - CLAIM_FINALITY_CONFIRMATIONS` (floored at
+  zero), so the confirmation setting can add safety depth but cannot advance
+  past chain finality. Receipts above the finalized head return `TX_PENDING`
+  with HTTP 202.
 - Snapshot imports validate the `claim_manifest.json` file hashes, rebuild the
   EVM Merkle root from double-hash leaves, verify every proof, validate Solana
   addresses/base58 and totals, and reject `simulation=true` or missing/mismatched

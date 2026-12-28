@@ -3,6 +3,7 @@
     "includes": [
       "src/**",
       "tests/**",
+      "!tests/fixtures/**",
       "deploy/**",
       "bench/**",
       "scripts/**",

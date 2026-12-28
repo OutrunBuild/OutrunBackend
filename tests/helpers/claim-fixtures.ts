@@ -27,10 +27,10 @@ import { createLocalSigner, type ClaimSigner } from '../../src/claim/signer.ts';
 import { FakeChainReader } from './claim-chain.ts';
 
 export const FIXTURE_GLOBAL = fileURLToPath(
-  new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url),
+  new URL('../fixtures/claim-testnet-v1/global', import.meta.url),
 );
 export const FIXTURE_METADATA = fileURLToPath(
-  new URL('../../../Operation/fixtures/testnet-v1/metadata.json', import.meta.url),
+  new URL('../fixtures/claim-testnet-v1/metadata.json', import.meta.url),
 );
 
 export const ETH_DISTRIBUTOR = '0x1111111111111111111111111111111111111111' as EvmAddress;

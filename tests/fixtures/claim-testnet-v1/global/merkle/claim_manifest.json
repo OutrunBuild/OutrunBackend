@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "snapshotUtc": "2026-12-27T00:00:00Z",
+  "campaignId": 1,
+  "solanaPoolId": 1,
+  "tokenSymbol": "crUUSD",
+  "decimals": 18,
+  "merkleRoot": "0x5f4e1b1fea0e5e563426520a302a748ad6e2b3997a6581996fae7f53c6535922",
+  "evmLeafCount": 3,
+  "evmTotalAmountWei": "160000000000000000000",
+  "solanaCount": 1,
+  "solanaTotalAmountWei": "25000000000000000000",
+  "files": {
+    "summary.json": "90e732c691460e74d26bde4dd428a5e3c104c03735a762d94422606437ee0788",
+    "merkle/merkle_root.json": "7fbd5eb254ca48adf51708e2b261de47a245774c0d796231eac3ad4f1c403d91",
+    "merkle/solana_evm_binding.json": "75b04d5bafceb78992901bd33430b35801a8d137eab7f54483123a12945133ac",
+    "merkle/shards/3c.json": "64b63318919322c7e95b6931b49d349e29ba0c8203de19b4250df122c2626a8b",
+    "merkle/shards/70.json": "ee71e7b39db0b9c40d2bc4d446c1517a67dc877823c145008243f9f5fcc29d4a",
+    "merkle/shards/f3.json": "44d409f805c8c4b8c31732465406b2ac6337c68701dedb78b4acafb9ffe483b0"
+  }
+}

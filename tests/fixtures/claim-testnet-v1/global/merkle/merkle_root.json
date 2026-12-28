@@ -1,0 +1,15 @@
+{
+  "simulation": true,
+  "snapshotUtc": "2026-12-27T00:00:00Z",
+  "campaignId": 1,
+  "requireSigner": true,
+  "claimMode": "merkle_signer",
+  "solanaPoolId": 1,
+  "solanaClaimMode": "voucher",
+  "tokenSymbol": "crUUSD",
+  "decimals": 18,
+  "merkleRoot": "0x5f4e1b1fea0e5e563426520a302a748ad6e2b3997a6581996fae7f53c6535922",
+  "leafCount": 3,
+  "totalAmountWei": "160000000000000000000",
+  "shardPrefixLen": 2
+}

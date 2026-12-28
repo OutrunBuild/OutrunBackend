@@ -23,6 +23,7 @@ import {
   ETH_CREDIT,
   ETH_DISTRIBUTOR,
   EVM_TOTAL,
+  FIXTURE_GLOBAL,
   FIXTURE_EVM_0,
   FIXTURE_EVM_1,
   FIXTURE_EVM_2,
@@ -306,9 +307,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       });
       expect(inactive.snapshotUtc).toBeNull();
 
-      await harness.service.seedFixture(
-        new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url).pathname,
-      );
+      await harness.service.seedFixture(FIXTURE_GLOBAL);
       const eligible = await harness.service.getAccount(FIXTURE_EVM_0);
       expect(eligible).toMatchObject({
         eligible: true,
@@ -449,9 +448,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         ]),
         nowSeconds: () => NOW,
       });
-      await signerFailureService.seedFixture(
-        new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url).pathname,
-      );
+      await signerFailureService.seedFixture(FIXTURE_GLOBAL);
       expect((await signerFailureService.getAccount(FIXTURE_EVM_0)).reasonCode).toBe(
         'SIGNER_UNAVAILABLE',
       );
@@ -529,9 +526,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         readers: new Map([[11155111, chains.ethereum]]),
         nowSeconds: () => NOW,
       });
-      await service.seedFixture(
-        new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url).pathname,
-      );
+      await service.seedFixture(FIXTURE_GLOBAL);
       const account = await service.getAccount(FIXTURE_EVM_0);
       expect(account.reasonCode).toBe('RPC_UNAVAILABLE');
     });
@@ -1119,9 +1114,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         ]),
         nowSeconds: () => NOW,
       });
-      await service.seedFixture(
-        new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url).pathname,
-      );
+      await service.seedFixture(FIXTURE_GLOBAL);
       const body = await merkleRequestBody({ ...baseHarness, config, service });
       await expect(service.authorizeMerkle(body)).rejects.toMatchObject({
         code: 'SIGNER_UNAVAILABLE',
@@ -1996,9 +1989,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         ]),
         nowSeconds: () => NOW,
       });
-      await service.seedFixture(
-        new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url).pathname,
-      );
+      await service.seedFixture(FIXTURE_GLOBAL);
       const harnessLike = {
         ...baseHarness,
         service,
@@ -2513,9 +2504,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
 
       await pool.query(`TRUNCATE ${CLAIM_TABLES.join(', ')}`);
       const seeded = await createHarness(pool);
-      await seeded.service.seedFixture(
-        new URL('../../../Operation/fixtures/testnet-v1/global', import.meta.url).pathname,
-      );
+      await seeded.service.seedFixture(FIXTURE_GLOBAL);
       const missingReader = createClaimService({
         config: seeded.config,
         pool,

@@ -254,9 +254,21 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
       return Boolean(await readDistributor('usedVoucher', [poolId, voucherId]));
     },
     async getFinalizedBlock() {
-      const latest = await client.getBlockNumber();
+      const [latest, finalizedBlock] = await Promise.all([
+        client.getBlockNumber(),
+        client.request({
+          method: 'eth_getBlockByNumber',
+          params: ['finalized', false],
+        }),
+      ]);
+      const finalizedNumber = (finalizedBlock as { number?: string } | null)?.number;
+      if (finalizedNumber === undefined) {
+        throw new Error('RPC did not return a finalized block');
+      }
       const confirmations = BigInt(options.finalityConfirmations);
-      return latest > confirmations ? latest - confirmations : 0n;
+      const confirmationFloor = latest > confirmations ? latest - confirmations : 0n;
+      const chainFinalized = BigInt(finalizedNumber);
+      return chainFinalized < confirmationFloor ? chainFinalized : confirmationFloor;
     },
     async getReceipt(txHash) {
       let receipt;

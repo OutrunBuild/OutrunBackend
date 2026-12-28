@@ -248,19 +248,44 @@ describe('createViemChainReader reads', () => {
 const DISTRIBUTOR_A1 = ETH_DISTRIBUTOR;
 
 describe('createViemChainReader finalized head and receipts', () => {
-  it('computes finalized head from a single block number call', async () => {
-    installFetch((request) =>
-      request.method === 'eth_blockNumber'
-        ? jsonResponse(1, '0x64')
-        : errorResponse(1, -32601, 'unexpected'),
-    );
+  it('uses the chain finalized head and can only lower it with extra confirmations', async () => {
+    const block = (number: bigint) => ({ number: `0x${number.toString(16)}` });
+    installFetch((request) => {
+      if (request.method === 'eth_blockNumber') return jsonResponse(1, '0x64');
+      if (request.method === 'eth_getBlockByNumber') {
+        const tag = request.params[0];
+        if (tag !== 'finalized') return errorResponse(1, -32601, 'unexpected block tag');
+        return jsonResponse(1, block(90n));
+      }
+      return errorResponse(1, -32601, 'unexpected');
+    });
     expect(await reader({ finalityConfirmations: 12 }).getFinalizedBlock()).toBe(88n);
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.method).toBe('eth_blockNumber');
+    expect(requests.map((request) => request.method).sort()).toEqual([
+      'eth_blockNumber',
+      'eth_getBlockByNumber',
+    ]);
     requests = [];
-    expect(await reader({ finalityConfirmations: 0 }).getFinalizedBlock()).toBe(100n);
+    expect(await reader({ finalityConfirmations: 0 }).getFinalizedBlock()).toBe(90n);
     expect(await reader({ finalityConfirmations: 200 }).getFinalizedBlock()).toBe(0n);
     expect(await reader({ finalityConfirmations: 100 }).getFinalizedBlock()).toBe(0n);
+  });
+
+  it('never advances past the chain finalized head', async () => {
+    installFetch((request) => {
+      if (request.method === 'eth_blockNumber') return jsonResponse(1, '0x64');
+      if (request.method === 'eth_getBlockByNumber') return jsonResponse(1, { number: '0xa' });
+      return errorResponse(1, -32601, 'unexpected');
+    });
+    expect(await reader({ finalityConfirmations: 12 }).getFinalizedBlock()).toBe(10n);
+  });
+
+  it('fails when the RPC does not return a finalized block', async () => {
+    installFetch((request) => {
+      if (request.method === 'eth_blockNumber') return jsonResponse(1, '0x64');
+      if (request.method === 'eth_getBlockByNumber') return jsonResponse(1, null);
+      return errorResponse(1, -32601, 'unexpected');
+    });
+    await expect(reader().getFinalizedBlock()).rejects.toThrow('finalized block');
   });
 
   it('maps receipts, returns null when missing and propagates RPC failures', async () => {

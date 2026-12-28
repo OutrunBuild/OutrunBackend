@@ -1,0 +1,19 @@
+{
+  "simulation": true,
+  "budget_closed": true,
+  "snapshot_utc": "2026-12-27T00:00:00Z",
+  "total_allocated_usd": 185,
+  "solana_allocated": 1,
+  "allocated_usd": {
+    "evm": 160,
+    "solana": 25
+  },
+  "allocation_sha256": {
+    "evm": "2651a8ee65cb4f4fd917f4e89b74fde3c3f8813fe50d02524742ee15eb0cff83",
+    "solana": "20c5796cbe1f3e4dc1d0d14163ee58338385ce15b15edc7043d85ea5cd020ddf"
+  },
+  "fixture": {
+    "name": "testnet-v1",
+    "purpose": "cross-repo E2E only"
+  }
+}

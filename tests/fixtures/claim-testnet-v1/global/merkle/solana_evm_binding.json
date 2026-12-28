@@ -1,0 +1,15 @@
+[
+  {
+    "solanaAddress": "FAe4sisG95oZ42w7buUn5qEE4TAnfTTFPiguZUHmhiF",
+    "poolId": 1,
+    "amountUsd": 25,
+    "amountWei": "25000000000000000000",
+    "tier": "T3",
+    "matchedProtocols": [
+      "pump_fun"
+    ],
+    "claimChain": "ethereum",
+    "requiresEvmBinding": true,
+    "claimMode": "voucher"
+  }
+]
