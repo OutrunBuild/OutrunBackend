@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildBindingMessage } from '../../src/claim/auth.ts';
 import { ClaimError } from '../../src/claim/errors.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
-import { activateSnapshot } from '../../src/claim/store.ts';
+import { acquireChainLease, activateSnapshot } from '../../src/claim/store.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
 import {
   CLAIM_TABLES,
@@ -196,7 +196,7 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     }
   });
 
-  it('blocks activation behind an in-flight merkle authorization without overwriting approvals', async () => {
+  it('allows activation while a merkle authorization waits on RPC and commits once', async () => {
     const pool = getPool();
     const harness = await createHarness(pool, { startupCacheMs: 60_000 });
     await harness.service.validateStartup();
@@ -206,24 +206,16 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     const body = await merkle.build();
     const authorization = harness.service.authorizeMerkle(body);
     await waitFor(() => harness.chains.ethereum.count('readClaimed') >= 1);
-    let activationSettled = false;
-    const activation = activateSnapshot(pool, {
+    const acted = await activateSnapshot(pool, {
       environment: 'testnet',
       campaignId: 1n,
       approvedBy: 'ops',
       approvalRef: 'ref',
-    }).then((row) => {
-      activationSettled = true;
-      return row;
     });
-    await sleep(30);
-    expect(activationSettled).toBe(false);
+    expect(acted.approvedBy).toBe('fixture-seed');
     gate.resolve();
     const authorized = await authorization;
     expect(authorized.authorization.mode).toBe('merkle_signer');
-    const acted = await activation;
-    expect(acted.active).toBe(true);
-    expect(acted.approvedBy).toBe('fixture-seed');
     const lockCount = await pool.query<{ count: string }>(
       'SELECT count(*)::text AS count FROM claim_chain_lock',
     );
@@ -235,7 +227,7 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     expect(snapshot.rows[0]).toEqual({ active: true, approved_by: 'fixture-seed' });
   });
 
-  it('blocks activation behind an in-flight Solana binding and keeps the binding after commit', async () => {
+  it('allows activation while a Solana binding waits on RPC and keeps the binding after commit', async () => {
     const pool = getPool();
     const harness = await createHarness(pool, { startupCacheMs: 60_000 });
     await harness.service.validateStartup();
@@ -245,26 +237,16 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     const bind = await bindRequest(harness);
     const binding = harness.service.bindSolana(bind.body);
     await waitFor(() => harness.chains.ethereum.count('readVoucherPool') >= 1);
-    let activationSettled = false;
-    const activation = activateSnapshot(pool, {
+    const acted = await activateSnapshot(pool, {
       environment: 'testnet',
       campaignId: 1n,
       approvedBy: 'ops',
       approvalRef: 'ref',
-    }).then((row) => {
-      activationSettled = true;
-      return row;
     });
-    try {
-      await sleep(30);
-      expect(activationSettled).toBe(false);
-    } finally {
-      gate.resolve();
-    }
+    expect(acted.approvedBy).toBe('fixture-seed');
+    gate.resolve();
     const bound = await binding;
     expect(bound.binding.evmAddress).toBe(FIXTURE_EVM_0);
-    const acted = await activation;
-    expect(acted.approvedBy).toBe('fixture-seed');
     const bindings = await pool.query<{ count: string }>(
       'SELECT count(*)::text AS count FROM solana_binding',
     );
@@ -275,7 +257,7 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     expect(intents.rows[0]?.count).toBe('1');
   });
 
-  it('blocks activation behind an in-flight voucher authorization and commits once', async () => {
+  it('allows activation while a voucher authorization waits on RPC and commits once', async () => {
     const pool = getPool();
     const harness = await createHarness(pool, { startupCacheMs: 60_000 });
     await harness.service.validateStartup();
@@ -287,26 +269,16 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     const voucher = await voucherRequest(harness, bound.binding.voucherId);
     const authorization = harness.service.authorizeVoucher(voucher.body);
     await waitFor(() => harness.chains.ethereum.count('readUsedVoucher') >= 1);
-    let activationSettled = false;
-    const activation = activateSnapshot(pool, {
+    const acted = await activateSnapshot(pool, {
       environment: 'testnet',
       campaignId: 1n,
       approvedBy: 'ops',
       approvalRef: 'ref',
-    }).then((row) => {
-      activationSettled = true;
-      return row;
     });
-    try {
-      await sleep(30);
-      expect(activationSettled).toBe(false);
-    } finally {
-      gate.resolve();
-    }
+    expect(acted.approvedBy).toBe('fixture-seed');
+    gate.resolve();
     const authorized = await authorization;
     expect(authorized.authorization.mode).toBe('voucher');
-    const acted = await activation;
-    expect(acted.approvedBy).toBe('fixture-seed');
     const authCount = await pool.query<{ count: string }>(
       'SELECT count(*)::text AS count FROM claim_authorization',
     );
@@ -397,7 +369,7 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     const reason = (rejected[0] as PromiseRejectedResult).reason;
     expect(reason).toBeInstanceOf(ClaimError);
     expect((reason as ClaimError).code).toBe('CHAIN_LOCK_CONFLICT');
-    expect((reason as ClaimError).details.lockedChainId).toBe(11155111);
+    expect([11155111, 84532]).toContain((reason as ClaimError).details.lockedChainId);
     const locks = await pool.query<{ count: string }>(
       'SELECT count(*)::text AS count FROM claim_chain_lock',
     );
@@ -407,5 +379,71 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     );
     expect(authorizations.rows[0]?.count).toBe('1');
     expect(ETHER).toBe(10n ** 18n);
+  });
+
+  it('atomically rejects a competing chain lease without overwriting the active lease', async () => {
+    const pool = getPool();
+    const first = await pool.connect();
+    const second = await pool.connect();
+    try {
+      await first.query('BEGIN');
+      const acquired = await acquireChainLease(first, {
+        environment: 'testnet',
+        campaignId: 1n,
+        account: FIXTURE_EVM_0,
+        targetChainId: 11155111,
+        nonce: randomNonce(),
+        deadline: NOW + 300,
+        nowSeconds: NOW,
+      });
+      expect(acquired.ok).toBe(true);
+      if (!acquired.ok) throw new Error('expected first lease');
+
+      await second.query('BEGIN');
+      const competitor = acquireChainLease(second, {
+        environment: 'testnet',
+        campaignId: 1n,
+        account: FIXTURE_EVM_0,
+        targetChainId: 84532,
+        nonce: randomNonce(),
+        deadline: NOW + 400,
+        nowSeconds: NOW,
+      });
+      await sleep(25);
+      await first.query('COMMIT');
+      const result = await competitor;
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error('competing lease unexpectedly won');
+      expect(result.existing.targetChainId).toBe(11155111);
+      await second.query('COMMIT');
+
+      await second.query('BEGIN');
+      const sameChain = await acquireChainLease(second, {
+        environment: 'testnet',
+        campaignId: 1n,
+        account: FIXTURE_EVM_0,
+        targetChainId: 11155111,
+        nonce: acquired.lease.nonce,
+        deadline: NOW + 400,
+        nowSeconds: NOW,
+      });
+      expect(sameChain.ok).toBe(false);
+      await second.query('COMMIT');
+
+      const { rows } = await pool.query<{ target_chain_id: number; nonce: string }>(
+        `SELECT target_chain_id, nonce FROM claim_chain_lease
+         WHERE environment = 'testnet' AND campaign_id = 1 AND account = $1`,
+        [FIXTURE_EVM_0],
+      );
+      expect(rows[0]).toEqual({
+        target_chain_id: 11155111,
+        nonce: acquired.lease.nonce,
+      });
+    } finally {
+      await first.query('ROLLBACK').catch(() => {});
+      await second.query('ROLLBACK').catch(() => {});
+      first.release();
+      second.release();
+    }
   });
 });

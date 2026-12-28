@@ -22,9 +22,10 @@ Repository branch protection must require the CI `check` and `security` jobs bef
 ## First deploy
 
 1. `cp .env.example .env`; set `DATABASE_URL` for host-run commands
-   (`postgres://outrun:outrun@localhost:5433/outrun`), `RECOMPUTE_TOKEN` (at
+   (`postgres://outrun:<POSTGRES_PASSWORD>@localhost:5433/outrun`),
+   `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `RECOMPUTE_TOKEN` (at
    least 32 characters in production), and the three `SUBGRAPH_URL_*` values.
-   `chmod 600 .env`.
+   Postgres publishes on loopback only. `chmod 600 .env`.
 2. `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait postgres`
 3. Apply migrations with no worker running. Host: `pnpm migrate` (against
    `localhost:5433`), or in the image:

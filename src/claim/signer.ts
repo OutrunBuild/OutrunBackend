@@ -1,3 +1,5 @@
+import { request as httpsRequest } from 'node:https';
+
 import { bytesToHex, hexToBytes, recoverAddress, type Hex } from 'viem';
 import { privateKeyToAccount, publicKeyToAddress } from 'viem/accounts';
 import { z } from 'zod';
@@ -9,7 +11,31 @@ import {
   voucherClaimDigest,
 } from './auth.ts';
 import type { EvmAddress } from './chains.ts';
-import { ClaimError } from './errors.ts';
+import type { SignerServiceTlsClientConfig } from './config.ts';
+import { ClaimError, type ClaimErrorCode } from './errors.ts';
+import { currentRequestId } from './request-context.ts';
+
+export class SignerCallError extends ClaimError {
+  readonly definitive: boolean;
+
+  constructor(
+    code: ClaimErrorCode,
+    message: string,
+    definitive: boolean,
+    details: Record<string, unknown> = {},
+    status?: number,
+  ) {
+    super(code, message, details, status);
+    this.name = 'SignerCallError';
+    this.definitive = definitive;
+  }
+}
+
+export function isDefinitiveSignerFailure(error: unknown): boolean {
+  if (error instanceof SignerCallError) return error.definitive;
+  if (error instanceof ClaimError) return error.status >= 400 && error.status < 500;
+  return false;
+}
 
 export interface MerkleSignRequest {
   kind: 'merkle';
@@ -176,13 +202,13 @@ export async function signClaimRequest(
 export function createUnavailableSigner(reason: string): ClaimSigner {
   return {
     async getAddress() {
-      throw new ClaimError('SIGNER_UNAVAILABLE', reason);
+      throw new SignerCallError('SIGNER_UNAVAILABLE', reason, true);
     },
     async signDigest() {
-      throw new ClaimError('SIGNER_UNAVAILABLE', reason);
+      throw new SignerCallError('SIGNER_UNAVAILABLE', reason, true);
     },
     async signClaim() {
-      throw new ClaimError('SIGNER_UNAVAILABLE', reason);
+      throw new SignerCallError('SIGNER_UNAVAILABLE', reason, true);
     },
   };
 }
@@ -306,6 +332,73 @@ export interface RemoteClaimSignerOptions {
   kind: 'evm' | 'voucher';
   timeoutMs?: number | undefined;
   fetchImpl?: typeof fetch | undefined;
+  tls?: SignerServiceTlsClientConfig | undefined;
+}
+
+interface RawHttpResult {
+  ok: boolean;
+  status: number;
+  text: string;
+}
+
+function sendHttpsMtlsRequest(input: {
+  url: URL;
+  method: string;
+  headers: Record<string, string>;
+  body?: string | undefined;
+  timeoutMs: number;
+  tls: SignerServiceTlsClientConfig;
+}): Promise<RawHttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      {
+        protocol: input.url.protocol,
+        hostname: input.url.hostname,
+        port: input.url.port ? Number(input.url.port) : 443,
+        path: `${input.url.pathname}${input.url.search}`,
+        method: input.method,
+        headers: input.headers,
+        cert: input.tls.cert,
+        key: input.tls.key,
+        ca: input.tls.ca,
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.3',
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const status = res.statusCode ?? 500;
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', (error) => reject(error));
+      },
+    );
+    req.setTimeout(input.timeoutMs, () => {
+      req.destroy(new Error('signer service request timed out'));
+    });
+    req.on('error', (error) => reject(error));
+    if (input.body !== undefined) {
+      req.write(input.body);
+    }
+    req.end();
+  });
+}
+
+function isConnectionRefused(error: unknown): boolean {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  while (current !== null && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (code === 'ECONNREFUSED' || code === 'ENOTFOUND') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 export function createRemoteClaimSigner(options: RemoteClaimSignerOptions): ClaimSigner {
@@ -316,28 +409,65 @@ export function createRemoteClaimSigner(options: RemoteClaimSignerOptions): Clai
   let addressRequest: Promise<EvmAddress> | undefined;
 
   const request = async <T>(path: string, init: RequestInit): Promise<T> => {
-    let response: Response;
+    const requestId = currentRequestId();
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${options.token}`,
+      'content-type': 'application/json',
+      ...(requestId === undefined ? {} : { 'x-request-id': requestId }),
+    };
+    if (init.headers !== undefined) {
+      for (const [key, value] of Object.entries(init.headers as Record<string, string>)) {
+        headers[key] = value;
+      }
+    }
+    let rawResult: RawHttpResult;
     try {
-      response = await fetchImpl(`${baseUrl}${path}`, {
-        ...init,
-        headers: {
-          authorization: `Bearer ${options.token}`,
-          'content-type': 'application/json',
-          ...(init.headers ?? {}),
-        },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch {
-      throw new ClaimError('SIGNER_UNAVAILABLE', 'signer service request failed');
+      if (options.tls !== undefined && options.fetchImpl === undefined) {
+        rawResult = await sendHttpsMtlsRequest({
+          url: new URL(`${baseUrl}${path}`),
+          method: init.method ?? 'GET',
+          headers,
+          body: typeof init.body === 'string' ? init.body : undefined,
+          timeoutMs,
+          tls: options.tls,
+        });
+      } else {
+        const response = await fetchImpl(`${baseUrl}${path}`, {
+          ...init,
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        rawResult = {
+          ok: response.ok,
+          status: response.status,
+          text: await response.text(),
+        };
+      }
+    } catch (error) {
+      throw new SignerCallError(
+        'SIGNER_UNAVAILABLE',
+        'signer service request failed',
+        isConnectionRefused(error),
+      );
     }
     let body: unknown;
     try {
-      body = await response.json();
+      body = JSON.parse(rawResult.text) as unknown;
     } catch {
-      throw new ClaimError('SIGNER_UNAVAILABLE', 'signer service returned invalid JSON');
+      throw new SignerCallError(
+        'SIGNER_UNAVAILABLE',
+        'signer service returned invalid JSON',
+        false,
+      );
     }
-    if (!response.ok) {
-      throw new ClaimError('SIGNER_UNAVAILABLE', 'signer service rejected the request');
+    if (!rawResult.ok) {
+      throw new SignerCallError(
+        'SIGNER_UNAVAILABLE',
+        'signer service rejected the request',
+        rawResult.status >= 400 && rawResult.status < 500,
+        { status: rawResult.status },
+        rawResult.status,
+      );
     }
     return body as T;
   };

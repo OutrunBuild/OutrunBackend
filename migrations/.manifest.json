@@ -22,6 +22,8 @@
     "019_credit_interest.sql": "95ca5a71983b498c202a9ead91a33c617e2d8cad76b0b70d9e877f6306c650e2",
     "020_claim_api.sql": "4462961e07581b8932d0423f991d14467b3213cf06d083e180b515b764a71f7d",
     "021_claim_voucher_id.sql": "833eac93fb14b442d48504ee4e330b1d52792247581ab1ffbade2b1d6eaf9878",
-    "022_claim_query_indexes.sql": "128bbd268caee0434229e41d7d67e6ad286160905294f9ed254204509f7b0193"
+    "022_claim_query_indexes.sql": "128bbd268caee0434229e41d7d67e6ad286160905294f9ed254204509f7b0193",
+    "023_claim_hardening.sql": "48173e15bfd0c5a3ba2c162c9cc01ff2f74c19336bc5c7f4c0b3c3c855f3ee62",
+    "024_claim_binding_proof_and_snapshot_guards.sql": "154ab4400b634cac7a2428e5f3565cf169d177f8555fe0e73bf646c432c11d2f"
   }
 }

@@ -3,7 +3,11 @@ import type { Hex } from 'viem';
 
 import { logger } from '../logger.ts';
 import { errorMessageOf } from '../redact.ts';
-import { ClaimConfigError, type ClaimPolicyConfig } from './config.ts';
+import {
+  ClaimConfigError,
+  type ClaimPolicyConfig,
+  type SignerServiceTlsClientConfig,
+} from './config.ts';
 import {
   createRemoteClaimSigner,
   createSignerFromConfig,
@@ -63,6 +67,7 @@ export interface SignerBuildConfig extends ClaimPolicyConfig {
   signerServiceUrl?: string | undefined;
   signerServiceToken?: string | undefined;
   signerServiceTimeoutMs?: number | undefined;
+  signerServiceTls?: SignerServiceTlsClientConfig | undefined;
 }
 
 export async function buildSigner(
@@ -89,6 +94,7 @@ export async function buildSigner(
         token: config.signerServiceToken,
         kind: kind === 'evm' ? 'evm' : 'voucher',
         timeoutMs: config.signerServiceTimeoutMs ?? 3_000,
+        tls: config.signerServiceTls,
       });
     }
     if (config.signerProvider === 'local') {

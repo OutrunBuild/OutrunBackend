@@ -10,6 +10,7 @@ import {
 import {
   createRemoteClaimSigner,
   digestForSignRequest,
+  isDefinitiveSignerFailure,
   type ClaimSignRequest,
 } from '../../src/claim/signer.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
@@ -19,6 +20,7 @@ import {
   ETH_CREDIT,
   ETH_DISTRIBUTOR,
   FIXTURE_EVM_0,
+  FIXTURE_EVM_1,
   FIXTURE_SOLANA,
   NOW,
   createHarness,
@@ -127,10 +129,14 @@ async function bindFixtureSolana(harness: Harness): Promise<void> {
   });
 }
 
-async function voucherRequest(harness: Harness, voucherId: Hex): Promise<ClaimSignRequest> {
+async function voucherRequest(
+  harness: Harness,
+  voucherId: Hex,
+  accountIndex: 0 | 1 | 2 = 0,
+): Promise<ClaimSignRequest> {
   const nonce = randomNonce();
   const deadline = NOW + 300;
-  const account = fixtureAccount(0);
+  const account = fixtureAccount(accountIndex);
   return {
     kind: 'voucher',
     appDomain: harness.config.appDomain,
@@ -138,7 +144,7 @@ async function voucherRequest(harness: Harness, voucherId: Hex): Promise<ClaimSi
     poolId: '1',
     voucherId,
     amount: (25n * 10n ** 18n).toString(),
-    account: FIXTURE_EVM_0,
+    account: account.address.toLowerCase() as Hex,
     targetChainId: 11155111,
     nonce,
     deadline,
@@ -324,6 +330,38 @@ describe.skipIf(!databaseUrl)('independent signer service', () => {
     }
   });
 
+  it('rejects voucher signing when the stored Solana binding proof is forged', async () => {
+    const harness = await createHarness(getPool());
+    const pubkey = Buffer.from(solanaSigningKey().rawPublic);
+    const voucherId = voucherIdFor(1n, `0x${pubkey.toString('hex')}` as Hex);
+    await harness.pool.query(
+      `INSERT INTO solana_binding
+         (environment, pool_id, solana_pubkey, evm_address, base58_address,
+          app_domain, target_chain_id, nonce, deadline, evm_signature, solana_signature)
+       VALUES ('testnet', '1', $1, $2, $3, $4, 11155111, $5, $6, $7, $8)`,
+      [
+        pubkey,
+        FIXTURE_EVM_1,
+        FIXTURE_SOLANA,
+        harness.config.appDomain,
+        randomNonce(),
+        NOW + 300,
+        `0x${'11'.repeat(65)}`,
+        `0x${'22'.repeat(64)}`,
+      ],
+    );
+    const { server, baseUrl } = await startSignerService(harness);
+    try {
+      const forged = await postSign(baseUrl, await voucherRequest(harness, voucherId, 1));
+      expect(forged.status).toBe(503);
+      expect(await forged.json()).toMatchObject({
+        error: { code: 'CONFIG_MISMATCH' },
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
   it('round-trips through the remote signer client with structured requests', async () => {
     const harness = await createHarness(getPool());
     await insertLock(harness);
@@ -380,6 +418,33 @@ describe.skipIf(!databaseUrl)('independent signer service', () => {
     await expect(remote.signClaim?.(await merkleRequest(harness))).rejects.toMatchObject({
       code: 'SIGNER_UNAVAILABLE',
     });
+  });
+
+  it('treats HTTP 4xx as definitive rejection and HTTP 5xx as an uncertain signer outcome', async () => {
+    for (const [status, definitive] of [
+      [400, true],
+      [409, true],
+      [500, false],
+      [503, false],
+    ] as const) {
+      const remote = createRemoteClaimSigner({
+        baseUrl: 'http://signer-service.invalid',
+        token: API_TOKEN,
+        kind: 'evm',
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { code: 'SIGNER_UNAVAILABLE' } }), {
+            status,
+            headers: { 'content-type': 'application/json' },
+          }),
+      });
+      const error = await remote.getAddress().catch((caught: unknown) => caught);
+      expect(error).toMatchObject({
+        code: 'SIGNER_UNAVAILABLE',
+        definitive,
+        status,
+      });
+      expect(isDefinitiveSignerFailure(error)).toBe(definitive);
+    }
   });
 
   it('has a deterministic error path when the signer service token is missing', async () => {

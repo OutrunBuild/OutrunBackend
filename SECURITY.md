@@ -81,6 +81,7 @@ server.
   schema-scoped role is sufficient. `pnpm health` and `pnpm seed` are separate
   commands with their own access needs; `pnpm seed` refuses non-local databases
   unless explicitly overridden.
-- The stock compose file publishes Postgres on `5433`. Restrict that port to
-  trusted hosts with a host firewall, or stop publishing it when the host-run
-  commands are not needed, so the database is not reachable from the network.
+- Both compose files publish Postgres on host loopback only (`127.0.0.1:5433`).
+  Stop publishing the port when host-run commands are not needed. Compose
+  requires `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB`; set a unique
+  password and never reuse the `.env.example` local value on a shared host.

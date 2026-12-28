@@ -49,7 +49,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgres://outrun:outrun@postgres:5432/outrun
+      DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}
       RECOMPUTE_HOST: 0.0.0.0
     ports:
       - "127.0.0.1:4176:4176"

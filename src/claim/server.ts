@@ -1,21 +1,45 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
 import type { Logger } from 'pino';
 
-import { isValidEvmAddress } from './auth.ts';
+import { isValidBytes32, isValidEvmAddress } from './auth.ts';
 import type { ClaimConfig } from './config.ts';
 import { ClaimError } from './errors.ts';
+import {
+  createUpstashRedisRateLimitStore,
+  MemoryRateLimitStore,
+  RateLimitBackendError,
+  RateLimiter,
+  type RateLimitDecision,
+  type RateLimitEntry,
+  type RateLimitStore,
+} from './rate-limit.ts';
+import { normalizeRequestId, runWithRequestId } from './request-context.ts';
 import { errorMessageOf } from '../redact.ts';
 import type { ClaimService, VerifiedRateLimitSubject } from './service.ts';
 
+export {
+  createUpstashRedisRateLimitStore,
+  MemoryRateLimitStore,
+  RateLimitBackendError,
+  RateLimiter,
+  type RateLimitDecision,
+  type RateLimitEntry,
+  type RateLimitStore,
+};
+
 const MAX_BODY_BYTES = 64 * 1024;
 const BASE_PATH = '/v1/airdrop';
+const MAX_ACCOUNT_CACHE_ENTRIES = 2_000;
+const PREAUTH_GLOBAL_MAX = 120;
+const PREAUTH_IP_MAX = 30;
 
 export interface ClaimServerDeps {
   service: ClaimService;
   config: ClaimConfig;
   logger?: Logger | undefined;
+  rateLimitStore?: RateLimitStore | undefined;
 }
 
 export interface ClaimServer {
@@ -25,92 +49,6 @@ export interface ClaimServer {
   waitForIdle(): Promise<void>;
   address(): { address: string; port: number } | null;
   handler(req: IncomingMessage, res: ServerResponse): Promise<void>;
-}
-
-export interface RateLimitEntry {
-  key: string;
-  max: number;
-}
-
-export class RateLimiter {
-  private readonly buckets = new Map<string, number[]>();
-  private readonly windowMs: number;
-  private readonly nowMs: () => number;
-  private readonly maxBuckets: number;
-
-  constructor(windowMs: number, nowMs: () => number = () => Date.now(), maxBuckets = 10_000) {
-    if (!Number.isFinite(windowMs) || windowMs <= 0) {
-      throw new Error('rate limiter windowMs must be a positive number');
-    }
-    this.windowMs = windowMs;
-    this.nowMs = nowMs;
-    this.maxBuckets = maxBuckets;
-  }
-
-  private keyOf(rawKey: string): string {
-    return rawKey.length > 200 ? rawKey.slice(0, 200) : rawKey;
-  }
-
-  private prune(now: number): void {
-    const cutoff = now - this.windowMs;
-    for (const [key, stamps] of this.buckets) {
-      const last = stamps[stamps.length - 1];
-      if (last === undefined || last <= cutoff) this.buckets.delete(key);
-    }
-    while (this.buckets.size >= this.maxBuckets) {
-      const oldestKey = this.buckets.keys().next().value as string | undefined;
-      if (oldestKey === undefined) break;
-      this.buckets.delete(oldestKey);
-    }
-  }
-
-  hasCapacity(entries: readonly RateLimitEntry[]): { allowed: boolean; retryAfterSeconds: number } {
-    const now = this.nowMs();
-    const cutoff = now - this.windowMs;
-    const grouped = new Map<string, { max: number; count: number }>();
-    for (const entry of entries) {
-      const key = this.keyOf(entry.key);
-      const current = grouped.get(key);
-      if (current === undefined) {
-        grouped.set(key, { max: entry.max, count: 1 });
-      } else {
-        current.count += 1;
-        current.max = Math.min(current.max, entry.max);
-      }
-    }
-    for (const [key, { max, count }] of grouped) {
-      const existing = (this.buckets.get(key) ?? []).filter((stamp) => stamp > cutoff);
-      if (existing.length + count > max) {
-        const oldest = existing[0] ?? now;
-        const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
-        return { allowed: false, retryAfterSeconds };
-      }
-    }
-    return { allowed: true, retryAfterSeconds: 0 };
-  }
-
-  consumeMany(entries: readonly RateLimitEntry[]): { allowed: boolean; retryAfterSeconds: number } {
-    const precheck = this.hasCapacity(entries);
-    if (!precheck.allowed) return precheck;
-    const now = this.nowMs();
-    const cutoff = now - this.windowMs;
-    for (const entry of entries) {
-      const key = this.keyOf(entry.key);
-      if (!this.buckets.has(key) && this.buckets.size >= this.maxBuckets) this.prune(now);
-      const existing = (this.buckets.get(key) ?? []).filter((stamp) => stamp > cutoff);
-      existing.push(now);
-      this.buckets.set(key, existing);
-    }
-    return { allowed: true, retryAfterSeconds: 0 };
-  }
-
-  consume(rawKey: string, max: number): { allowed: boolean; retryAfterSeconds: number } {
-    return this.consumeMany([{ key: rawKey, max }]);
-  }
-
-  reset(): void {
-    this.buckets.clear();
-  }
 }
 
 function tokenMatches(header: string | string[] | undefined, expected: string): boolean {
@@ -173,6 +111,25 @@ function bodyStringField(body: unknown, key: string): string | null {
   return typeof value === 'string' ? value : null;
 }
 
+function bodyIntField(body: unknown, key: string): number | null {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  const value = (body as Record<string, unknown>)[key];
+  if (typeof value === 'number' && Number.isInteger(value)) return value;
+  if (typeof value === 'string' && /^[0-9]{1,16}$/.test(value)) return Number(value);
+  return null;
+}
+
+function resolveClientIp(req: IncomingMessage): string | null {
+  const forwarded = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const first = raw.split(',')[0]?.trim();
+    if (first !== undefined && first.length > 0 && first.length <= 64) return first;
+  }
+  const remote = req.socket?.remoteAddress?.trim();
+  return remote && remote.length <= 64 ? remote : null;
+}
+
 function safeDecodeSegment(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -184,16 +141,84 @@ function safeDecodeSegment(raw: string): string {
 export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
   const { service, config } = deps;
   const log = deps.logger;
-  const limiter = new RateLimiter(config.rateLimit.windowMs);
+  const fallbackReadLimiter = new MemoryRateLimitStore(config.rateLimit.windowMs);
+  const limiter: RateLimitStore =
+    deps.rateLimitStore ??
+    (config.rateLimit.redisRestUrl !== undefined && config.rateLimit.redisRestToken !== undefined
+      ? createUpstashRedisRateLimitStore({
+          restUrl: config.rateLimit.redisRestUrl,
+          restToken: config.rateLimit.redisRestToken,
+          windowMs: config.rateLimit.windowMs,
+        })
+      : fallbackReadLimiter);
+  const accountCache = new Map<string, { expiresAt: number; value: unknown }>();
   const inFlight = new Set<Promise<void>>();
 
-  const consumeGlobal = (): void => {
-    const global = limiter.consume('global', config.rateLimit.globalMax);
+  const getCachedAccount = (key: string): unknown | undefined => {
+    const cacheMs = config.accountCacheMs ?? 0;
+    if (cacheMs <= 0) return undefined;
+    const entry = accountCache.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      accountCache.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  };
+
+  const setCachedAccount = (key: string, value: unknown): void => {
+    const cacheMs = config.accountCacheMs ?? 0;
+    if (cacheMs <= 0) return;
+    if (accountCache.size >= MAX_ACCOUNT_CACHE_ENTRIES) {
+      const now = Date.now();
+      for (const [k, v] of accountCache) {
+        if (v.expiresAt <= now) accountCache.delete(k);
+      }
+      while (accountCache.size >= MAX_ACCOUNT_CACHE_ENTRIES) {
+        const oldest = accountCache.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        accountCache.delete(oldest);
+      }
+    }
+    accountCache.set(key, { expiresAt: Date.now() + cacheMs, value });
+  };
+
+  const invalidateAccountCache = (
+    evmAddress?: string | null,
+    solanaAddress?: string | null,
+  ): void => {
+    if (evmAddress) accountCache.delete(`evm:${evmAddress.toLowerCase()}`);
+    if (solanaAddress) accountCache.delete(`solana:${solanaAddress}`);
+  };
+
+  const consumeGlobal = async (
+    isWriteRoute: boolean,
+  ): Promise<'allowed' | 'global_limited' | 'store_unavailable'> => {
+    let global: RateLimitDecision;
+    const globalKey = isWriteRoute ? 'global:write' : 'global:read';
+    try {
+      global = await limiter.consume(globalKey, config.rateLimit.globalMax);
+    } catch (error) {
+      if (error instanceof RateLimitBackendError) {
+        if (isWriteRoute) {
+          throw new ClaimError('RPC_UNAVAILABLE', 'rate limit backend unavailable');
+        }
+        global = await fallbackReadLimiter.consume(globalKey, config.rateLimit.globalMax);
+        if (!global.allowed) {
+          throw new ClaimError('RATE_LIMITED', 'rate limit exceeded', {
+            retryAfter: global.retryAfterSeconds,
+          });
+        }
+        return 'store_unavailable';
+      }
+      throw error;
+    }
     if (!global.allowed) {
       throw new ClaimError('RATE_LIMITED', 'rate limit exceeded', {
         retryAfter: global.retryAfterSeconds,
       });
     }
+    return 'allowed';
   };
 
   const entriesForVerifiedSubject = (subject: VerifiedRateLimitSubject): RateLimitEntry[] => {
@@ -210,182 +235,349 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
     return entries;
   };
 
-  const preflightSubjectKeysFor = (pathname: string, body: unknown): RateLimitEntry[] => {
-    const entries: RateLimitEntry[] = [];
-    if (pathname === `${BASE_PATH}/solana/bindings`) {
-      const evmAddress = bodyStringField(body, 'evmAddress');
-      if (evmAddress !== null && isValidEvmAddress(evmAddress)) {
-        entries.push({
-          key: `evm:${evmAddress.toLowerCase()}`,
-          max: config.rateLimit.perAddressMax,
-        });
-      }
-      const solanaAddress = bodyStringField(body, 'solanaAddress');
-      if (solanaAddress !== null) {
-        entries.push({ key: `solana:${solanaAddress}`, max: config.rateLimit.perSolanaMax });
-      }
-      return entries;
+  const routeActionFor = (method: string, pathname: string): string => {
+    if (method === 'GET' && pathname === `${BASE_PATH}/config`) return 'get_config';
+    if (method === 'GET' && pathname.startsWith(`${BASE_PATH}/accounts/`)) return 'get_account';
+    if (method === 'GET' && pathname.startsWith(`${BASE_PATH}/solana/`))
+      return 'get_solana_account';
+    if (method === 'POST' && pathname === `${BASE_PATH}/accounts/vouchers`) {
+      return 'get_account_vouchers';
     }
-    if (
-      pathname === `${BASE_PATH}/merkle/authorizations` ||
-      pathname === `${BASE_PATH}/vouchers/authorizations`
-    ) {
-      const account = bodyStringField(body, 'account');
-      if (account !== null && isValidEvmAddress(account)) {
-        entries.push({
-          key: `evm:${account.toLowerCase()}`,
-          max: config.rateLimit.perAddressMax,
-        });
-      }
+    if (method === 'POST' && pathname === `${BASE_PATH}/solana/lookup`) {
+      return 'lookup_solana_binding';
     }
-    return entries;
+    if (method === 'POST' && pathname === `${BASE_PATH}/merkle/authorizations`) {
+      return 'authorize_merkle';
+    }
+    if (method === 'POST' && pathname === `${BASE_PATH}/merkle/claims`)
+      return 'report_merkle_claim';
+    if (method === 'POST' && pathname === `${BASE_PATH}/solana/bindings`) return 'bind_solana';
+    if (method === 'POST' && pathname === `${BASE_PATH}/vouchers/authorizations`) {
+      return 'authorize_voucher';
+    }
+    if (method === 'POST' && pathname === `${BASE_PATH}/vouchers/claims`) {
+      return 'report_voucher_claim';
+    }
+    return 'unknown';
   };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const requestId = randomUUID();
-    const startedAt = Date.now();
-    const method = req.method ?? 'GET';
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const pathname = url.pathname;
-    const logPath = pathname.slice(0, 128);
-    let status = 500;
-    let errorCode: string | null = null;
-    try {
-      if (!tokenMatches(req.headers.authorization, config.apiToken)) {
-        throw new ClaimError('UNAUTHORIZED', 'invalid or missing bearer token');
-      }
-      consumeGlobal();
-      let result: { status: number; body: unknown };
-      if (method === 'GET' && pathname === `${BASE_PATH}/config`) {
-        result = { status: 200, body: await service.getConfig() };
-      } else if (method === 'GET') {
-        const accountMatch = /^\/v1\/airdrop\/accounts\/([^/]+)$/.exec(pathname);
-        const solanaMatch = /^\/v1\/airdrop\/solana\/([^/]+)$/.exec(pathname);
-        if (accountMatch !== null) {
-          const address = safeDecodeSegment(accountMatch[1]!);
-          result = { status: 200, body: await service.getAccount(address) };
-        } else if (solanaMatch !== null) {
-          const address = safeDecodeSegment(solanaMatch[1]!);
-          result = { status: 200, body: await service.getSolanaAccount(address) };
-        } else {
-          throw new ClaimError('NOT_FOUND', 'route not found');
-        }
-      } else if (method === 'POST') {
-        let raw: string;
-        try {
-          raw = await readBody(req);
-        } catch (error) {
-          if (error instanceof BodyError) {
-            throw new ClaimError('INVALID_REQUEST', 'request body too large');
-          }
-          throw new ClaimError('INVALID_REQUEST', 'request body could not be read');
-        }
-        const body = parseJsonBody(raw);
-        const signedRoutes: Record<
-          string,
-          (
-            value: unknown,
-            options: { onVerified: (subject: VerifiedRateLimitSubject) => void },
-          ) => Promise<unknown>
-        > = {
-          [`${BASE_PATH}/merkle/authorizations`]: (value, options) =>
-            service.authorizeMerkle(value, options),
-          [`${BASE_PATH}/solana/bindings`]: (value, options) => service.bindSolana(value, options),
-          [`${BASE_PATH}/vouchers/authorizations`]: (value, options) =>
-            service.authorizeVoucher(value, options),
-        };
-        const unsignedRoutes: Record<string, (value: unknown) => Promise<unknown>> = {
-          [`${BASE_PATH}/merkle/claims`]: (value) => service.reportMerkleClaim(value),
-          [`${BASE_PATH}/vouchers/claims`]: (value) => service.reportVoucherClaim(value),
-        };
-        const signedRun = signedRoutes[pathname];
-        const unsignedRun = unsignedRoutes[pathname];
-        if (signedRun === undefined && unsignedRun === undefined) {
-          throw new ClaimError('NOT_FOUND', 'route not found');
-        }
-        if (unsignedRun !== undefined) {
-          result = { status: 200, body: await unsignedRun(body) };
-        } else {
-          const subjectKeys = preflightSubjectKeysFor(pathname, body);
-          const preflight = limiter.hasCapacity(subjectKeys);
-          if (!preflight.allowed) {
+    const requestId = normalizeRequestId(req.headers['x-request-id']);
+    return await runWithRequestId(requestId, async () => {
+      const startedAt = Date.now();
+      const method = req.method ?? 'GET';
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      const pathname = url.pathname;
+      const logPath = pathname.slice(0, 128);
+      const action = routeActionFor(method, pathname);
+      const clientIp = resolveClientIp(req);
+      let actor: string | null = null;
+      let chainId: number | null = null;
+      let txHash: string | null = null;
+      let rateLimitResult:
+        | 'allowed'
+        | 'global_limited'
+        | 'subject_limited'
+        | 'cooldown_limited'
+        | 'store_unavailable'
+        | 'skipped' = 'skipped';
+      let status = 500;
+      let errorCode: string | null = null;
+      let suppressRequestLog = false;
+      try {
+        if (!tokenMatches(req.headers.authorization, config.apiToken)) {
+          const preAuth = await fallbackReadLimiter.consumeMany([
+            { key: 'preauth:global', max: PREAUTH_GLOBAL_MAX },
+            { key: `preauth:ip:${clientIp ?? 'unknown'}`, max: PREAUTH_IP_MAX },
+          ]);
+          if (!preAuth.allowed) {
+            rateLimitResult = 'global_limited';
+            suppressRequestLog = true;
             throw new ClaimError('RATE_LIMITED', 'rate limit exceeded', {
-              retryAfter: preflight.retryAfterSeconds,
+              retryAfter: preAuth.retryAfterSeconds,
             });
           }
-          const response = await signedRun!(body, {
-            onVerified: (verified) => {
-              const charged = limiter.consumeMany(entriesForVerifiedSubject(verified));
-              if (!charged.allowed) {
-                throw new ClaimError('RATE_LIMITED', 'rate limit exceeded', {
-                  retryAfter: charged.retryAfterSeconds,
+          throw new ClaimError('UNAUTHORIZED', 'invalid or missing bearer token');
+        }
+        try {
+          rateLimitResult = await consumeGlobal(method === 'POST');
+        } catch (error) {
+          if (error instanceof ClaimError && error.code === 'RATE_LIMITED') {
+            rateLimitResult = 'global_limited';
+          } else if (error instanceof ClaimError && error.code === 'RPC_UNAVAILABLE') {
+            rateLimitResult = 'store_unavailable';
+          }
+          throw error;
+        }
+        let result: { status: number; body: unknown };
+        if (method === 'GET' && pathname === `${BASE_PATH}/config`) {
+          result = { status: 200, body: await service.getConfig() };
+        } else if (method === 'GET') {
+          const accountMatch = /^\/v1\/airdrop\/accounts\/([^/]+)$/.exec(pathname);
+          const solanaMatch = /^\/v1\/airdrop\/solana\/([^/]+)$/.exec(pathname);
+          if (accountMatch !== null) {
+            const address = safeDecodeSegment(accountMatch[1]!);
+            if (isValidEvmAddress(address)) actor = address.toLowerCase();
+            const cacheKey = isValidEvmAddress(address) ? `evm:${address.toLowerCase()}` : null;
+            const cached = cacheKey === null ? undefined : getCachedAccount(cacheKey);
+            if (cached !== undefined) {
+              result = { status: 200, body: cached };
+            } else {
+              const payload = await service.getAccount(address);
+              if (cacheKey !== null) setCachedAccount(cacheKey, payload);
+              result = { status: 200, body: payload };
+            }
+          } else if (solanaMatch !== null) {
+            const address = safeDecodeSegment(solanaMatch[1]!);
+            actor = address.slice(0, 64);
+            const cacheKey = `solana:${address}`;
+            const cached = getCachedAccount(cacheKey);
+            if (cached !== undefined) {
+              result = { status: 200, body: cached };
+            } else {
+              const payload = await service.getSolanaAccount(address);
+              setCachedAccount(cacheKey, payload);
+              result = { status: 200, body: payload };
+            }
+          } else {
+            throw new ClaimError('NOT_FOUND', 'route not found');
+          }
+        } else if (method === 'POST') {
+          let raw: string;
+          try {
+            raw = await readBody(req);
+          } catch (error) {
+            if (error instanceof BodyError) {
+              throw new ClaimError('INVALID_REQUEST', 'request body too large');
+            }
+            throw new ClaimError('INVALID_REQUEST', 'request body could not be read');
+          }
+          const body = parseJsonBody(raw);
+          const bodyAccount =
+            bodyStringField(body, 'account') ?? bodyStringField(body, 'evmAddress');
+          const bodySolana = bodyStringField(body, 'solanaAddress');
+          const bodyTxHash = bodyStringField(body, 'txHash');
+
+          const signedRoutes: Record<
+            string,
+            (
+              value: unknown,
+              options: { onVerified: (subject: VerifiedRateLimitSubject) => Promise<void> },
+            ) => Promise<unknown>
+          > = {
+            [`${BASE_PATH}/accounts/vouchers`]: (value, options) =>
+              service.getAccountVouchers(value, options),
+            [`${BASE_PATH}/solana/lookup`]: (value, options) =>
+              service.lookupSolanaBinding(value, options),
+            [`${BASE_PATH}/merkle/authorizations`]: (value, options) =>
+              service.authorizeMerkle(value, options),
+            [`${BASE_PATH}/solana/bindings`]: (value, options) =>
+              service.bindSolana(value, options),
+            [`${BASE_PATH}/vouchers/authorizations`]: (value, options) =>
+              service.authorizeVoucher(value, options),
+          };
+          const reportRoutes: Record<
+            string,
+            (value: unknown, options: { reserveReport: () => Promise<void> }) => Promise<unknown>
+          > = {
+            [`${BASE_PATH}/merkle/claims`]: (value, options) =>
+              service.reportMerkleClaim(value, options),
+            [`${BASE_PATH}/vouchers/claims`]: (value, options) =>
+              service.reportVoucherClaim(value, options),
+          };
+          const signedRun = signedRoutes[pathname];
+          const reportRun = reportRoutes[pathname];
+          if (signedRun === undefined && reportRun === undefined) {
+            throw new ClaimError('NOT_FOUND', 'route not found');
+          }
+          if (reportRun !== undefined) {
+            const reportCooldownMs = config.rateLimit.reportCooldownMs ?? 10_000;
+            const reportChainId = bodyIntField(body, 'chainId');
+            const reportAccount =
+              bodyAccount !== null && isValidEvmAddress(bodyAccount)
+                ? bodyAccount.toLowerCase()
+                : null;
+            const reportTxHash =
+              bodyTxHash !== null && isValidBytes32(bodyTxHash) ? bodyTxHash.toLowerCase() : null;
+            const reserveReport = async (): Promise<void> => {
+              if (
+                reportCooldownMs <= 0 ||
+                reportChainId === null ||
+                reportAccount === null ||
+                reportTxHash === null
+              ) {
+                return;
+              }
+              const key = `report:${reportChainId}:${reportAccount}:${reportTxHash}`;
+              let decision: RateLimitDecision;
+              try {
+                decision = await limiter.consume(key, 1, reportCooldownMs);
+              } catch (error) {
+                if (error instanceof RateLimitBackendError) {
+                  rateLimitResult = 'store_unavailable';
+                  throw new ClaimError('RPC_UNAVAILABLE', 'rate limit backend unavailable');
+                }
+                throw error;
+              }
+              if (!decision.allowed) {
+                rateLimitResult = 'cooldown_limited';
+                throw new ClaimError('RATE_LIMITED', 'transaction report cooldown active', {
+                  retryAfter: decision.retryAfterSeconds,
                 });
               }
-            },
-          });
-          result = { status: 200, body: response };
+            };
+            const response = await reportRun(body, { reserveReport });
+            if (response !== null && typeof response === 'object' && !Array.isArray(response)) {
+              const record = response as Record<string, unknown>;
+              if (typeof record.account === 'string') {
+                actor = record.account.toLowerCase();
+              }
+              if (typeof record.chainId === 'number') chainId = record.chainId;
+              if (typeof record.txHash === 'string') txHash = record.txHash.toLowerCase();
+            }
+            invalidateAccountCache(bodyAccount, bodySolana);
+            result = { status: 200, body: response };
+          } else {
+            const response = await signedRun!(body, {
+              onVerified: async (verified) => {
+                if (verified.evmAddress !== undefined) {
+                  actor = verified.evmAddress.toLowerCase();
+                } else if (verified.solanaAddress !== undefined) {
+                  actor = verified.solanaAddress;
+                }
+                chainId = bodyIntField(body, 'targetChainId') ?? bodyIntField(body, 'chainId');
+                const entries = entriesForVerifiedSubject(verified);
+                const lookupSubject =
+                  pathname === `${BASE_PATH}/accounts/vouchers`
+                    ? verified.evmAddress
+                    : pathname === `${BASE_PATH}/solana/lookup`
+                      ? verified.solanaAddress
+                      : undefined;
+                const lookupNonce = bodyStringField(body, 'nonce');
+                const lookupDeadline = bodyIntField(body, 'deadline');
+                if (
+                  lookupSubject !== undefined &&
+                  lookupNonce !== null &&
+                  isValidBytes32(lookupNonce) &&
+                  lookupDeadline !== null
+                ) {
+                  const ttlMs = Math.max(
+                    1_000,
+                    (lookupDeadline - Math.floor(Date.now() / 1_000)) * 1_000 + 1_000,
+                  );
+                  entries.push({
+                    key: `lookup:${pathname}:${lookupSubject.toLowerCase()}:${lookupNonce.toLowerCase()}`,
+                    max: 1,
+                    windowMs: ttlMs,
+                  });
+                }
+                let charged: RateLimitDecision;
+                try {
+                  charged = await limiter.consumeMany(entries);
+                } catch (error) {
+                  if (error instanceof RateLimitBackendError) {
+                    rateLimitResult = 'store_unavailable';
+                    throw new ClaimError('RPC_UNAVAILABLE', 'rate limit backend unavailable');
+                  }
+                  throw error;
+                }
+                if (!charged.allowed) {
+                  rateLimitResult = 'subject_limited';
+                  throw new ClaimError('RATE_LIMITED', 'rate limit exceeded', {
+                    retryAfter: charged.retryAfterSeconds,
+                  });
+                }
+              },
+            });
+            if (
+              pathname === `${BASE_PATH}/merkle/authorizations` ||
+              pathname === `${BASE_PATH}/solana/bindings`
+            ) {
+              invalidateAccountCache(bodyAccount, bodySolana);
+            }
+            result = { status: 200, body: response };
+          }
+        } else {
+          throw new ClaimError('NOT_FOUND', 'route not found');
         }
-      } else {
-        throw new ClaimError('NOT_FOUND', 'route not found');
-      }
-      status = result.status;
-      sendJson(res, result.status, result.body);
-    } catch (error) {
-      const extraHeaders: Record<string, string> = {};
-      if (error instanceof ClaimError) {
-        status = error.status;
-        errorCode = error.code;
-        if (error.code === 'RATE_LIMITED') {
-          const retryAfter = Number(error.details.retryAfter ?? 1);
-          extraHeaders['retry-after'] = String(Number.isFinite(retryAfter) ? retryAfter : 1);
-        }
-        sendJson(
-          res,
-          error.status,
-          {
-            error: {
-              code: error.code,
-              message: error.message,
-              details: error.details,
+        status = result.status;
+        sendJson(res, result.status, result.body, { 'x-request-id': requestId });
+      } catch (error) {
+        const extraHeaders: Record<string, string> = { 'x-request-id': requestId };
+        if (error instanceof ClaimError) {
+          status = error.status;
+          errorCode = error.code;
+          if (error.code === 'RATE_LIMITED') {
+            const retryAfter = Number(error.details.retryAfter ?? 1);
+            extraHeaders['retry-after'] = String(Number.isFinite(retryAfter) ? retryAfter : 1);
+          }
+          sendJson(
+            res,
+            error.status,
+            {
+              error: {
+                code: error.code,
+                message: error.message,
+                details: error.details,
+              },
+              requestId,
             },
-            requestId,
-          },
-          extraHeaders,
-        );
-      } else {
-        status = 500;
-        errorCode = 'INTERNAL_ERROR';
-        log?.error(
-          {
-            requestId,
-            method,
-            path: logPath,
-            error: errorMessageOf(error),
-          },
-          'claim api request crashed',
-        );
-        sendJson(res, 500, {
-          error: {
-            code: 'INTERNAL_ERROR',
-            message: 'internal error',
-            details: {},
-          },
-          requestId,
-        });
+            extraHeaders,
+          );
+        } else {
+          status = 500;
+          errorCode = 'INTERNAL_ERROR';
+          log?.error(
+            {
+              requestId,
+              method,
+              path: logPath,
+              action,
+              actor,
+              chainId,
+              txHash,
+              rateLimitResult,
+              clientIp,
+              error: errorMessageOf(error),
+            },
+            'claim api request crashed',
+          );
+          sendJson(
+            res,
+            500,
+            {
+              error: {
+                code: 'INTERNAL_ERROR',
+                message: 'internal error',
+                details: {},
+              },
+              requestId,
+            },
+            extraHeaders,
+          );
+        }
+      } finally {
+        if (!suppressRequestLog) {
+          log?.info(
+            {
+              requestId,
+              method,
+              path: logPath,
+              action,
+              actor,
+              chainId,
+              txHash,
+              rateLimitResult,
+              clientIp,
+              status,
+              errorCode,
+              durationMs: Date.now() - startedAt,
+            },
+            'claim api request',
+          );
+        }
       }
-    } finally {
-      log?.info(
-        {
-          requestId,
-          method,
-          path: logPath,
-          status,
-          errorCode,
-          durationMs: Date.now() - startedAt,
-        },
-        'claim api request',
-      );
-    }
+    });
   };
 
   const server = createServer((req, res) => {
@@ -403,6 +595,9 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
     };
     task.then(remove, remove);
   });
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
 
   const waitForIdle = async (): Promise<void> => {
     while (inFlight.size > 0) {

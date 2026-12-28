@@ -1,10 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { TLSSocket } from 'node:tls';
 
 import type { Pool } from 'pg';
 import type { Logger } from 'pino';
+import type { Hex } from 'viem';
 
 import { errorMessageOf } from '../redact.ts';
+import { verifyBindingProof } from './auth.ts';
 import type { ChainReader, MerkleCampaignView, VoucherPoolView } from './chain.ts';
 import type { EvmAddress } from './chains.ts';
 import {
@@ -14,6 +19,7 @@ import {
   type ClaimVoucherPoolConfig,
 } from './config.ts';
 import { ClaimError } from './errors.ts';
+import { normalizeRequestId } from './request-context.ts';
 import {
   parseClaimSignRequest,
   signClaimRequest,
@@ -21,6 +27,7 @@ import {
   type ClaimSigner,
 } from './signer.ts';
 import {
+  findActiveChainLease,
   findActiveSnapshot,
   findBinding,
   findClaimRecord,
@@ -38,12 +45,30 @@ export const DEFAULT_SIGNER_SERVICE_DB_POOL_MAX = 2;
 
 const MAX_BODY_BYTES = 64 * 1024;
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+export interface SignerServiceTlsServerConfig {
+  cert: string;
+  key: string;
+  ca: string;
+  allowedClientCns: readonly string[];
+}
+
 export interface SignerServiceConfig {
   host: string;
   port: number;
   token: string;
   maxDeadlineSeconds: number;
   dbPoolMax: number;
+  tls?: SignerServiceTlsServerConfig | undefined;
 }
 
 function parsePositiveIntEnv(
@@ -63,6 +88,53 @@ function parsePositiveIntEnv(
   return value;
 }
 
+function parseBooleanEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: boolean,
+): boolean {
+  const raw = env[name]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new ClaimConfigError(`${name} must be true or false`);
+}
+
+function loadOptionalSignerTlsServerConfig(
+  env: Record<string, string | undefined>,
+): SignerServiceTlsServerConfig | undefined {
+  const certPath = env.SIGNER_SERVICE_TLS_CERT_PATH?.trim();
+  const keyPath = env.SIGNER_SERVICE_TLS_KEY_PATH?.trim();
+  const caPath = env.SIGNER_SERVICE_TLS_CA_PATH?.trim();
+  const present = [certPath, keyPath, caPath].filter(
+    (value) => value !== undefined && value.length > 0,
+  );
+  if (present.length === 0) return undefined;
+  if (present.length !== 3) {
+    throw new ClaimConfigError(
+      'SIGNER_SERVICE_TLS_CERT_PATH, SIGNER_SERVICE_TLS_KEY_PATH, and SIGNER_SERVICE_TLS_CA_PATH must all be set together',
+    );
+  }
+  const allowedRaw = env.SIGNER_SERVICE_TLS_ALLOWED_CLIENT_CNS?.trim() ?? '';
+  const allowedClientCns =
+    allowedRaw.length === 0
+      ? []
+      : allowedRaw
+          .split(',')
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0);
+  try {
+    return {
+      cert: readFileSync(certPath!, 'utf8'),
+      key: readFileSync(keyPath!, 'utf8'),
+      ca: readFileSync(caPath!, 'utf8'),
+      allowedClientCns,
+    };
+  } catch {
+    throw new ClaimConfigError('failed to read SIGNER_SERVICE_TLS_* certificate files');
+  }
+}
+
 export function loadSignerServiceConfig(
   env: Record<string, string | undefined>,
 ): SignerServiceConfig {
@@ -76,8 +148,37 @@ export function loadSignerServiceConfig(
   if (port > 65535) {
     throw new ClaimConfigError('SIGNER_SERVICE_PORT must be a valid port');
   }
+  const tls = loadOptionalSignerTlsServerConfig(env);
+  const host = env.SIGNER_SERVICE_HOST?.trim() || DEFAULT_SIGNER_SERVICE_HOST;
+  const allowHttpSidecar = parseBooleanEnv(env, 'SIGNER_SERVICE_ALLOW_HTTP_SIDECAR', false);
+  if (env.NODE_ENV === 'production') {
+    if (allowHttpSidecar) {
+      throw new ClaimConfigError(
+        'SIGNER_SERVICE_ALLOW_HTTP_SIDECAR is forbidden in production; use mTLS',
+      );
+    }
+    if (tls === undefined) {
+      throw new ClaimConfigError(
+        'production Signer Service requires mTLS (SIGNER_SERVICE_TLS_CERT_PATH/KEY_PATH/CA_PATH)',
+      );
+    }
+    if (tls.allowedClientCns.length === 0) {
+      throw new ClaimConfigError(
+        'production Signer Service requires SIGNER_SERVICE_TLS_ALLOWED_CLIENT_CNS',
+      );
+    }
+  } else {
+    if (tls === undefined && !isLoopbackHost(host)) {
+      throw new ClaimConfigError(
+        'plaintext Signer Service listener must bind loopback or configure mTLS',
+      );
+    }
+    if (allowHttpSidecar && !isLoopbackHost(host)) {
+      throw new ClaimConfigError('SIGNER_SERVICE_ALLOW_HTTP_SIDECAR only permits a loopback host');
+    }
+  }
   return {
-    host: env.SIGNER_SERVICE_HOST?.trim() || DEFAULT_SIGNER_SERVICE_HOST,
+    host,
     port,
     token,
     maxDeadlineSeconds: parsePositiveIntEnv(
@@ -90,6 +191,7 @@ export function loadSignerServiceConfig(
       'SIGNER_SERVICE_DB_POOL_MAX',
       DEFAULT_SIGNER_SERVICE_DB_POOL_MAX,
     ),
+    tls,
   };
 }
 
@@ -121,11 +223,12 @@ function tokenMatches(header: string | string[] | undefined, expected: string): 
   return candidate.length === target.length && timingSafeEqual(candidate, target);
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(res: ServerResponse, status: number, payload: unknown, requestId?: string): void {
   const body = JSON.stringify(payload);
   res.statusCode = status;
   res.setHeader('content-type', 'application/json; charset=utf-8');
   res.setHeader('content-length', Buffer.byteLength(body));
+  if (requestId !== undefined) res.setHeader('x-request-id', requestId);
   res.end(body);
 }
 
@@ -296,8 +399,29 @@ async function validateSignerRequest(
       deps.claimConfig.campaignId,
       request.account,
     );
-    if (lock === null || lock.targetChainId !== request.chainId) {
-      throw new ClaimError('CHAIN_LOCK_CONFLICT', 'account is not locked to this chain');
+    if (lock !== null) {
+      if (lock.targetChainId !== request.chainId) {
+        throw new ClaimError('CHAIN_LOCK_CONFLICT', 'account is locked to another chain');
+      }
+    } else {
+      const lease = await findActiveChainLease(
+        deps.pool,
+        deps.claimConfig.environment,
+        deps.claimConfig.campaignId,
+        request.account,
+        now,
+      );
+      if (
+        lease === null ||
+        lease.targetChainId !== request.chainId ||
+        lease.nonce !== request.nonce.toLowerCase() ||
+        lease.deadline !== request.deadline
+      ) {
+        throw new ClaimError(
+          'CHAIN_LOCK_CONFLICT',
+          'account has no matching chain lock or active lease for this request',
+        );
+      }
     }
     if (
       (await findClaimRecord(
@@ -391,6 +515,31 @@ async function validateSignerRequest(
     throw new ClaimError('SOLANA_BINDING_CONFLICT', 'voucher is bound to another EVM address');
   }
   if (
+    binding.appDomain !== request.appDomain ||
+    binding.targetChainId !== request.targetChainId ||
+    binding.nonce === null ||
+    binding.deadline === null ||
+    binding.evmSignature === null ||
+    binding.solanaSignature === null ||
+    !(await verifyBindingProof(
+      {
+        appDomain: binding.appDomain,
+        environment: binding.environment,
+        poolId: binding.poolId,
+        solanaAddress: allocation.solanaAddress,
+        evmAddress: binding.evmAddress,
+        targetChainId: binding.targetChainId,
+        nonce: binding.nonce as Hex,
+        deadline: binding.deadline,
+        evmSignature: binding.evmSignature,
+        solanaSignature: binding.solanaSignature,
+      },
+      solanaPubkey,
+    ))
+  ) {
+    throw new ClaimError('CONFIG_MISMATCH', 'stored Solana binding proof is invalid');
+  }
+  if (
     (await findVoucherRecord(
       deps.pool,
       deps.claimConfig.environment,
@@ -473,19 +622,43 @@ async function signerIdentities(deps: SignerServiceDeps): Promise<SignerIdentiti
 export function createSignerServiceServer(deps: SignerServiceDeps): SignerServiceServer {
   const log = deps.logger;
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const requestId = normalizeRequestId(req.headers['x-request-id']);
     const startedAt = Date.now();
     const requestUrl = new URL(req.url ?? '/', 'http://signer-service');
     let status = 500;
     let errorCode: string | null = null;
+    let action: string | null = null;
+    let actor: string | null = null;
+    let chainId: number | null = null;
+    let clientCn: string | null = null;
     const respond = (statusCode: number, payload: unknown): void => {
       status = statusCode;
       if (payload !== null && typeof payload === 'object' && 'error' in payload) {
         const error = (payload as { error?: { code?: unknown } }).error;
         errorCode = typeof error?.code === 'string' ? error.code : null;
       }
-      sendJson(res, statusCode, payload);
+      sendJson(res, statusCode, payload, requestId);
     };
     try {
+      if (deps.config.tls !== undefined) {
+        const tlsSocket = req.socket as TLSSocket;
+        const peer =
+          typeof tlsSocket.getPeerCertificate === 'function'
+            ? tlsSocket.getPeerCertificate()
+            : undefined;
+        const rawCn = peer?.subject?.CN;
+        clientCn =
+          typeof rawCn === 'string' ? rawCn : Array.isArray(rawCn) ? (rawCn[0] ?? null) : null;
+        if (
+          deps.config.tls.allowedClientCns.length > 0 &&
+          (clientCn === null || !deps.config.tls.allowedClientCns.includes(clientCn))
+        ) {
+          respond(403, {
+            error: { code: 'UNAUTHORIZED', message: 'client certificate CN is not allowed' },
+          });
+          return;
+        }
+      }
       if (!tokenMatches(req.headers.authorization, deps.config.token)) {
         respond(401, {
           error: { code: 'UNAUTHORIZED', message: 'signer service authorization required' },
@@ -493,6 +666,7 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
         return;
       }
       if (req.method === 'GET' && requestUrl.pathname === '/v1/identities') {
+        action = 'identities';
         try {
           const { evmAddress, voucherAddress } = await signerIdentities(deps);
           respond(200, { evmAddress, voucherAddress });
@@ -536,14 +710,19 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
         try {
           const identities = await signerIdentities(deps);
           const request = parseClaimSignRequest((parsed as { request?: unknown }).request);
+          action = request.kind === 'merkle' ? 'sign_merkle' : 'sign_voucher';
           await validateSignerRequest(request, deps, identities);
+          actor = request.account;
+          chainId = request.chainId;
           const signer = request.kind === 'merkle' ? deps.evmSigner : deps.voucherSigner;
           const signature = await signClaimRequest(signer, request);
           log?.info(
             {
-              action: request.kind === 'merkle' ? 'sign_merkle' : 'sign_voucher',
-              chainId: request.chainId,
-              actor: request.account,
+              requestId,
+              action,
+              chainId,
+              actor,
+              clientCn,
               status: 200,
             },
             'signer service signed request',
@@ -564,8 +743,13 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
     } finally {
       log?.info(
         {
+          requestId,
           method: req.method ?? null,
           path: requestUrl.pathname,
+          action,
+          actor,
+          chainId,
+          clientCn,
           status,
           errorCode,
           durationMs: Date.now() - startedAt,
@@ -575,7 +759,7 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
     }
   };
 
-  const server = createServer((req, res) => {
+  const listener = (req: IncomingMessage, res: ServerResponse): void => {
     void handle(req, res).catch((error: unknown) => {
       log?.error({ error: errorMessageOf(error) }, 'signer service request failed');
       if (!res.headersSent) {
@@ -586,7 +770,25 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
         res.destroy();
       }
     });
-  });
+  };
+
+  const server =
+    deps.config.tls !== undefined
+      ? createHttpsServer(
+          {
+            cert: deps.config.tls.cert,
+            key: deps.config.tls.key,
+            ca: deps.config.tls.ca,
+            requestCert: true,
+            rejectUnauthorized: true,
+            minVersion: 'TLSv1.3',
+          },
+          listener,
+        )
+      : createServer(listener);
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
 
   return {
     async start(port = deps.config.port, host = deps.config.host) {

@@ -5,13 +5,14 @@ import type { Logger } from 'pino';
 import { decodeAbiParameters, keccak256, stringToHex, type Hex } from 'viem';
 
 import {
-  buildBindingMessage,
+  buildSolanaLookupMessage,
   isValidBytes32,
   isValidEvmAddress,
   isValidSignature65,
   isValidSolanaSignature,
   normalizeEvmAddress,
-  verifyBindingEvmSignature,
+  verifyAirdropAccountLookup,
+  verifyBindingProof,
   verifyClaimChainIntent,
   verifyEd25519Signature,
   verifyVoucherAuthorizationIntent,
@@ -39,9 +40,11 @@ import {
 } from './config.ts';
 import { ClaimError, type ClaimErrorCode } from './errors.ts';
 import { decodeSolanaAddress, voucherIdFor } from './merkle.ts';
-import { signClaimRequest, type ClaimSigner } from './signer.ts';
+import { isDefinitiveSignerFailure, signClaimRequest, type ClaimSigner } from './signer.ts';
 import {
+  acquireChainLease,
   activateSnapshot,
+  applyReconcileChunk,
   findActiveSnapshot,
   findBinding,
   findClaimRecord,
@@ -55,14 +58,14 @@ import {
   insertBinding,
   insertClaimRecord,
   insertIntent,
-  insertLock,
   insertVoucherRecord,
   listSolanaVoucherRowsForEvm,
-  lockActiveSnapshot,
-  readSyncState,
+  readSyncStateRecord,
   recordSignedAuthorization,
+  releaseChainLease,
   storeIntentResponse,
-  writeSyncState,
+  type ChainLockRecord,
+  type BindingRecord,
   type SnapshotRow,
   type SolanaAllocationRecord,
 } from './store.ts';
@@ -132,6 +135,18 @@ export interface SolanaAllocationView {
   protocols: string[];
 }
 
+export interface SolanaVoucherView {
+  solanaAddress: string;
+  voucherId: string;
+  amountUsd: string;
+  amountWei: string;
+  tier: string;
+  protocols: string[];
+  claimChainId: number;
+  status: 'unclaimed' | 'claimed';
+  txHash: string | null;
+}
+
 export interface ClaimAccountResponse {
   environment: string;
   campaignId: string;
@@ -144,17 +159,13 @@ export interface ClaimAccountResponse {
   defaultTargetChainId: number | null;
   lock: { targetChainId: number; lockedAt: string } | null;
   claimed: { status: 'unclaimed' | 'claimed'; chainId: number | null; txHash: string | null };
-  solanaVouchers: Array<{
-    solanaAddress: string;
-    voucherId: string;
-    amountUsd: string;
-    amountWei: string;
-    tier: string;
-    protocols: string[];
-    claimChainId: number;
-    status: 'unclaimed' | 'claimed';
-    txHash: string | null;
-  }>;
+}
+
+export interface AccountVouchersResponse {
+  environment: string;
+  poolId: string;
+  account: EvmAddress;
+  solanaVouchers: SolanaVoucherView[];
 }
 
 export interface SolanaAccountResponse {
@@ -163,6 +174,13 @@ export interface SolanaAccountResponse {
   solanaAddress: string;
   eligible: boolean;
   allocation: SolanaAllocationView | null;
+}
+
+export interface SolanaBindingLookupResponse {
+  environment: string;
+  poolId: string;
+  solanaAddress: string;
+  bound: boolean;
   binding: {
     evmAddress: EvmAddress;
     claimChainId: number;
@@ -266,6 +284,7 @@ const VOUCHER_CLAIMED_TOPIC = keccak256(
 );
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const MAX_DEADLINE_SECONDS = 900;
+const MAX_LOOKUP_DEADLINE_SECONDS = 600;
 const MIN_LOG_BLOCK_RANGE = 100n;
 const MAX_LOG_CHUNKS_PER_ROUND = 50;
 const DEFAULT_CONFIG_STATUS_TIMEOUT_MS = 4000;
@@ -406,6 +425,19 @@ function parseDeadline(body: Record<string, unknown>, nowSeconds: number): numbe
   return deadline;
 }
 
+function parseLookupDeadline(body: Record<string, unknown>, nowSeconds: number): number {
+  const deadline = readInteger(body, 'deadline');
+  if (deadline <= nowSeconds) {
+    throw new ClaimError('INTENT_EXPIRED', 'lookup deadline has expired', { deadline });
+  }
+  if (deadline > nowSeconds + MAX_LOOKUP_DEADLINE_SECONDS) {
+    throw new ClaimError('INVALID_REQUEST', 'lookup deadline exceeds the 10 minute window', {
+      deadline,
+    });
+  }
+  return deadline;
+}
+
 function topicToAddress(topic: Hex): EvmAddress {
   return `0x${topic.slice(-40)}`.toLowerCase() as EvmAddress;
 }
@@ -418,9 +450,48 @@ function isZeroAddress(address: string): boolean {
   return address.toLowerCase() === ZERO_ADDRESS;
 }
 
+async function verifyStoredBinding(
+  binding: BindingRecord,
+  allocation: SolanaAllocationRecord,
+  appDomain: string,
+  targetChainId: number,
+  evmAddress: EvmAddress,
+): Promise<boolean> {
+  if (
+    binding.appDomain !== appDomain ||
+    binding.targetChainId !== targetChainId ||
+    binding.evmAddress !== evmAddress ||
+    binding.nonce === null ||
+    binding.deadline === null ||
+    binding.evmSignature === null ||
+    binding.solanaSignature === null
+  ) {
+    return false;
+  }
+  return await verifyBindingProof(
+    {
+      appDomain: binding.appDomain,
+      environment: binding.environment,
+      poolId: binding.poolId,
+      solanaAddress: allocation.solanaAddress,
+      evmAddress: binding.evmAddress,
+      targetChainId: binding.targetChainId,
+      nonce: binding.nonce as Hex,
+      deadline: binding.deadline,
+      evmSignature: binding.evmSignature,
+      solanaSignature: binding.solanaSignature,
+    },
+    allocation.solanaPubkey,
+  );
+}
+
 export interface VerifiedRateLimitSubject {
   evmAddress?: string;
   solanaAddress?: string;
+}
+
+export interface ClaimReportOptions {
+  reserveReport?: () => Promise<void>;
 }
 
 export interface ClaimService {
@@ -445,21 +516,29 @@ export interface ClaimService {
   validateStartup(): Promise<StartupIssue[]>;
   getConfig(): Promise<ClaimConfigResponse>;
   getAccount(address: string): Promise<ClaimAccountResponse>;
+  getAccountVouchers(
+    body: unknown,
+    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void | Promise<void> },
+  ): Promise<AccountVouchersResponse>;
   getSolanaAccount(address: string): Promise<SolanaAccountResponse>;
+  lookupSolanaBinding(
+    body: unknown,
+    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void | Promise<void> },
+  ): Promise<SolanaBindingLookupResponse>;
   authorizeMerkle(
     body: unknown,
-    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void },
+    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void | Promise<void> },
   ): Promise<MerkleAuthorizationResponse>;
-  reportMerkleClaim(body: unknown): Promise<MerkleClaimResponse>;
+  reportMerkleClaim(body: unknown, options?: ClaimReportOptions): Promise<MerkleClaimResponse>;
   bindSolana(
     body: unknown,
-    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void },
+    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void | Promise<void> },
   ): Promise<SolanaBindingResponse>;
   authorizeVoucher(
     body: unknown,
-    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void },
+    options?: { onVerified?: (subject: VerifiedRateLimitSubject) => void | Promise<void> },
   ): Promise<VoucherAuthorizationResponse>;
-  reportVoucherClaim(body: unknown): Promise<VoucherClaimResponse>;
+  reportVoucherClaim(body: unknown, options?: ClaimReportOptions): Promise<VoucherClaimResponse>;
   reconcile(): Promise<ReconcileResponse>;
 }
 
@@ -467,7 +546,7 @@ interface MerklePrepared {
   snapshot: SnapshotRow;
   allocation: Awaited<ReturnType<typeof findEligibleAllocation>> & object;
   chain: ClaimChainConfig;
-  lock: Awaited<ReturnType<typeof insertLock>>;
+  existingLock: ChainLockRecord | null;
   deadline: number;
   nonce: Hex;
   account: EvmAddress;
@@ -482,6 +561,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   let startupCacheValid = false;
   let startupCacheAt = 0;
   let startupInFlight: Promise<StartupIssue[]> | null = null;
+  let configCache: { at: number; value: ClaimConfigResponse } | null = null;
   const environment = config.environment;
   const chainById = new Map<number, ClaimChainConfig>(
     config.chains.map((chain) => [chain.chainId, chain]),
@@ -795,6 +875,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
 
   const invalidateStartupCache = (): void => {
     startupCacheValid = false;
+    configCache = null;
   };
 
   const assertSigningReady = async (): Promise<{
@@ -896,9 +977,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     }
   };
 
-  const solanaVouchersFor = async (
-    evmAddress: EvmAddress,
-  ): Promise<ClaimAccountResponse['solanaVouchers']> => {
+  const solanaVouchersFor = async (evmAddress: EvmAddress): Promise<SolanaVoucherView[]> => {
     if (
       voucherChain === undefined ||
       !voucherChain.tracked ||
@@ -955,6 +1034,13 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     },
     validateStartup,
     async getConfig(): Promise<ClaimConfigResponse> {
+      if (
+        startupCacheMs > 0 &&
+        configCache !== null &&
+        Date.now() - configCache.at < startupCacheMs
+      ) {
+        return configCache.value;
+      }
       const pausedByChain = new Map<number, Promise<boolean>>();
       const pausedFor = (chain: ClaimChainConfig): Promise<boolean> => {
         let promise = pausedByChain.get(chain.chainId);
@@ -1021,7 +1107,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             poolId: config.poolId.toString(),
             capWei: '0',
           };
-      return {
+      const response: ClaimConfigResponse = {
         environment,
         appDomain: config.appDomain,
         tokenSymbol: TOKEN_SYMBOL,
@@ -1032,6 +1118,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         claimChains: chainItems,
         solana,
       };
+      if (startupCacheMs > 0) {
+        configCache = { at: Date.now(), value: response };
+      }
+      return response;
     },
     async getAccount(addressInput) {
       if (!isValidEvmAddress(addressInput)) {
@@ -1055,7 +1145,6 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           defaultTargetChainId: fallbackDefault,
           lock: null,
           claimed: { status: 'unclaimed', chainId: null, txHash: null },
-          solanaVouchers: [],
         };
       }
       const allocation = await findEligibleAllocation(
@@ -1066,13 +1155,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       );
       const lock = await findLock(pool, environment, config.campaignId, account);
       const claimRecord = await findClaimRecord(pool, environment, config.campaignId, account);
-      const solanaVouchers = await solanaVouchersFor(account);
       let claimed: ClaimAccountResponse['claimed'] =
         claimRecord === null
           ? { status: 'unclaimed', chainId: null, txHash: null }
           : { status: 'claimed', chainId: claimRecord.chainId, txHash: claimRecord.txHash };
       let rpcUnavailable = false;
-      if (claimRecord === null) {
+      if (claimRecord === null && allocation !== null) {
         for (const chain of trackedChains) {
           const reader = readers.get(chain.chainId);
           if (reader === undefined) {
@@ -1179,7 +1267,57 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               fallbackDefault),
         lock: lock === null ? null : { targetChainId: lock.targetChainId, lockedAt: lock.lockedAt },
         claimed,
-        solanaVouchers,
+      };
+    },
+    async getAccountVouchers(bodyInput, options) {
+      const body = requireRecordBody(bodyInput);
+      const account = readAddress(body, 'account');
+      const chainId = readInteger(body, 'chainId');
+      if (!chainById.has(chainId)) {
+        throw new ClaimError('CHAIN_NOT_SUPPORTED', 'chainId is not configured for claim lookups');
+      }
+      const appDomain = readString(body, 'appDomain');
+      const envLabel = readString(body, 'environment');
+      const nonce = readBytes32(body, 'nonce');
+      const now = nowSeconds();
+      const deadline = parseLookupDeadline(body, now);
+      const signature = readSignature65(body, 'signature');
+      if (appDomain !== config.appDomain || envLabel !== environment) {
+        throw new ClaimError(
+          'INVALID_REQUEST',
+          'appDomain/environment does not match configuration',
+        );
+      }
+      if (
+        !(await verifyAirdropAccountLookup(
+          {
+            appDomain,
+            environment: envLabel,
+            account,
+            nonce,
+            deadline,
+          },
+          chainId,
+          signature,
+        ))
+      ) {
+        throw new ClaimError('INVALID_SIGNATURE', 'invalid AirdropAccountLookup signature');
+      }
+      await options?.onVerified?.({ evmAddress: account });
+      const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
+      if (snapshot === null) {
+        return {
+          environment,
+          poolId: config.poolId.toString(),
+          account,
+          solanaVouchers: [],
+        };
+      }
+      return {
+        environment,
+        poolId: config.poolId.toString(),
+        account,
+        solanaVouchers: await solanaVouchersFor(account),
       };
     },
     async getSolanaAccount(addressInput) {
@@ -1198,8 +1336,6 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         solanaAddress: addressInput,
         eligible: false,
         allocation: null,
-        binding: null,
-        voucher: null,
       };
       const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
       if (snapshot === null) return base;
@@ -1218,6 +1354,64 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           protocols: allocation.protocols,
         };
       }
+      return base;
+    },
+    async lookupSolanaBinding(bodyInput, options) {
+      const body = requireRecordBody(bodyInput);
+      const poolId = readBigIntRef(body, 'poolId');
+      if (poolId !== config.poolId) {
+        throw new ClaimError('INVALID_REQUEST', 'poolId does not match configuration');
+      }
+      const solanaAddress = readString(body, 'solanaAddress');
+      let decoded;
+      try {
+        decoded = decodeSolanaAddress(solanaAddress);
+      } catch {
+        throw new ClaimError('INVALID_REQUEST', 'invalid Solana address');
+      }
+      const appDomain = readString(body, 'appDomain');
+      const envLabel = readString(body, 'environment');
+      const nonce = readBytes32(body, 'nonce');
+      const now = nowSeconds();
+      const deadline = parseLookupDeadline(body, now);
+      const solanaSignature = readString(body, 'solanaSignature');
+      if (!isValidSolanaSignature(solanaSignature)) {
+        throw new ClaimError('INVALID_REQUEST', 'solanaSignature must be a 64-byte hex signature');
+      }
+      if (appDomain !== config.appDomain || envLabel !== environment) {
+        throw new ClaimError(
+          'INVALID_REQUEST',
+          'appDomain/environment does not match configuration',
+        );
+      }
+      const message = buildSolanaLookupMessage({
+        appDomain,
+        environment: envLabel,
+        poolId,
+        solanaAddress,
+        nonce,
+        deadline,
+      });
+      if (
+        !verifyEd25519Signature(
+          message,
+          decoded.bytes,
+          Buffer.from(solanaSignature.slice(2), 'hex'),
+        )
+      ) {
+        throw new ClaimError('INVALID_SIGNATURE', 'invalid Solana lookup signature');
+      }
+      await options?.onVerified?.({ solanaAddress });
+      const base: SolanaBindingLookupResponse = {
+        environment,
+        poolId: config.poolId.toString(),
+        solanaAddress,
+        bound: false,
+        binding: null,
+        voucher: null,
+      };
+      const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
+      if (snapshot === null) return base;
       const binding = await findBinding(pool, environment, config.poolId, decoded.bytes);
       if (binding !== null) {
         const claimChainId =
@@ -1225,6 +1419,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             ? voucherChain.voucherPool.claimChainId
             : undefined;
         if (claimChainId !== undefined) {
+          base.bound = true;
           base.binding = {
             evmAddress: binding.evmAddress,
             claimChainId,
@@ -1279,7 +1474,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       ) {
         throw new ClaimError('INVALID_SIGNATURE', 'invalid ClaimChainIntent signature');
       }
-      options?.onVerified?.({ evmAddress: account });
+      await options?.onVerified?.({ evmAddress: account });
       const chain = chainById.get(targetChainId);
       if (chain === undefined || !chain.enabled) {
         throw new ClaimError('CHAIN_NOT_SUPPORTED', 'target chain is not enabled', {
@@ -1296,99 +1491,151 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         deadline,
         signature,
       });
+      const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
+      if (snapshot === null) {
+        throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
+      }
+      if (snapshot.campaignId !== campaignId) {
+        throw new ClaimError('INVALID_REQUEST', 'campaignId does not match active snapshot');
+      }
+      const existingIntent = await findIntent(
+        pool,
+        environment,
+        'merkle_authorize',
+        account,
+        nonce,
+      );
+      if (existingIntent !== null) {
+        if (existingIntent.requestHash !== hash) {
+          throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
+        }
+        if (existingIntent.responseJson !== null && existingIntent.responseJson !== undefined) {
+          return existingIntent.responseJson as MerkleAuthorizationResponse;
+        }
+      }
+      const allocation = await findEligibleAllocation(pool, environment, campaignId, account);
+      if (allocation === null) {
+        throw new ClaimError('ELIGIBILITY_NOT_FOUND', 'account has no claimable allocation');
+      }
+      const record = await findClaimRecord(pool, environment, campaignId, account);
+      if (record !== null) throw new ClaimError('ALREADY_CLAIMED', 'account already claimed');
+      const existingLock = await findLock(pool, environment, campaignId, account);
+      if (existingLock !== null && existingLock.targetChainId !== targetChainId) {
+        throw new ClaimError('CHAIN_LOCK_CONFLICT', 'target chain is locked to another chain', {
+          lockedChainId: existingLock.targetChainId,
+        });
+      }
+      const { campaign, paused } = await readChainCampaign(chain);
+      const configIssues = await checkCampaignConfig(
+        chain,
+        campaign,
+        snapshot,
+        addresses.evmAddress,
+      );
+      if (configIssues.length > 0) {
+        throw new ClaimError('CONFIG_MISMATCH', configIssues[0]!.message, {
+          chainId: chain.chainId,
+        });
+      }
+      if (paused) throw new ClaimError('CAMPAIGN_PAUSED', 'campaign is paused');
+      if (campaign.startTime !== 0 && now < campaign.startTime) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign has not started');
+      }
+      if (campaign.endTime !== 0 && now > campaign.endTime) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign has ended');
+      }
+      if (campaign.minted + allocation.amountWei > campaign.cap) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign cap exhausted', {
+          reason: 'CAP_EXCEEDED',
+        });
+      }
+      await Promise.all(
+        trackedChains.map(async (tracked) => {
+          const reader = readers.get(tracked.chainId);
+          if (reader === undefined) {
+            throw new ClaimError('RPC_UNAVAILABLE', 'missing tracked chain reader', {
+              chainId: tracked.chainId,
+            });
+          }
+          let claimedAmount: bigint;
+          try {
+            claimedAmount = await reader.readClaimed(campaignId, account);
+          } catch {
+            throw new ClaimError('RPC_UNAVAILABLE', 'failed to read claimed state', {
+              chainId: tracked.chainId,
+            });
+          }
+          if (claimedAmount > 0n) {
+            throw new ClaimError('ALREADY_CLAIMED', 'account already claimed on a tracked chain', {
+              chainId: tracked.chainId,
+            });
+          }
+        }),
+      );
       let client: PoolClient | null = null;
       let prepared: MerklePrepared | null = null;
       let stored: MerkleAuthorizationResponse | null = null;
       try {
         client = await pool.connect();
         await beginClaimTx(client);
-        const snapshot = await lockActiveSnapshot(client, environment, config.campaignId);
-        if (snapshot === null)
+        const currentSnapshot = await findActiveSnapshot(client, environment, config.campaignId);
+        if (currentSnapshot === null || currentSnapshot.id !== snapshot.id)
           throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
-        if (snapshot.campaignId !== campaignId) {
-          throw new ClaimError('INVALID_REQUEST', 'campaignId does not match active snapshot');
-        }
-        const existingIntent = await findIntent(
+        const currentIntent = await findIntent(
           client,
           environment,
           'merkle_authorize',
           account,
           nonce,
         );
-        if (existingIntent !== null) {
-          if (existingIntent.requestHash !== hash) {
+        if (currentIntent !== null) {
+          if (currentIntent.requestHash !== hash) {
             throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
           }
-          if (existingIntent.responseJson !== null && existingIntent.responseJson !== undefined) {
-            stored = existingIntent.responseJson as MerkleAuthorizationResponse;
-            await client.query('COMMIT');
+          if (currentIntent.responseJson !== null && currentIntent.responseJson !== undefined) {
+            stored = currentIntent.responseJson as MerkleAuthorizationResponse;
           }
         }
         if (stored === null) {
-          const allocation = await findEligibleAllocation(client, environment, campaignId, account);
-          if (allocation === null) {
+          const currentAllocation = await findEligibleAllocation(
+            client,
+            environment,
+            campaignId,
+            account,
+          );
+          if (currentAllocation === null) {
             throw new ClaimError('ELIGIBILITY_NOT_FOUND', 'account has no claimable allocation');
           }
-          const record = await findClaimRecord(client, environment, campaignId, account);
-          if (record !== null) throw new ClaimError('ALREADY_CLAIMED', 'account already claimed');
-          const existingLock = await findLock(client, environment, campaignId, account);
-          if (existingLock !== null && existingLock.targetChainId !== targetChainId) {
+          const currentRecord = await findClaimRecord(client, environment, campaignId, account);
+          if (currentRecord !== null) {
+            throw new ClaimError('ALREADY_CLAIMED', 'account already claimed');
+          }
+          const currentLock = await findLock(client, environment, campaignId, account);
+          if (currentLock !== null && currentLock.targetChainId !== targetChainId) {
             throw new ClaimError('CHAIN_LOCK_CONFLICT', 'target chain is locked to another chain', {
-              lockedChainId: existingLock.targetChainId,
+              lockedChainId: currentLock.targetChainId,
             });
           }
-          const { campaign, paused } = await readChainCampaign(chain);
-          const configIssues = await checkCampaignConfig(
-            chain,
-            campaign,
-            snapshot,
-            addresses.evmAddress,
-          );
-          if (configIssues.length > 0) {
-            throw new ClaimError('CONFIG_MISMATCH', configIssues[0]!.message, {
-              chainId: chain.chainId,
+          if (currentLock === null) {
+            const leased = await acquireChainLease(client, {
+              environment,
+              campaignId,
+              account,
+              targetChainId,
+              nonce,
+              deadline,
+              nowSeconds: now,
             });
+            if (!leased.ok) {
+              throw new ClaimError(
+                'CHAIN_LOCK_CONFLICT',
+                'target chain is temporarily leased for another chain',
+                {
+                  lockedChainId: leased.existing.targetChainId,
+                },
+              );
+            }
           }
-          if (paused) throw new ClaimError('CAMPAIGN_PAUSED', 'campaign is paused');
-          if (campaign.startTime !== 0 && now < campaign.startTime) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign has not started');
-          }
-          if (campaign.endTime !== 0 && now > campaign.endTime) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign has ended');
-          }
-          if (campaign.minted + allocation.amountWei > campaign.cap) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign cap exhausted', {
-              reason: 'CAP_EXCEEDED',
-            });
-          }
-          await Promise.all(
-            trackedChains.map(async (tracked) => {
-              const reader = readers.get(tracked.chainId);
-              if (reader === undefined) {
-                throw new ClaimError('RPC_UNAVAILABLE', 'missing tracked chain reader', {
-                  chainId: tracked.chainId,
-                });
-              }
-              let claimedAmount: bigint;
-              try {
-                claimedAmount = await reader.readClaimed(campaignId, account);
-              } catch {
-                throw new ClaimError('RPC_UNAVAILABLE', 'failed to read claimed state', {
-                  chainId: tracked.chainId,
-                });
-              }
-              if (claimedAmount > 0n) {
-                throw new ClaimError(
-                  'ALREADY_CLAIMED',
-                  'account already claimed on a tracked chain',
-                  {
-                    chainId: tracked.chainId,
-                  },
-                );
-              }
-            }),
-          );
-          const lock = await insertLock(client, environment, campaignId, account, targetChainId);
           const intent = await insertIntent(client, {
             environment,
             action: 'merkle_authorize',
@@ -1399,27 +1646,26 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             manifestSha256: snapshot.manifestSha256,
             deadline,
             chainId: targetChainId,
-            amountWei: allocation.amountWei,
+            amountWei: currentAllocation.amountWei,
           });
           if (intent.requestHash !== hash) {
             throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
           }
           if (intent.responseJson !== null && intent.responseJson !== undefined) {
             stored = intent.responseJson as MerkleAuthorizationResponse;
-            await client.query('COMMIT');
           } else {
             prepared = {
-              snapshot,
-              allocation,
+              snapshot: currentSnapshot,
+              allocation: currentAllocation,
               chain,
-              lock,
+              existingLock: currentLock,
               deadline,
               nonce,
               account,
             };
-            await client.query('COMMIT');
           }
         }
+        await client.query('COMMIT');
       } catch (error) {
         await client?.query('ROLLBACK').catch(() => {});
         throw mapInfraError(error);
@@ -1444,32 +1690,16 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           verifyingContract: prepared.chain.distributor,
           credit: prepared.chain.credit,
         });
-      } catch {
+      } catch (error) {
+        if (prepared.existingLock === null && isDefinitiveSignerFailure(error)) {
+          await releaseChainLease(pool, environment, campaignId, account, prepared.nonce).catch(
+            () => {},
+          );
+        }
         throw new ClaimError('SIGNER_UNAVAILABLE', 'merkle signer failed');
       }
-      const response: MerkleAuthorizationResponse = {
-        lock: {
-          campaignId: campaignId.toString(),
-          account,
-          targetChainId,
-          lockedAt: prepared.lock.lockedAt,
-        },
-        authorization: {
-          mode: 'merkle_signer',
-          chainId: prepared.chain.chainId,
-          campaignId: campaignId.toString(),
-          verifyingContract: prepared.chain.distributor,
-          credit: prepared.chain.credit,
-          account,
-          amountUsd: prepared.allocation.amountUsd,
-          amountWei: prepared.allocation.amountWei.toString(),
-          merkleProof: prepared.allocation.proof,
-          deadline: prepared.deadline,
-          signature: signed,
-        },
-      };
       try {
-        await recordSignedAuthorization(
+        const recorded = await recordSignedAuthorization<MerkleAuthorizationResponse>(
           pool,
           {
             environment,
@@ -1481,15 +1711,44 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             signature: signed,
             action: 'merkle_authorize',
             nonce: prepared.nonce,
+            chainLock: {
+              campaignId,
+              targetChainId,
+            },
           },
-          response,
+          (committedLock) => {
+            if (committedLock === null) {
+              throw new Error('chain lock was not committed with merkle authorization');
+            }
+            return {
+              lock: {
+                campaignId: campaignId.toString(),
+                account,
+                targetChainId,
+                lockedAt: committedLock.lockedAt,
+              },
+              authorization: {
+                mode: 'merkle_signer',
+                chainId: prepared!.chain.chainId,
+                campaignId: campaignId.toString(),
+                verifyingContract: prepared!.chain.distributor,
+                credit: prepared!.chain.credit,
+                account,
+                amountUsd: prepared!.allocation.amountUsd,
+                amountWei: prepared!.allocation.amountWei.toString(),
+                merkleProof: prepared!.allocation.proof,
+                deadline: prepared!.deadline,
+                signature: signed,
+              },
+            };
+          },
         );
+        return recorded.response;
       } catch (error) {
         throw mapInfraError(error);
       }
-      return response;
     },
-    async reportMerkleClaim(bodyInput) {
+    async reportMerkleClaim(bodyInput, options?: ClaimReportOptions) {
       const body = requireRecordBody(bodyInput);
       const campaignId = readBigIntRef(body, 'campaignId');
       if (campaignId !== config.campaignId) {
@@ -1527,6 +1786,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         }
         throw new ClaimError('ALREADY_CLAIMED', 'different txHash conflicts with recorded claim');
       }
+      await options?.reserveReport?.();
       const reader = requireReader(chain.chainId);
       let receipt: TxReceipt | null;
       try {
@@ -1536,6 +1796,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       if (receipt === null)
         throw new ClaimError('TX_PENDING', 'transaction receipt is not available');
+      if (receipt.transactionHash.toLowerCase() !== txHash.toLowerCase()) {
+        throw new ClaimError(
+          'TX_VERIFICATION_FAILED',
+          'transaction receipt hash does not match the reported transaction',
+        );
+      }
       let finalizedBlock: bigint;
       try {
         finalizedBlock = await reader.getFinalizedBlock();
@@ -1544,6 +1810,29 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       if (receipt.blockNumber > finalizedBlock) {
         throw new ClaimError('TX_PENDING', 'transaction is not finalized yet');
+      }
+      if (reader.getBlockHash !== undefined) {
+        if (receipt.blockHash === undefined) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'transaction receipt is missing its block hash',
+          );
+        }
+        let canonicalBlockHash: Hex | null;
+        try {
+          canonicalBlockHash = await reader.getBlockHash(receipt.blockNumber);
+        } catch {
+          throw new ClaimError('RPC_UNAVAILABLE', 'failed to verify canonical block hash');
+        }
+        if (
+          canonicalBlockHash === null ||
+          canonicalBlockHash.toLowerCase() !== receipt.blockHash.toLowerCase()
+        ) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'transaction receipt block hash does not match canonical finalized block',
+          );
+        }
       }
       if (receipt.status !== 'success') {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'transaction reverted');
@@ -1565,6 +1854,25 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         );
         if (String(to).toLowerCase() !== account) continue;
         if (amount !== allocation.amountWei) continue;
+        if (
+          chainLog.transactionHash.toLowerCase() !== txHash.toLowerCase() ||
+          chainLog.blockNumber !== receipt.blockNumber
+        ) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'MerkleClaimed log does not belong to the reported transaction',
+          );
+        }
+        if (
+          receipt.blockHash !== undefined &&
+          (chainLog.blockHash === undefined ||
+            chainLog.blockHash.toLowerCase() !== receipt.blockHash.toLowerCase())
+        ) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'MerkleClaimed log block hash does not match the transaction receipt',
+          );
+        }
         matched = true;
         break;
       }
@@ -1651,23 +1959,26 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           'targetChainId must be the voucher claim chain',
         );
       }
-      const message = buildBindingMessage({
-        appDomain,
-        environment: envLabel,
-        poolId,
-        solanaAddress,
-        evmAddress,
-        targetChainId,
-        nonce,
-        deadline,
-      });
-      const evmValid = await verifyBindingEvmSignature(message, evmAddress, evmSignature);
-      if (!evmValid) throw new ClaimError('INVALID_SIGNATURE', 'invalid EVM binding signature');
-      const solanaSigBytes = Buffer.from(solanaSignature.slice(2), 'hex');
-      if (!verifyEd25519Signature(message, decoded.bytes, solanaSigBytes)) {
-        throw new ClaimError('INVALID_SIGNATURE', 'invalid Solana binding signature');
+      if (
+        !(await verifyBindingProof(
+          {
+            appDomain,
+            environment: envLabel,
+            poolId,
+            solanaAddress,
+            evmAddress,
+            targetChainId,
+            nonce,
+            deadline,
+            evmSignature,
+            solanaSignature,
+          },
+          decoded.bytes,
+        ))
+      ) {
+        throw new ClaimError('INVALID_SIGNATURE', 'invalid binding signatures');
       }
-      options?.onVerified?.({ evmAddress, solanaAddress });
+      await options?.onVerified?.({ evmAddress, solanaAddress });
       const hash = requestHash({
         poolId: poolId.toString(),
         solanaAddress,
@@ -1680,52 +1991,73 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         evmSignature,
         solanaSignature,
       });
+      const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
+      if (snapshot === null) {
+        throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
+      }
+      if (snapshot.solanaPoolId !== poolId) {
+        throw new ClaimError('INVALID_REQUEST', 'poolId does not match active snapshot');
+      }
+      const existingIntent = await findIntent(pool, environment, 'solana_bind', evmAddress, nonce);
+      if (existingIntent !== null) {
+        if (existingIntent.requestHash !== hash) {
+          throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
+        }
+        if (existingIntent.responseJson !== null && existingIntent.responseJson !== undefined) {
+          return existingIntent.responseJson as SolanaBindingResponse;
+        }
+      }
+      const allocation = await findSolanaAllocation(pool, environment, poolId, decoded.bytes);
+      if (allocation === null) {
+        throw new ClaimError('ELIGIBILITY_NOT_FOUND', 'Solana address is not eligible');
+      }
+      const { voucherPool, paused } = await readChainVoucherPool(voucherChain);
+      if (paused) throw new ClaimError('VOUCHER_POOL_PAUSED', 'voucher pool is paused');
+      if (voucherChain.startTime !== 0 && now < voucherPool.startTime) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has not started');
+      }
+      if (voucherChain.endTime !== 0 && now > voucherPool.endTime) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has ended');
+      }
+      if (voucherPool.credit !== voucherChain.credit) {
+        throw new ClaimError('CONFIG_MISMATCH', 'voucher pool credit mismatch');
+      }
+      const addresses = await signerAddresses();
+      if (voucherPool.signer !== addresses.voucherAddress) {
+        throw new ClaimError('CONFIG_MISMATCH', 'voucher pool signer mismatch');
+      }
       let client: PoolClient | null = null;
       let response: SolanaBindingResponse | null = null;
       try {
         client = await pool.connect();
         await beginClaimTx(client);
-        const snapshot = await lockActiveSnapshot(client, environment, config.campaignId);
-        if (snapshot === null)
+        const currentSnapshot = await findActiveSnapshot(client, environment, config.campaignId);
+        if (currentSnapshot === null || currentSnapshot.id !== snapshot.id)
           throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
-        if (snapshot.solanaPoolId !== poolId) {
-          throw new ClaimError('INVALID_REQUEST', 'poolId does not match active snapshot');
-        }
-        const existingIntent = await findIntent(
+        const currentIntent = await findIntent(
           client,
           environment,
           'solana_bind',
           evmAddress,
           nonce,
         );
-        if (existingIntent !== null) {
-          if (existingIntent.requestHash !== hash) {
+        if (currentIntent !== null) {
+          if (currentIntent.requestHash !== hash) {
             throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
           }
-          if (existingIntent.responseJson !== null && existingIntent.responseJson !== undefined) {
-            response = existingIntent.responseJson as SolanaBindingResponse;
-            await client.query('COMMIT');
+          if (currentIntent.responseJson !== null && currentIntent.responseJson !== undefined) {
+            response = currentIntent.responseJson as SolanaBindingResponse;
           }
         }
         if (response === null) {
-          const allocation = await findSolanaAllocation(client, environment, poolId, decoded.bytes);
-          if (allocation === null) {
+          const currentAllocation = await findSolanaAllocation(
+            client,
+            environment,
+            poolId,
+            decoded.bytes,
+          );
+          if (currentAllocation === null) {
             throw new ClaimError('ELIGIBILITY_NOT_FOUND', 'Solana address is not eligible');
-          }
-          const { voucherPool, paused } = await readChainVoucherPool(voucherChain);
-          if (paused) throw new ClaimError('VOUCHER_POOL_PAUSED', 'voucher pool is paused');
-          if (voucherChain.startTime !== 0 && now < voucherPool.startTime) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has not started');
-          }
-          if (voucherChain.endTime !== 0 && now > voucherPool.endTime) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has ended');
-          }
-          if (voucherPool.credit !== voucherChain.credit) {
-            throw new ClaimError('CONFIG_MISMATCH', 'voucher pool credit mismatch');
-          }
-          const addresses = await signerAddresses();
-          if (voucherPool.signer !== addresses.voucherAddress) {
-            throw new ClaimError('CONFIG_MISMATCH', 'voucher pool signer mismatch');
           }
           const existingBinding = await findBinding(client, environment, poolId, decoded.bytes);
           let binding;
@@ -1736,16 +2068,32 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                 'Solana address is bound to another EVM address',
               );
             }
+            if (
+              !(await verifyStoredBinding(
+                existingBinding,
+                currentAllocation,
+                appDomain,
+                targetChainId,
+                evmAddress,
+              ))
+            ) {
+              throw new ClaimError('CONFIG_MISMATCH', 'existing Solana binding proof is invalid');
+            }
             binding = existingBinding;
           } else {
-            binding = await insertBinding(
-              client,
+            binding = await insertBinding(client, {
               environment,
               poolId,
-              decoded.bytes,
+              solanaPubkey: decoded.bytes,
               evmAddress,
-              solanaAddress,
-            );
+              base58Address: solanaAddress,
+              appDomain,
+              targetChainId,
+              nonce,
+              deadline,
+              evmSignature,
+              solanaSignature,
+            });
             if (binding.evmAddress !== evmAddress) {
               throw new ClaimError(
                 'SOLANA_BINDING_CONFLICT',
@@ -1761,8 +2109,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               evmAddress,
               claimChainId: targetChainId,
               voucherId,
-              amountUsd: allocation.amountUsd,
-              amountWei: allocation.amountWei.toString(),
+              amountUsd: currentAllocation.amountUsd,
+              amountWei: currentAllocation.amountWei.toString(),
               boundAt: binding.createdAt,
             },
           };
@@ -1772,8 +2120,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             actor: evmAddress,
             nonce,
             requestHash: hash,
-            snapshotId: snapshot.id,
-            manifestSha256: snapshot.manifestSha256,
+            snapshotId: currentSnapshot.id,
+            manifestSha256: currentSnapshot.manifestSha256,
             deadline,
             chainId: targetChainId,
             responseJson: response,
@@ -1788,8 +2136,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               response,
             );
           }
-          await client.query('COMMIT');
         }
+        await client.query('COMMIT');
       } catch (error) {
         await client?.query('ROLLBACK').catch(() => {});
         throw mapInfraError(error);
@@ -1851,7 +2199,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       ) {
         throw new ClaimError('INVALID_SIGNATURE', 'invalid VoucherAuthorizationIntent signature');
       }
-      options?.onVerified?.({ evmAddress: account });
+      await options?.onVerified?.({ evmAddress: account });
       const hash = requestHash({
         poolId: poolId.toString(),
         voucherId,
@@ -1863,6 +2211,91 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         deadline,
         signature,
       });
+      const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
+      if (snapshot === null) {
+        throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
+      }
+      if (snapshot.solanaPoolId !== poolId) {
+        throw new ClaimError('INVALID_REQUEST', 'poolId does not match active snapshot');
+      }
+      const existingIntent = await findIntent(
+        pool,
+        environment,
+        'voucher_authorize',
+        account,
+        nonce,
+      );
+      if (existingIntent !== null) {
+        if (existingIntent.requestHash !== hash) {
+          throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
+        }
+        if (existingIntent.responseJson !== null && existingIntent.responseJson !== undefined) {
+          return existingIntent.responseJson as VoucherAuthorizationResponse;
+        }
+      }
+      const allocation = await findSolanaAllocationByVoucherId(
+        pool,
+        environment,
+        poolId,
+        voucherId,
+      );
+      if (allocation === null) {
+        throw new ClaimError('VOUCHER_NOT_FOUND', 'voucherId does not match any allocation');
+      }
+      const binding = await findBinding(
+        pool,
+        environment,
+        poolId,
+        Buffer.from(allocation.solanaPubkeyHex.slice(2), 'hex'),
+      );
+      if (binding === null || binding.evmAddress !== account) {
+        throw new ClaimError('SOLANA_BINDING_CONFLICT', 'voucher is not claimable by this account');
+      }
+      if (!(await verifyStoredBinding(binding, allocation, appDomain, targetChainId, account))) {
+        throw new ClaimError('CONFIG_MISMATCH', 'stored Solana binding proof is invalid');
+      }
+      const existingVoucher = await findVoucherRecord(pool, environment, poolId, voucherId);
+      if (existingVoucher !== null) {
+        throw new ClaimError('VOUCHER_ALREADY_USED', 'voucher is already claimed', {
+          alreadyRecorded: true,
+        });
+      }
+      const { voucherPool, paused } = await readChainVoucherPool(voucherChain);
+      if (voucherPool.credit !== voucherChain.credit) {
+        throw new ClaimError('CONFIG_MISMATCH', 'voucher pool credit mismatch');
+      }
+      if (voucherPool.signer !== addresses.voucherAddress) {
+        throw new ClaimError('CONFIG_MISMATCH', 'voucher pool signer mismatch');
+      }
+      if (voucherPool.cap !== snapshot.solanaTotalWei) {
+        throw new ClaimError('CONFIG_MISMATCH', 'voucher pool cap mismatch with snapshot');
+      }
+      if (paused) throw new ClaimError('VOUCHER_POOL_PAUSED', 'voucher pool is paused');
+      if (voucherChain.startTime !== 0 && now < voucherPool.startTime) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has not started');
+      }
+      if (voucherChain.endTime !== 0 && now > voucherPool.endTime) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has ended');
+      }
+      if (allocation.amountWei > voucherPool.maxClaimAmount) {
+        throw new ClaimError('CHAIN_NOT_SUPPORTED', 'voucher amount exceeds maxClaimAmount');
+      }
+      if (voucherPool.minted + allocation.amountWei > voucherPool.cap) {
+        throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool cap exhausted', {
+          reason: 'CAP_EXCEEDED',
+        });
+      }
+      const reader = requireReader(voucherChain.chainId);
+      let used: boolean;
+      try {
+        used = await reader.readUsedVoucher(poolId, voucherId);
+      } catch {
+        throw new ClaimError('RPC_UNAVAILABLE', 'failed to read usedVoucher state');
+      }
+      if (used)
+        throw new ClaimError('VOUCHER_ALREADY_USED', 'voucher is already used on chain', {
+          usedOnChain: true,
+        });
       let client: PoolClient | null = null;
       let prepared: {
         allocation: SolanaAllocationRecord;
@@ -1873,119 +2306,86 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       try {
         client = await pool.connect();
         await beginClaimTx(client);
-        const snapshot = await lockActiveSnapshot(client, environment, config.campaignId);
-        if (snapshot === null)
+        const currentSnapshot = await findActiveSnapshot(client, environment, config.campaignId);
+        if (currentSnapshot === null || currentSnapshot.id !== snapshot.id)
           throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
-        if (snapshot.solanaPoolId !== poolId) {
-          throw new ClaimError('INVALID_REQUEST', 'poolId does not match active snapshot');
-        }
-        const existingIntent = await findIntent(
+        const currentIntent = await findIntent(
           client,
           environment,
           'voucher_authorize',
           account,
           nonce,
         );
-        if (existingIntent !== null) {
-          if (existingIntent.requestHash !== hash) {
+        if (currentIntent !== null) {
+          if (currentIntent.requestHash !== hash) {
             throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
           }
-          if (existingIntent.responseJson !== null && existingIntent.responseJson !== undefined) {
-            stored = existingIntent.responseJson as VoucherAuthorizationResponse;
-            await client.query('COMMIT');
+          if (currentIntent.responseJson !== null && currentIntent.responseJson !== undefined) {
+            stored = currentIntent.responseJson as VoucherAuthorizationResponse;
           }
         }
         if (stored === null) {
-          const allocation = await findSolanaAllocationByVoucherId(
+          const currentAllocation = await findSolanaAllocationByVoucherId(
             client,
             environment,
             poolId,
             voucherId,
           );
-          if (allocation === null) {
+          if (currentAllocation === null) {
             throw new ClaimError('VOUCHER_NOT_FOUND', 'voucherId does not match any allocation');
           }
-          const binding = await findBinding(
+          const currentBinding = await findBinding(
             client,
             environment,
             poolId,
-            Buffer.from(allocation.solanaPubkeyHex.slice(2), 'hex'),
+            Buffer.from(currentAllocation.solanaPubkeyHex.slice(2), 'hex'),
           );
-          if (binding === null) {
-            throw new ClaimError('SOLANA_BINDING_NOT_FOUND', 'Solana address is not bound');
-          }
-          if (binding.evmAddress !== account) {
+          if (currentBinding === null || currentBinding.evmAddress !== account) {
             throw new ClaimError(
               'SOLANA_BINDING_CONFLICT',
-              'voucher is bound to another EVM address',
+              'voucher is not claimable by this account',
             );
           }
-          const existingVoucher = await findVoucherRecord(client, environment, poolId, voucherId);
-          if (existingVoucher !== null) {
+          if (
+            !(await verifyStoredBinding(
+              currentBinding,
+              currentAllocation,
+              appDomain,
+              targetChainId,
+              account,
+            ))
+          ) {
+            throw new ClaimError('CONFIG_MISMATCH', 'stored Solana binding proof is invalid');
+          }
+          const currentVoucher = await findVoucherRecord(client, environment, poolId, voucherId);
+          if (currentVoucher !== null) {
             throw new ClaimError('VOUCHER_ALREADY_USED', 'voucher is already claimed', {
               alreadyRecorded: true,
             });
           }
-          const { voucherPool, paused } = await readChainVoucherPool(voucherChain);
-          if (voucherPool.credit !== voucherChain.credit) {
-            throw new ClaimError('CONFIG_MISMATCH', 'voucher pool credit mismatch');
-          }
-          if (voucherPool.signer !== addresses.voucherAddress) {
-            throw new ClaimError('CONFIG_MISMATCH', 'voucher pool signer mismatch');
-          }
-          if (voucherPool.cap !== snapshot.solanaTotalWei) {
-            throw new ClaimError('CONFIG_MISMATCH', 'voucher pool cap mismatch with snapshot');
-          }
-          if (paused) throw new ClaimError('VOUCHER_POOL_PAUSED', 'voucher pool is paused');
-          if (voucherChain.startTime !== 0 && now < voucherPool.startTime) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has not started');
-          }
-          if (voucherChain.endTime !== 0 && now > voucherPool.endTime) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has ended');
-          }
-          if (allocation.amountWei > voucherPool.maxClaimAmount) {
-            throw new ClaimError('CHAIN_NOT_SUPPORTED', 'voucher amount exceeds maxClaimAmount');
-          }
-          if (voucherPool.minted + allocation.amountWei > voucherPool.cap) {
-            throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool cap exhausted', {
-              reason: 'CAP_EXCEEDED',
-            });
-          }
-          const reader = requireReader(voucherChain.chainId);
-          let used: boolean;
-          try {
-            used = await reader.readUsedVoucher(poolId, voucherId);
-          } catch {
-            throw new ClaimError('RPC_UNAVAILABLE', 'failed to read usedVoucher state');
-          }
-          if (used)
-            throw new ClaimError('VOUCHER_ALREADY_USED', 'voucher is already used on chain', {
-              usedOnChain: true,
-            });
           const intent = await insertIntent(client, {
             environment,
             action: 'voucher_authorize',
             actor: account,
             nonce,
             requestHash: hash,
-            snapshotId: snapshot.id,
-            manifestSha256: snapshot.manifestSha256,
+            snapshotId: currentSnapshot.id,
+            manifestSha256: currentSnapshot.manifestSha256,
             deadline,
             chainId: targetChainId,
             voucherId,
-            amountWei: allocation.amountWei,
+            amountWei: currentAllocation.amountWei,
           });
           if (intent.requestHash !== hash) {
             throw new ClaimError('INTENT_REPLAY', 'nonce reused with a different request');
           }
           if (intent.responseJson !== null && intent.responseJson !== undefined) {
             stored = intent.responseJson as VoucherAuthorizationResponse;
-            await client.query('COMMIT');
           } else {
-            prepared = { allocation, nonce, deadline };
-            await client.query('COMMIT');
+            prepared = { allocation: currentAllocation, nonce, deadline };
           }
         }
+        await client.query('COMMIT');
       } catch (error) {
         await client?.query('ROLLBACK').catch(() => {});
         throw mapInfraError(error);
@@ -2051,7 +2451,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       return response;
     },
-    async reportVoucherClaim(bodyInput) {
+    async reportVoucherClaim(bodyInput, options?: ClaimReportOptions) {
       const body = requireRecordBody(bodyInput);
       const poolId = readBigIntRef(body, 'poolId');
       const voucherId = readBytes32(body, 'voucherId');
@@ -2080,25 +2480,16 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         voucherId,
       );
       if (allocation === null) throw new ClaimError('VOUCHER_NOT_FOUND', 'voucher not found');
-      const binding = await findBinding(
-        pool,
-        environment,
-        poolId,
-        Buffer.from(allocation.solanaPubkeyHex.slice(2), 'hex'),
-      );
-      if (binding === null) {
-        throw new ClaimError('SOLANA_BINDING_NOT_FOUND', 'voucher has no binding');
-      }
-      if (binding.evmAddress !== account) {
-        throw new ClaimError('SOLANA_BINDING_CONFLICT', 'voucher is bound to another EVM address');
-      }
       const existing = await findVoucherRecord(pool, environment, poolId, voucherId);
       if (existing !== null) {
-        if (existing.txHash.toLowerCase() === txHash.toLowerCase()) {
+        if (
+          existing.evmAddress === account &&
+          existing.txHash.toLowerCase() === txHash.toLowerCase()
+        ) {
           return {
             poolId: poolId.toString(),
             voucherId,
-            account,
+            account: existing.evmAddress,
             chainId,
             status: 'claimed',
             txHash: existing.txHash,
@@ -2111,6 +2502,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           'different txHash conflicts with voucher record',
         );
       }
+      await options?.reserveReport?.();
       const reader = requireReader(voucherChain.chainId);
       let receipt: TxReceipt | null;
       try {
@@ -2120,6 +2512,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       if (receipt === null)
         throw new ClaimError('TX_PENDING', 'transaction receipt is not available');
+      if (receipt.transactionHash.toLowerCase() !== txHash.toLowerCase()) {
+        throw new ClaimError(
+          'TX_VERIFICATION_FAILED',
+          'transaction receipt hash does not match the reported transaction',
+        );
+      }
       let finalizedBlock: bigint;
       try {
         finalizedBlock = await reader.getFinalizedBlock();
@@ -2128,6 +2526,29 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       if (receipt.blockNumber > finalizedBlock) {
         throw new ClaimError('TX_PENDING', 'transaction is not finalized yet');
+      }
+      if (reader.getBlockHash !== undefined) {
+        if (receipt.blockHash === undefined) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'transaction receipt is missing its block hash',
+          );
+        }
+        let canonicalBlockHash: Hex | null;
+        try {
+          canonicalBlockHash = await reader.getBlockHash(receipt.blockNumber);
+        } catch {
+          throw new ClaimError('RPC_UNAVAILABLE', 'failed to verify canonical block hash');
+        }
+        if (
+          canonicalBlockHash === null ||
+          canonicalBlockHash.toLowerCase() !== receipt.blockHash.toLowerCase()
+        ) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'transaction receipt block hash does not match canonical finalized block',
+          );
+        }
       }
       if (receipt.status !== 'success') {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'transaction reverted');
@@ -2150,6 +2571,25 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         if (String(logAccount).toLowerCase() !== account) continue;
         if (String(to).toLowerCase() !== account) continue;
         if (amount !== allocation.amountWei) continue;
+        if (
+          chainLog.transactionHash.toLowerCase() !== txHash.toLowerCase() ||
+          chainLog.blockNumber !== receipt.blockNumber
+        ) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'VoucherClaimed log does not belong to the reported transaction',
+          );
+        }
+        if (
+          receipt.blockHash !== undefined &&
+          (chainLog.blockHash === undefined ||
+            chainLog.blockHash.toLowerCase() !== receipt.blockHash.toLowerCase())
+        ) {
+          throw new ClaimError(
+            'TX_VERIFICATION_FAILED',
+            'VoucherClaimed log block hash does not match the transaction receipt',
+          );
+        }
         matched = true;
         break;
       }
@@ -2275,7 +2715,80 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         }
         try {
           const finalized = await callRpc(chain.chainId, () => reader.getFinalizedBlock());
-          const stored = await readSyncState(pool, environment, chain.chainId);
+          const storedState = await readSyncStateRecord(pool, environment, chain.chainId);
+          if (
+            storedState !== null &&
+            storedState.finalizedBlockHash === null &&
+            reader.getBlockHash !== undefined
+          ) {
+            throw new ClaimError(
+              'CONFIG_MISMATCH',
+              'stored reconcile cursor has no block hash; reset the cursor to replay safely',
+              { chainId: chain.chainId },
+            );
+          }
+          if (
+            storedState !== null &&
+            storedState.finalizedBlockHash !== null &&
+            reader.getBlockHash !== undefined
+          ) {
+            const canonicalStoredHash = await callRpc(chain.chainId, () =>
+              reader.getBlockHash!(storedState.finalizedBlock),
+            );
+            if (
+              canonicalStoredHash === null ||
+              canonicalStoredHash.toLowerCase() !== storedState.finalizedBlockHash.toLowerCase()
+            ) {
+              throw new ClaimError(
+                'CONFIG_MISMATCH',
+                'stored finalized block hash does not match canonical chain',
+                {
+                  chainId: chain.chainId,
+                  blockNumber: storedState.finalizedBlock.toString(),
+                },
+              );
+            }
+          }
+          const blockHashCache = new Map<bigint, Hex | null>();
+          const canonicalBlockHash = async (blockNumber: bigint): Promise<Hex | null> => {
+            if (blockHashCache.has(blockNumber)) return blockHashCache.get(blockNumber) ?? null;
+            const hash = await callRpc(chain.chainId, () => reader.getBlockHash!(blockNumber));
+            blockHashCache.set(blockNumber, hash);
+            return hash;
+          };
+          const verifyLogAnchor = async (
+            logEntry: ChainLog,
+            fromBlock: bigint,
+            toBlock: bigint,
+          ): Promise<void> => {
+            if (logEntry.blockNumber < fromBlock || logEntry.blockNumber > toBlock) {
+              throw new ClaimError(
+                'CONFIG_MISMATCH',
+                'reconciled log block is outside the requested range',
+                { chainId: chain.chainId, txHash: logEntry.transactionHash },
+              );
+            }
+            if (reader.getBlockHash === undefined) return;
+            if (logEntry.blockHash === undefined) {
+              throw new ClaimError(
+                'RPC_UNAVAILABLE',
+                'RPC log response did not include a block hash',
+                { chainId: chain.chainId, txHash: logEntry.transactionHash },
+              );
+            }
+            const canonical = await canonicalBlockHash(logEntry.blockNumber);
+            if (
+              canonical === null ||
+              canonical.toLowerCase() !== logEntry.blockHash.toLowerCase()
+            ) {
+              throw new ClaimError(
+                'CONFIG_MISMATCH',
+                'reconciled log block hash does not match the canonical chain',
+                { chainId: chain.chainId, txHash: logEntry.transactionHash },
+              );
+            }
+          };
+          const stored = storedState === null ? null : storedState.finalizedBlock;
           const start = chain.startBlock;
           if (start === undefined) {
             throw new ClaimError('CONFIG_MISMATCH', 'tracked chain startBlock is required', {
@@ -2295,7 +2808,26 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           let processedTo = finalized;
           let chunks = 0;
           let span = config.logBlockRange ?? 2000n;
+          let previousChunkEnd: bigint | null = null;
+          let previousChunkHash: Hex | null = null;
           while (cursor <= finalized && chunks < MAX_LOG_CHUNKS_PER_ROUND) {
+            if (
+              previousChunkEnd !== null &&
+              previousChunkHash !== null &&
+              reader.getBlockHash !== undefined
+            ) {
+              const currentPreviousHash = await canonicalBlockHash(previousChunkEnd);
+              if (
+                currentPreviousHash === null ||
+                currentPreviousHash.toLowerCase() !== previousChunkHash.toLowerCase()
+              ) {
+                throw new ClaimError(
+                  'CONFIG_MISMATCH',
+                  'finalized chain changed between reconcile chunks',
+                  { chainId: chain.chainId, blockNumber: previousChunkEnd.toString() },
+                );
+              }
+            }
             const {
               merkleLogs,
               voucherLogs,
@@ -2303,7 +2835,24 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               span: usedSpan,
             } = await readChunkLogs(chain, reader, cursor, finalized, voucherPoolId, span);
             span = usedSpan;
+            const claimEvents: Array<{
+              campaignId: bigint;
+              account: EvmAddress;
+              amountWei: bigint;
+              txHash: Hex;
+              blockNumber: bigint;
+            }> = [];
+            const voucherEvents: Array<{
+              poolId: bigint;
+              voucherId: Hex;
+              evmAddress: EvmAddress;
+              solanaPubkey: Uint8Array;
+              amountWei: bigint;
+              txHash: Hex;
+              blockNumber: bigint;
+            }> = [];
             for (const logEntry of merkleLogs) {
+              await verifyLogAnchor(logEntry, cursor, chunkEnd);
               const decoded = decodeMerkleLog(logEntry, chain, config.campaignId);
               if (decoded === null) continue;
               const allocation = await findEligibleAllocation(
@@ -2317,17 +2866,25 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                 allocation.amountWei !== decoded.amountWei ||
                 decoded.to !== decoded.account
               ) {
-                continue;
+                throw new ClaimError(
+                  'CONFIG_MISMATCH',
+                  'reconciled Merkle event disagrees with the active snapshot',
+                  { chainId: chain.chainId, txHash: decoded.txHash },
+                );
               }
               const onChain = await callRpc(chain.chainId, () =>
                 reader.readClaimed(config.campaignId, decoded.account),
               );
-              if (onChain !== decoded.amountWei) continue;
-              await insertClaimRecord(pool, {
-                environment,
+              if (onChain !== decoded.amountWei) {
+                throw new ClaimError(
+                  'CONFIG_MISMATCH',
+                  'reconciled Merkle event disagrees with on-chain claimed state',
+                  { chainId: chain.chainId, txHash: decoded.txHash },
+                );
+              }
+              claimEvents.push({
                 campaignId: config.campaignId,
                 account: decoded.account,
-                chainId: chain.chainId,
                 amountWei: decoded.amountWei,
                 txHash: decoded.txHash,
                 blockNumber: decoded.blockNumber,
@@ -2336,25 +2893,40 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             }
             if (voucherPoolId !== undefined) {
               for (const logEntry of voucherLogs) {
+                await verifyLogAnchor(logEntry, cursor, chunkEnd);
                 const decoded = decodeVoucherLog(logEntry, chain, voucherPoolId);
                 if (decoded === null) continue;
-                if (decoded.account !== decoded.to) continue;
+                if (decoded.account !== decoded.to) {
+                  throw new ClaimError(
+                    'CONFIG_MISMATCH',
+                    'reconciled voucher event has a recipient mismatch',
+                    { chainId: chain.chainId, txHash: decoded.txHash },
+                  );
+                }
                 const allocation = await findSolanaAllocationByVoucherId(
                   pool,
                   environment,
                   voucherPoolId,
                   decoded.voucherId,
                 );
-                if (allocation === null || decoded.amountWei !== allocation.amountWei) continue;
+                if (allocation === null || decoded.amountWei !== allocation.amountWei) {
+                  throw new ClaimError(
+                    'CONFIG_MISMATCH',
+                    'reconciled voucher event disagrees with the active snapshot',
+                    { chainId: chain.chainId, txHash: decoded.txHash },
+                  );
+                }
                 const used = await callRpc(chain.chainId, () =>
                   reader.readUsedVoucher(voucherPoolId, decoded.voucherId),
                 );
-                // A mined VoucherClaimed event whose usedVoucher readback is still
-                // false is a contradictory-chain defense; skip without advancing past
-                // an unrecorded event only after the event proves inconsistent.
-                if (!used) continue;
-                await insertVoucherRecord(pool, {
-                  environment,
+                if (!used) {
+                  throw new ClaimError(
+                    'CONFIG_MISMATCH',
+                    'reconciled voucher event disagrees with on-chain usedVoucher state',
+                    { chainId: chain.chainId, txHash: decoded.txHash },
+                  );
+                }
+                voucherEvents.push({
                   poolId: voucherPoolId,
                   voucherId: decoded.voucherId,
                   evmAddress: decoded.account,
@@ -2366,7 +2938,25 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                 voucherCount += 1;
               }
             }
-            await writeSyncState(pool, environment, chain.chainId, chunkEnd);
+            let chunkEndHash: Hex | null = null;
+            if (reader.getBlockHash !== undefined) {
+              chunkEndHash = await callRpc(chain.chainId, () => reader.getBlockHash!(chunkEnd));
+              if (chunkEndHash === null) {
+                throw new ClaimError('RPC_UNAVAILABLE', 'failed to read finalized block hash', {
+                  chainId: chain.chainId,
+                });
+              }
+            }
+            await applyReconcileChunk(pool, {
+              environment,
+              chainId: chain.chainId,
+              finalizedBlock: chunkEnd,
+              finalizedBlockHash: chunkEndHash,
+              claims: claimEvents,
+              vouchers: voucherEvents,
+            });
+            previousChunkEnd = chunkEnd;
+            previousChunkHash = chunkEndHash;
             processedTo = chunkEnd;
             cursor = chunkEnd + 1n;
             chunks += 1;

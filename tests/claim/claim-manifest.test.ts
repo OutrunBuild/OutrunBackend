@@ -386,6 +386,7 @@ describe('loadValidatedSnapshot', () => {
       [/amountUsd must equal/, (item) => (item.amountUsd = 24)],
       [/claimChain must be ethereum/, (item) => (item.claimChain = 'base')],
       [/requiresEvmBinding must be true/, (item) => (item.requiresEvmBinding = false)],
+      [/claimMode must be voucher/, (item) => (item.claimMode = undefined)],
       [/claimMode must be voucher/, (item) => (item.claimMode = 'direct')],
       [/tier must be a non-empty string/, (item) => (item.tier = '')],
       [/matchedProtocols must be a string array/, (item) => (item.matchedProtocols = [1])],

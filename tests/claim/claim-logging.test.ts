@@ -76,33 +76,49 @@ function fakeReconcilePool(options: { insertError?: Error } = {}): Pool {
     proof: [],
     leaf_hash: `0x${'11'.repeat(32)}`,
   };
+  const query = async (sql: string) => {
+    if (sql.includes('FROM claim_snapshot') && sql.includes('active = true')) {
+      return { rows: [snapshotRow], rowCount: 1 };
+    }
+    if (sql.includes('FROM claim_sync_state')) return { rows: [], rowCount: 0 };
+    if (sql.includes('FROM claim_evm_allocation')) return { rows: [allocationRow], rowCount: 1 };
+    if (sql.includes('INSERT INTO claim_record')) {
+      if (options.insertError !== undefined) throw options.insertError;
+      return {
+        rows: [
+          {
+            environment: 'testnet',
+            campaign_id: '1',
+            account: FIXTURE_EVM_0,
+            chain_id: 11155111,
+            amount_wei: (10n * ETHER).toString(),
+            tx_hash: `0x${'aa'.repeat(32)}`,
+            block_number: '80',
+            claimed_at: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes('INSERT INTO claim_sync_state')) return { rows: [], rowCount: 0 };
+    if (
+      sql === 'BEGIN' ||
+      sql === 'COMMIT' ||
+      sql === 'ROLLBACK' ||
+      sql.includes('pg_advisory_xact_lock')
+    ) {
+      return { rows: [], rowCount: 0 };
+    }
+    throw new Error(`unexpected query: ${sql}`);
+  };
+  const client = {
+    query,
+    release() {},
+  };
   const pool = {
-    async query(sql: string) {
-      if (sql.includes('FROM claim_snapshot') && sql.includes('active = true')) {
-        return { rows: [snapshotRow], rowCount: 1 };
-      }
-      if (sql.includes('FROM claim_sync_state')) return { rows: [], rowCount: 0 };
-      if (sql.includes('FROM claim_evm_allocation')) return { rows: [allocationRow], rowCount: 1 };
-      if (sql.includes('INSERT INTO claim_record')) {
-        if (options.insertError !== undefined) throw options.insertError;
-        return {
-          rows: [
-            {
-              environment: 'testnet',
-              campaign_id: '1',
-              account: FIXTURE_EVM_0,
-              chain_id: 11155111,
-              amount_wei: (10n * ETHER).toString(),
-              tx_hash: `0x${'aa'.repeat(32)}`,
-              block_number: '80',
-              claimed_at: '2026-01-01T00:00:00.000Z',
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      if (sql.includes('INSERT INTO claim_sync_state')) return { rows: [], rowCount: 0 };
-      throw new Error(`unexpected query: ${sql}`);
+    query,
+    async connect() {
+      return client;
     },
   };
   return pool as unknown as Pool;

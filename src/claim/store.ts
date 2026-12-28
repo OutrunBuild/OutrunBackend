@@ -47,12 +47,34 @@ export interface ChainLockRecord {
   lockedAt: string;
 }
 
+export interface ChainLeaseRecord {
+  environment: string;
+  campaignId: bigint;
+  account: EvmAddress;
+  targetChainId: number;
+  nonce: string;
+  deadline: number;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface SyncStateRecord {
+  finalizedBlock: bigint;
+  finalizedBlockHash: Hex | null;
+}
+
 export interface BindingRecord {
   environment: string;
   poolId: bigint;
   solanaPubkeyHex: Hex;
   solanaAddress: string;
   evmAddress: EvmAddress;
+  appDomain: string | null;
+  targetChainId: number | null;
+  nonce: string | null;
+  deadline: number | null;
+  evmSignature: Hex | null;
+  solanaSignature: Hex | null;
   createdAt: string;
 }
 
@@ -173,6 +195,19 @@ export function mapLock(row: Record<string, unknown>): ChainLockRecord {
   };
 }
 
+export function mapLease(row: Record<string, unknown>): ChainLeaseRecord {
+  return {
+    environment: String(row.environment),
+    campaignId: BigInt(String(row.campaign_id)),
+    account: String(row.account).toLowerCase() as EvmAddress,
+    targetChainId: Number(row.target_chain_id),
+    nonce: String(row.nonce).toLowerCase(),
+    deadline: Number(row.deadline),
+    expiresAt: toIso(row.expires_at),
+    createdAt: toIso(row.created_at),
+  };
+}
+
 export function mapBinding(row: Record<string, unknown>): BindingRecord {
   return {
     environment: String(row.environment),
@@ -180,6 +215,22 @@ export function mapBinding(row: Record<string, unknown>): BindingRecord {
     solanaPubkeyHex: toBytesHex(row.solana_pubkey),
     solanaAddress: String(row.base58_address),
     evmAddress: String(row.evm_address).toLowerCase() as EvmAddress,
+    appDomain:
+      row.app_domain === null || row.app_domain === undefined ? null : String(row.app_domain),
+    targetChainId:
+      row.target_chain_id === null || row.target_chain_id === undefined
+        ? null
+        : Number(row.target_chain_id),
+    nonce: row.nonce === null || row.nonce === undefined ? null : String(row.nonce).toLowerCase(),
+    deadline: row.deadline === null || row.deadline === undefined ? null : Number(row.deadline),
+    evmSignature:
+      row.evm_signature === null || row.evm_signature === undefined
+        ? null
+        : (String(row.evm_signature).toLowerCase() as Hex),
+    solanaSignature:
+      row.solana_signature === null || row.solana_signature === undefined
+        ? null
+        : (String(row.solana_signature).toLowerCase() as Hex),
     createdAt: toIso(row.created_at),
   };
 }
@@ -208,6 +259,16 @@ export function mapVoucherRecord(row: Record<string, unknown>): VoucherRecord {
     txHash: String(row.tx_hash).toLowerCase() as Hex,
     blockNumber: BigInt(String(row.block_number)),
     claimedAt: toIso(row.claimed_at),
+  };
+}
+
+export function mapSyncState(row: Record<string, unknown>): SyncStateRecord {
+  return {
+    finalizedBlock: BigInt(String(row.finalized_block)),
+    finalizedBlockHash:
+      row.finalized_block_hash === null
+        ? null
+        : (String(row.finalized_block_hash).toLowerCase() as Hex),
   };
 }
 
@@ -300,6 +361,7 @@ export async function countDependentState(
   const { rows } = await db.query(
     `SELECT
        (SELECT count(*) FROM claim_chain_lock WHERE environment = $1 AND campaign_id = $2::numeric) AS chain_locks,
+       (SELECT count(*) FROM claim_chain_lease WHERE environment = $1 AND campaign_id = $2::numeric AND expires_at > now()) AS chain_leases,
        (SELECT count(*) FROM claim_intent WHERE environment = $1) AS intents,
        (SELECT count(*) FROM claim_authorization WHERE environment = $1) AS authorizations,
        (SELECT count(*) FROM claim_record WHERE environment = $1 AND campaign_id = $2::numeric) AS claims,
@@ -401,9 +463,8 @@ export async function importValidatedSnapshot(
          SET solana_pool_id = $1::numeric, snapshot_utc = $2, manifest_sha256 = $3, review_sha256 = $4,
              merkle_root = $5, evm_leaf_count = $6, evm_total_wei = $7::numeric, solana_count = $8,
              solana_total_wei = $9::numeric, source_dir = $10, allocation_sha256 = $11::jsonb,
-             active = $12, approved_by = $13, approval_ref = $14,
-             approved_at = CASE WHEN $12 THEN now() ELSE NULL END
-         WHERE id = $15
+             active = false, approved_by = NULL, approval_ref = NULL, approved_at = NULL
+         WHERE id = $12
          RETURNING *`,
         [
           snapshot.solanaPoolId.toString(),
@@ -417,18 +478,26 @@ export async function importValidatedSnapshot(
           snapshot.solanaTotalWei.toString(),
           snapshot.sourceDir,
           JSON.stringify(snapshot.summary.allocation_sha256 ?? null),
-          options.activate,
-          options.activate ? (options.approvedBy ?? null) : null,
-          options.activate ? (options.approvalRef ?? null) : null,
           row.id,
         ],
       );
       await insertAllocations(client, environment, snapshot);
+      let active = false;
+      if (options.activate) {
+        const activated = await client.query(
+          `UPDATE claim_snapshot
+           SET active = true, approved_by = $1, approval_ref = $2, approved_at = now()
+           WHERE id = $3
+           RETURNING active`,
+          [options.approvedBy ?? null, options.approvalRef ?? null, row.id],
+        );
+        active = Boolean((activated.rows[0] as { active: boolean }).active);
+      }
       await client.query('COMMIT');
       return {
         snapshotId: row.id,
         created: false,
-        active: Boolean((updated.rows[0] as { active: boolean }).active),
+        active: active || Boolean((updated.rows[0] as { active: boolean }).active),
       };
     }
     if (options.activate) {
@@ -451,7 +520,7 @@ export async function importValidatedSnapshot(
           merkle_root, evm_leaf_count, evm_total_wei, solana_count, solana_total_wei, source_dir,
           allocation_sha256, active, approved_by, approval_ref, approved_at)
        VALUES ($1, $2::numeric, $3::numeric, $4, $5, $6, $7, $8, $9::numeric, $10, $11::numeric,
-               $12, $13::jsonb, $14, $15, $16, CASE WHEN $14 THEN now() ELSE NULL END)
+               $12, $13::jsonb, false, NULL, NULL, NULL)
        RETURNING *`,
       [
         environment,
@@ -467,15 +536,23 @@ export async function importValidatedSnapshot(
         snapshot.solanaTotalWei.toString(),
         snapshot.sourceDir,
         JSON.stringify(snapshot.summary.allocation_sha256 ?? null),
-        options.activate,
-        options.approvedBy ?? null,
-        options.approvalRef ?? null,
       ],
     );
     const snapshotId = Number((inserted.rows[0] as { id: string | number }).id);
     await insertAllocations(client, environment, snapshot);
+    let active = false;
+    if (options.activate) {
+      const activated = await client.query(
+        `UPDATE claim_snapshot
+         SET active = true, approved_by = $1, approval_ref = $2, approved_at = now()
+         WHERE id = $3
+         RETURNING active`,
+        [options.approvedBy ?? null, options.approvalRef ?? null, snapshotId],
+      );
+      active = Boolean((activated.rows[0] as { active: boolean }).active);
+    }
     await client.query('COMMIT');
-    return { snapshotId, created: true, active: options.activate };
+    return { snapshotId, created: true, active };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;
@@ -548,21 +625,6 @@ export async function findActiveSnapshot(
   const { rows } = await db.query(
     `SELECT * FROM claim_snapshot
      WHERE environment = $1 AND campaign_id = $2::numeric AND active = true`,
-    [environment, campaignId.toString()],
-  );
-  if (rows.length === 0) return null;
-  return mapSnapshot(rows[0] as Record<string, unknown>);
-}
-
-export async function lockActiveSnapshot(
-  client: PoolClient,
-  environment: string,
-  campaignId: bigint,
-): Promise<SnapshotRow | null> {
-  const { rows } = await client.query(
-    `SELECT * FROM claim_snapshot
-     WHERE environment = $1 AND campaign_id = $2::numeric AND active = true
-     FOR UPDATE`,
     [environment, campaignId.toString()],
   );
   if (rows.length === 0) return null;
@@ -701,6 +763,85 @@ export async function insertLock(
   return existing;
 }
 
+export async function findActiveChainLease(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+  nowSeconds: number,
+): Promise<ChainLeaseRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_chain_lease
+     WHERE environment = $1
+       AND campaign_id = $2::numeric
+       AND account = $3
+       AND deadline > $4`,
+    [environment, campaignId.toString(), account.toLowerCase(), nowSeconds],
+  );
+  if (rows.length === 0) return null;
+  return mapLease(rows[0] as Record<string, unknown>);
+}
+
+export async function acquireChainLease(
+  client: PoolClient,
+  input: {
+    environment: string;
+    campaignId: bigint;
+    account: EvmAddress;
+    targetChainId: number;
+    nonce: string;
+    deadline: number;
+    nowSeconds: number;
+  },
+): Promise<{ ok: true; lease: ChainLeaseRecord } | { ok: false; existing: ChainLeaseRecord }> {
+  const upserted = await client.query(
+    `INSERT INTO claim_chain_lease
+       (environment, campaign_id, account, target_chain_id, nonce, deadline, expires_at)
+     VALUES ($1, $2::numeric, $3, $4, $5, $6::bigint, to_timestamp($6::double precision))
+     ON CONFLICT (environment, campaign_id, account)
+     DO UPDATE SET target_chain_id = EXCLUDED.target_chain_id,
+                   nonce = EXCLUDED.nonce,
+                   deadline = EXCLUDED.deadline,
+                   expires_at = EXCLUDED.expires_at,
+                   created_at = now()
+     WHERE claim_chain_lease.deadline <= $7::bigint
+     RETURNING *`,
+    [
+      input.environment,
+      input.campaignId.toString(),
+      input.account.toLowerCase(),
+      input.targetChainId,
+      input.nonce.toLowerCase(),
+      input.deadline,
+      input.nowSeconds,
+    ],
+  );
+  if (upserted.rows.length > 0) {
+    return { ok: true, lease: mapLease(upserted.rows[0] as Record<string, unknown>) };
+  }
+  const current = await client.query(
+    `SELECT * FROM claim_chain_lease
+     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3`,
+    [input.environment, input.campaignId.toString(), input.account.toLowerCase()],
+  );
+  if (current.rows.length === 0) throw new Error('chain lease conflict lost its row');
+  return { ok: false, existing: mapLease(current.rows[0] as Record<string, unknown>) };
+}
+
+export async function releaseChainLease(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+  nonce: string,
+): Promise<void> {
+  await db.query(
+    `DELETE FROM claim_chain_lease
+     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3 AND nonce = $4`,
+    [environment, campaignId.toString(), account.toLowerCase(), nonce.toLowerCase()],
+  );
+}
+
 export async function findBinding(
   db: Queryable,
   environment: string,
@@ -718,30 +859,45 @@ export async function findBinding(
 
 export async function insertBinding(
   client: PoolClient,
-  environment: string,
-  poolId: bigint,
-  solanaPubkey: Uint8Array,
-  evmAddress: EvmAddress,
-  base58Address: string,
+  input: {
+    environment: string;
+    poolId: bigint;
+    solanaPubkey: Uint8Array;
+    evmAddress: EvmAddress;
+    base58Address: string;
+    appDomain: string;
+    targetChainId: number;
+    nonce: string;
+    deadline: number;
+    evmSignature: Hex;
+    solanaSignature: Hex;
+  },
 ): Promise<BindingRecord> {
   const inserted = await client.query(
     `INSERT INTO solana_binding
-       (environment, pool_id, solana_pubkey, evm_address, base58_address)
-     VALUES ($1, $2::numeric, $3, $4, $5)
+       (environment, pool_id, solana_pubkey, evm_address, base58_address,
+        app_domain, target_chain_id, nonce, deadline, evm_signature, solana_signature)
+     VALUES ($1, $2::numeric, $3, $4, $5, $6, $7, $8, $9::bigint, $10, $11)
      ON CONFLICT (environment, pool_id, solana_pubkey) DO NOTHING
      RETURNING *`,
     [
-      environment,
-      poolId.toString(),
-      Buffer.from(solanaPubkey),
-      evmAddress.toLowerCase(),
-      base58Address,
+      input.environment,
+      input.poolId.toString(),
+      Buffer.from(input.solanaPubkey),
+      input.evmAddress.toLowerCase(),
+      input.base58Address,
+      input.appDomain,
+      input.targetChainId,
+      input.nonce.toLowerCase(),
+      input.deadline,
+      input.evmSignature.toLowerCase(),
+      input.solanaSignature.toLowerCase(),
     ],
   );
   if (inserted.rows.length > 0) {
     return mapBinding(inserted.rows[0] as Record<string, unknown>);
   }
-  const existing = await findBinding(client, environment, poolId, solanaPubkey);
+  const existing = await findBinding(client, input.environment, input.poolId, input.solanaPubkey);
   if (existing === null) throw new Error('binding insert lost its row');
   return existing;
 }
@@ -828,8 +984,8 @@ export async function findClaimRecord(
   return mapClaimRecord(rows[0] as Record<string, unknown>);
 }
 
-export async function insertClaimRecord(
-  pool: Pool,
+async function insertClaimRecordWith(
+  db: Queryable,
   input: {
     environment: string;
     campaignId: bigint;
@@ -840,7 +996,7 @@ export async function insertClaimRecord(
     blockNumber: bigint;
   },
 ): Promise<{ record: ClaimRecord; created: boolean }> {
-  const inserted = await pool.query(
+  const inserted = await db.query(
     `INSERT INTO claim_record
        (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number)
      VALUES ($1, $2::numeric, $3, $4, $5::numeric, $6, $7)
@@ -859,9 +1015,16 @@ export async function insertClaimRecord(
   if (inserted.rows.length > 0) {
     return { record: mapClaimRecord(inserted.rows[0] as Record<string, unknown>), created: true };
   }
-  const existing = await findClaimRecord(pool, input.environment, input.campaignId, input.account);
+  const existing = await findClaimRecord(db, input.environment, input.campaignId, input.account);
   if (existing === null) throw new Error('claim record insert lost its row');
   return { record: existing, created: false };
+}
+
+export async function insertClaimRecord(
+  pool: Pool,
+  input: Parameters<typeof insertClaimRecordWith>[1],
+): Promise<{ record: ClaimRecord; created: boolean }> {
+  return await insertClaimRecordWith(pool, input);
 }
 
 export async function findVoucherRecord(
@@ -879,8 +1042,8 @@ export async function findVoucherRecord(
   return mapVoucherRecord(rows[0] as Record<string, unknown>);
 }
 
-export async function insertVoucherRecord(
-  pool: Pool,
+async function insertVoucherRecordWith(
+  db: Queryable,
   input: {
     environment: string;
     poolId: bigint;
@@ -892,7 +1055,7 @@ export async function insertVoucherRecord(
     blockNumber: bigint;
   },
 ): Promise<{ record: VoucherRecord; created: boolean }> {
-  const inserted = await pool.query(
+  const inserted = await db.query(
     `INSERT INTO voucher_record
        (environment, pool_id, voucher_id, evm_address, solana_pubkey, amount_wei, tx_hash, block_number)
      VALUES ($1, $2::numeric, $3, $4, $5, $6::numeric, $7, $8)
@@ -912,9 +1075,16 @@ export async function insertVoucherRecord(
   if (inserted.rows.length > 0) {
     return { record: mapVoucherRecord(inserted.rows[0] as Record<string, unknown>), created: true };
   }
-  const existing = await findVoucherRecord(pool, input.environment, input.poolId, input.voucherId);
+  const existing = await findVoucherRecord(db, input.environment, input.poolId, input.voucherId);
   if (existing === null) throw new Error('voucher record insert lost its row');
   return { record: existing, created: false };
+}
+
+export async function insertVoucherRecord(
+  pool: Pool,
+  input: Parameters<typeof insertVoucherRecordWith>[1],
+): Promise<{ record: VoucherRecord; created: boolean }> {
+  return await insertVoucherRecordWith(pool, input);
 }
 
 export async function findIntent(
@@ -1002,7 +1172,7 @@ export async function storeIntentResponse(
   );
 }
 
-export async function recordSignedAuthorization(
+export async function recordSignedAuthorization<T = unknown>(
   pool: Pool,
   input: {
     environment: string;
@@ -1014,12 +1184,40 @@ export async function recordSignedAuthorization(
     signature: Hex;
     action: IntentRecord['action'];
     nonce: string;
+    chainLock?: {
+      campaignId: bigint;
+      targetChainId: number;
+    };
   },
-  responseJson: unknown,
-): Promise<void> {
+  responseJson: T | ((lock: ChainLockRecord | null) => T),
+): Promise<{ lock: ChainLockRecord | null; response: T }> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    let lock: ChainLockRecord | null = null;
+    if (input.chainLock !== undefined) {
+      lock = await insertLock(
+        client,
+        input.environment,
+        input.chainLock.campaignId,
+        input.account,
+        input.chainLock.targetChainId,
+      );
+      if (lock.targetChainId !== input.chainLock.targetChainId) {
+        throw new ClaimError('CHAIN_LOCK_CONFLICT', 'target chain is locked to another chain', {
+          lockedChainId: lock.targetChainId,
+        });
+      }
+      await client.query(
+        `DELETE FROM claim_chain_lease
+         WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3`,
+        [input.environment, input.chainLock.campaignId.toString(), input.account.toLowerCase()],
+      );
+    }
+    const finalResponse =
+      typeof responseJson === 'function'
+        ? (responseJson as (lock: ChainLockRecord | null) => T)(lock)
+        : responseJson;
     await client.query(
       `INSERT INTO claim_authorization
          (environment, mode, chain_id, account, voucher_id, deadline, signature)
@@ -1038,7 +1236,7 @@ export async function recordSignedAuthorization(
       `UPDATE claim_intent SET response_json = $1::jsonb
        WHERE environment = $2 AND action = $3 AND actor = $4 AND nonce = $5`,
       [
-        JSON.stringify(responseJson),
+        JSON.stringify(finalResponse),
         input.environment,
         input.action,
         input.account.toLowerCase(),
@@ -1049,6 +1247,7 @@ export async function recordSignedAuthorization(
       throw new Error('signed authorization intent update lost its row');
     }
     await client.query('COMMIT');
+    return { lock, response: finalResponse };
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;
@@ -1057,17 +1256,48 @@ export async function recordSignedAuthorization(
   }
 }
 
+export async function readSyncStateRecord(
+  db: Queryable,
+  environment: string,
+  chainId: number,
+): Promise<SyncStateRecord | null> {
+  const { rows } = await db.query(
+    'SELECT finalized_block, finalized_block_hash FROM claim_sync_state WHERE environment = $1 AND chain_id = $2',
+    [environment, chainId],
+  );
+  if (rows.length === 0) return null;
+  return mapSyncState(rows[0] as Record<string, unknown>);
+}
+
 export async function readSyncState(
   db: Queryable,
   environment: string,
   chainId: number,
 ): Promise<bigint | null> {
-  const { rows } = await db.query(
-    'SELECT finalized_block FROM claim_sync_state WHERE environment = $1 AND chain_id = $2',
-    [environment, chainId],
+  const record = await readSyncStateRecord(db, environment, chainId);
+  return record === null ? null : record.finalizedBlock;
+}
+
+async function writeSyncStateWith(
+  db: Queryable,
+  environment: string,
+  chainId: number,
+  finalizedBlock: bigint,
+  finalizedBlockHash: Hex | null = null,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO claim_sync_state (environment, chain_id, finalized_block, finalized_block_hash, updated_at)
+     VALUES ($1, $2, $3, $4, now())
+     ON CONFLICT (environment, chain_id)
+     DO UPDATE SET finalized_block_hash = CASE
+                     WHEN EXCLUDED.finalized_block > claim_sync_state.finalized_block THEN EXCLUDED.finalized_block_hash
+                     WHEN EXCLUDED.finalized_block = claim_sync_state.finalized_block AND EXCLUDED.finalized_block_hash IS NOT NULL THEN EXCLUDED.finalized_block_hash
+                     ELSE claim_sync_state.finalized_block_hash
+                   END,
+                   finalized_block = GREATEST(claim_sync_state.finalized_block, EXCLUDED.finalized_block),
+                   updated_at = now()`,
+    [environment, chainId, finalizedBlock.toString(), finalizedBlockHash?.toLowerCase() ?? null],
   );
-  if (rows.length === 0) return null;
-  return BigInt(String((rows[0] as { finalized_block: string }).finalized_block));
 }
 
 export async function writeSyncState(
@@ -1075,13 +1305,125 @@ export async function writeSyncState(
   environment: string,
   chainId: number,
   finalizedBlock: bigint,
+  finalizedBlockHash: Hex | null = null,
 ): Promise<void> {
-  await pool.query(
-    `INSERT INTO claim_sync_state (environment, chain_id, finalized_block, updated_at)
-     VALUES ($1, $2, $3, now())
-     ON CONFLICT (environment, chain_id)
-     DO UPDATE SET finalized_block = GREATEST(claim_sync_state.finalized_block, EXCLUDED.finalized_block),
-                   updated_at = now()`,
-    [environment, chainId, finalizedBlock.toString()],
-  );
+  await writeSyncStateWith(pool, environment, chainId, finalizedBlock, finalizedBlockHash);
+}
+
+export interface ReconcileChunkInput {
+  environment: string;
+  chainId: number;
+  finalizedBlock: bigint;
+  finalizedBlockHash: Hex | null;
+  claims: Array<{
+    campaignId: bigint;
+    account: EvmAddress;
+    amountWei: bigint;
+    txHash: Hex;
+    blockNumber: bigint;
+  }>;
+  vouchers: Array<{
+    poolId: bigint;
+    voucherId: Hex;
+    evmAddress: EvmAddress;
+    solanaPubkey: Uint8Array;
+    amountWei: bigint;
+    txHash: Hex;
+    blockNumber: bigint;
+  }>;
+}
+
+/**
+ * Applies all claim records and the finalized cursor for one chain chunk in a
+ * single transaction. A conflicting or incomplete record aborts the chunk
+ * before the cursor can move past an event that would be unrecoverable.
+ */
+export async function applyReconcileChunk(pool: Pool, input: ReconcileChunkInput): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2::integer)', [
+      `claim-sync:${input.environment}`,
+      input.chainId,
+    ]);
+    const stateResult = await client.query(
+      `SELECT finalized_block, finalized_block_hash
+       FROM claim_sync_state
+       WHERE environment = $1 AND chain_id = $2
+       FOR UPDATE`,
+      [input.environment, input.chainId],
+    );
+    if (stateResult.rows.length > 0) {
+      const current = mapSyncState(stateResult.rows[0] as Record<string, unknown>);
+      if (current.finalizedBlock > input.finalizedBlock) {
+        await client.query('COMMIT');
+        return;
+      }
+      if (
+        current.finalizedBlock === input.finalizedBlock &&
+        current.finalizedBlockHash !== null &&
+        input.finalizedBlockHash !== null &&
+        current.finalizedBlockHash.toLowerCase() !== input.finalizedBlockHash.toLowerCase()
+      ) {
+        throw new ClaimError(
+          'CONFIG_MISMATCH',
+          'claim sync finalized block hash changed during reconcile',
+        );
+      }
+    }
+    for (const claim of input.claims) {
+      const result = await insertClaimRecordWith(client, {
+        environment: input.environment,
+        ...claim,
+        chainId: input.chainId,
+      });
+      if (
+        !result.created &&
+        (result.record.chainId !== input.chainId ||
+          result.record.amountWei !== claim.amountWei ||
+          result.record.txHash.toLowerCase() !== claim.txHash.toLowerCase() ||
+          result.record.blockNumber !== claim.blockNumber)
+      ) {
+        throw new ClaimError(
+          'CONFIG_MISMATCH',
+          'existing claim record disagrees with reconciled chain event',
+          { chainId: input.chainId, txHash: claim.txHash },
+        );
+      }
+    }
+    for (const voucher of input.vouchers) {
+      const result = await insertVoucherRecordWith(client, {
+        environment: input.environment,
+        ...voucher,
+      });
+      if (
+        !result.created &&
+        (result.record.evmAddress.toLowerCase() !== voucher.evmAddress.toLowerCase() ||
+          result.record.solanaPubkeyHex.toLowerCase() !==
+            `0x${Buffer.from(voucher.solanaPubkey).toString('hex')}` ||
+          result.record.amountWei !== voucher.amountWei ||
+          result.record.txHash.toLowerCase() !== voucher.txHash.toLowerCase() ||
+          result.record.blockNumber !== voucher.blockNumber)
+      ) {
+        throw new ClaimError(
+          'CONFIG_MISMATCH',
+          'existing voucher record disagrees with reconciled chain event',
+          { chainId: input.chainId, txHash: voucher.txHash },
+        );
+      }
+    }
+    await writeSyncStateWith(
+      client,
+      input.environment,
+      input.chainId,
+      input.finalizedBlock,
+      input.finalizedBlockHash,
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }

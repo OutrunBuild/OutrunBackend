@@ -195,6 +195,7 @@ describe.skipIf(!databaseUrl)('claim store', () => {
     expect(error).toMatchObject({ code: 'INVALID_REQUEST', status: 409 });
     expect((error as { details: { counts: Record<string, string> } }).details.counts).toEqual({
       chain_locks: '1',
+      chain_leases: '0',
       intents: '1',
       authorizations: '1',
       claims: '1',
@@ -345,6 +346,49 @@ describe.skipIf(!databaseUrl)('claim store', () => {
       importValidatedSnapshot(cleanPool, 'testnet', second.snapshot, { activate: false }),
     ).rejects.toMatchObject({ code: 'INVALID_REQUEST', status: 409 });
     expect(imported.created).toBe(true);
+  });
+
+  it('rejects mutations of active snapshot and allocation rows', async () => {
+    const pool = getPool();
+    const first = productionSnapshot();
+    await importValidatedSnapshot(pool, 'testnet', first.snapshot, {
+      activate: true,
+      approvedBy: 'ops',
+      approvalRef: 'ref',
+    });
+
+    await expect(
+      pool.query(`UPDATE claim_snapshot SET merkle_root = $1`, [`0x${'11'.repeat(32)}`]),
+    ).rejects.toThrow(/active claim snapshots are immutable/);
+    await expect(
+      pool.query(`DELETE FROM claim_snapshot WHERE environment = 'testnet'`),
+    ).rejects.toThrow(/active claim snapshots are immutable/);
+    await expect(pool.query(`UPDATE claim_evm_allocation SET amount_wei = '1'`)).rejects.toThrow(
+      /active claim allocations are immutable/,
+    );
+    await expect(
+      pool.query(`DELETE FROM claim_evm_allocation WHERE environment = 'testnet'`),
+    ).rejects.toThrow(/active claim allocations are immutable/);
+    await expect(
+      pool.query(
+        `INSERT INTO claim_evm_allocation
+           (environment, campaign_id, account, amount_usd, amount_wei, tier, primary_chain, protocols, proof, leaf_hash)
+         VALUES ('testnet', '1', '0x00000000000000000000000000000000000000dd', '1', '1', 'T', 'ethereum', '{}', '{}', '0x00')`,
+      ),
+    ).rejects.toThrow(/active claim allocations are immutable/);
+    await expect(pool.query(`UPDATE claim_solana_allocation SET amount_wei = '1'`)).rejects.toThrow(
+      /active claim allocations are immutable/,
+    );
+    await expect(
+      pool.query(`DELETE FROM claim_solana_allocation WHERE environment = 'testnet'`),
+    ).rejects.toThrow(/active claim allocations are immutable/);
+    await expect(
+      pool.query(
+        `INSERT INTO claim_solana_allocation
+           (environment, pool_id, solana_pubkey, solana_address, voucher_id, amount_usd, amount_wei, tier, protocols)
+         VALUES ('testnet', '1', decode('${'ee'.repeat(32)}', 'hex'), 'extra', '0x${'ee'.repeat(32)}', '1', '1', 'T', '{}')`,
+      ),
+    ).rejects.toThrow(/active claim allocations are immutable/);
   });
 
   it('backfills missing voucher ids idempotently and uses point lookups', async () => {

@@ -33,6 +33,7 @@ export class FakeChainReader implements ChainReader {
   readonly claimed = new Map<string, bigint>();
   readonly usedVouchers = new Set<string>();
   readonly receipts = new Map<string, TxReceipt>();
+  readonly blockHashes = new Map<bigint, Hex>();
   logs: ChainLog[] = [];
   code = new Map<string, boolean>();
   readonly callCounts = new Map<string, number>();
@@ -180,9 +181,37 @@ export class FakeChainReader implements ChainReader {
     return this.finalizedBlock;
   }
 
+  async getBlockHash(blockNumber: bigint): Promise<Hex | null> {
+    await this.enter('getBlockHash', [blockNumber]);
+    if (this.blockHashes.has(blockNumber)) {
+      return this.blockHashes.get(blockNumber) ?? null;
+    }
+    return this.defaultBlockHash(blockNumber);
+  }
+
+  private defaultBlockHash(blockNumber: bigint): Hex {
+    const chainHex = this.chainId.toString(16).padStart(8, '0');
+    const blockHex = blockNumber.toString(16).padStart(56, '0');
+    return `0x${chainHex}${blockHex}` as Hex;
+  }
+
+  setBlockHash(blockNumber: bigint, hash: Hex): void {
+    this.blockHashes.set(blockNumber, hash.toLowerCase() as Hex);
+  }
+
   async getReceipt(txHash: Hex): Promise<TxReceipt | null> {
     await this.enter('getReceipt', [txHash]);
-    return this.receipts.get(txHash.toLowerCase()) ?? null;
+    const receipt = this.receipts.get(txHash.toLowerCase());
+    if (receipt === undefined) return null;
+    const blockHash = receipt.blockHash ?? this.defaultBlockHash(receipt.blockNumber);
+    return {
+      ...receipt,
+      blockHash,
+      logs: receipt.logs.map((log) => ({
+        ...log,
+        blockHash: log.blockHash ?? blockHash,
+      })),
+    };
   }
 
   async getLogs(input: LogsInput): Promise<ChainLog[]> {
@@ -213,7 +242,10 @@ export class FakeChainReader implements ChainReader {
           (wanted === null ||
             (log.topics[0] !== undefined && wanted.includes(log.topics[0].toLowerCase()))),
       )
-      .map((log) => ({ ...log }));
+      .map((log) => ({
+        ...log,
+        blockHash: log.blockHash ?? this.defaultBlockHash(log.blockNumber),
+      }));
   }
 
   setClaimed(campaignId: bigint, account: EvmAddress, amountWei: bigint): void {

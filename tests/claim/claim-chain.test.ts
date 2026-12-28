@@ -335,6 +335,7 @@ describe('createViemChainReader finalized head and receipts', () => {
     expect(mapped).toEqual({
       transactionHash: txHash,
       blockNumber: 90n,
+      blockHash: `0x${'11'.repeat(32)}`,
       status: 'success',
       logs: [
         {
@@ -342,6 +343,7 @@ describe('createViemChainReader finalized head and receipts', () => {
           topics: [`0x${'ab'.repeat(32)}` as Hex],
           data: `0x${'cd'.repeat(4)}` as Hex,
           blockNumber: 90n,
+          blockHash: `0x${'11'.repeat(32)}` as Hex,
           transactionHash: txHash,
           logIndex: 0,
         },
@@ -366,6 +368,7 @@ describe('createViemChainReader finalized head and receipts', () => {
           topics: [`0x${'AB'.repeat(32)}`],
           data: `0x${'CD'.repeat(2)}`,
           blockNumber: '0x5b',
+          blockHash: `0x${'22'.repeat(32)}`,
           transactionHash: `0x${'EF'.repeat(32)}`,
           logIndex: '0x2',
         },
@@ -384,6 +387,7 @@ describe('createViemChainReader finalized head and receipts', () => {
         topics: [`0x${'ab'.repeat(32)}` as Hex],
         data: `0x${'cd'.repeat(2)}` as Hex,
         blockNumber: 91n,
+        blockHash: `0x${'22'.repeat(32)}` as Hex,
         transactionHash: `0x${'ef'.repeat(32)}` as Hex,
         logIndex: 2,
       },

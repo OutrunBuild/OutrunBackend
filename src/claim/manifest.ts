@@ -413,7 +413,7 @@ export function loadValidatedSnapshot(
         `solana_evm_binding[${index}] requiresEvmBinding must be true`,
       );
     }
-    if (item.claimMode !== undefined && item.claimMode !== 'voucher') {
+    if (item.claimMode !== 'voucher') {
       throw new SnapshotValidationError(`solana_evm_binding[${index}] claimMode must be voucher`);
     }
     const tier = requireString(item.tier, `solana_evm_binding[${index}].tier`);

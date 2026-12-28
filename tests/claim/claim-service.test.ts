@@ -1,4 +1,4 @@
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { describe, expect, it, vi } from 'vitest';
@@ -33,6 +33,7 @@ import {
   SOLANA_TOTAL,
   buildChains,
   buildConfig,
+  buildSolanaLookupRequest,
   cleanupDir,
   createHarness,
   createProductionSnapshotDir,
@@ -40,6 +41,7 @@ import {
   fixtureAccount,
   merkleClaimedLog,
   randomNonce,
+  signAccountLookup,
   signBindingMessage,
   signChainIntent,
   signVoucherIntent,
@@ -51,6 +53,24 @@ import {
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const;
+
+async function withMutationGuardsDisabled(
+  pool: Pool,
+  run: (client: PoolClient) => Promise<void>,
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL session_replication_role = replica');
+    await run(client);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 
 function merkleLog(
   account: Hex,
@@ -305,8 +325,8 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         allocation: null,
         lock: null,
         claimed: { status: 'unclaimed', chainId: null, txHash: null },
-        solanaVouchers: [],
       });
+      expect('solanaVouchers' in inactive).toBe(false);
       expect(inactive.snapshotUtc).toBeNull();
 
       await harness.service.seedFixture(FIXTURE_GLOBAL);
@@ -771,9 +791,11 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       );
 
       const voucherSnapshotMismatch = await createHarness(pool);
-      await voucherSnapshotMismatch.pool.query(
-        `UPDATE claim_snapshot SET solana_pool_id = '2' WHERE environment = 'testnet'`,
-      );
+      await withMutationGuardsDisabled(pool, async (client) => {
+        await client.query(
+          `UPDATE claim_snapshot SET solana_pool_id = '2' WHERE environment = 'testnet'`,
+        );
+      });
       expect(await voucherSnapshotMismatch.service.validateStartup()).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -782,12 +804,14 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           }),
         ]),
       );
-      await pool.query(
-        `UPDATE claim_snapshot SET solana_pool_id = '1' WHERE environment = 'testnet'`,
-      );
-      await pool.query(
-        `UPDATE claim_snapshot SET evm_total_wei = '1' WHERE environment = 'testnet'`,
-      );
+      await withMutationGuardsDisabled(pool, async (client) => {
+        await client.query(
+          `UPDATE claim_snapshot SET solana_pool_id = '1' WHERE environment = 'testnet'`,
+        );
+        await client.query(
+          `UPDATE claim_snapshot SET evm_total_wei = '1' WHERE environment = 'testnet'`,
+        );
+      });
       expect(await voucherSnapshotMismatch.service.validateStartup()).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -796,10 +820,12 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           }),
         ]),
       );
-      await pool.query(
-        `UPDATE claim_snapshot SET evm_total_wei = $1 WHERE environment = 'testnet'`,
-        [EVM_TOTAL.toString()],
-      );
+      await withMutationGuardsDisabled(pool, async (client) => {
+        await client.query(
+          `UPDATE claim_snapshot SET evm_total_wei = $1 WHERE environment = 'testnet'`,
+          [EVM_TOTAL.toString()],
+        );
+      });
 
       const missingReaderConfig = buildConfig(
         await harness.evmSigner.getAddress(),
@@ -1125,7 +1151,11 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       const lockRows = await pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM claim_chain_lock',
       );
-      expect(lockRows.rows[0]?.count).toBe('1');
+      expect(lockRows.rows[0]?.count).toBe('0');
+      const leaseRows = await pool.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM claim_chain_lease',
+      );
+      expect(leaseRows.rows[0]?.count).toBe('1');
       const intentRows = await pool.query<{ response_json: unknown }>(
         `SELECT response_json FROM claim_intent WHERE action = 'merkle_authorize'`,
       );
@@ -1333,9 +1363,9 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       const initial = await harness.service.getSolanaAccount(FIXTURE_SOLANA);
       expect(initial).toMatchObject({
         eligible: true,
-        binding: null,
-        voucher: null,
       });
+      expect('bound' in initial).toBe(false);
+      expect('claimChainId' in initial).toBe(false);
       expect(initial.allocation).toMatchObject({ amountUsd: '25' });
 
       for (const invalid of [null, [], 'text']) {
@@ -1499,18 +1529,47 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       });
 
       const solanaState = await harness.service.getSolanaAccount(FIXTURE_SOLANA);
-      expect(solanaState.binding).toMatchObject({
+      expect('bound' in solanaState).toBe(false);
+      expect('claimChainId' in solanaState).toBe(false);
+      expect('binding' in solanaState).toBe(false);
+      expect('voucher' in solanaState).toBe(false);
+      const solanaLookup = await harness.service.lookupSolanaBinding(
+        buildSolanaLookupRequest({
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          solanaAddress: FIXTURE_SOLANA,
+        }),
+      );
+      expect(solanaLookup.binding).toMatchObject({
         evmAddress: FIXTURE_EVM_0,
         claimChainId: 11155111,
       });
-      expect(solanaState.voucher).toEqual({
+      expect(solanaLookup.voucher).toEqual({
         voucherId: bound.binding.voucherId,
         claimChainId: 11155111,
         status: 'unclaimed',
         txHash: null,
       });
       const evmState = await harness.service.getAccount(FIXTURE_EVM_0);
-      expect(evmState.solanaVouchers).toEqual([
+      expect('solanaVouchers' in evmState).toBe(false);
+      const lookupNonce = `0x${'21'.repeat(32)}` as Hex;
+      const lookupDeadline = NOW + 300;
+      const evmVouchers = await harness.service.getAccountVouchers({
+        account: FIXTURE_EVM_0,
+        chainId: 11155111,
+        appDomain: harness.config.appDomain,
+        environment: 'testnet',
+        nonce: lookupNonce,
+        deadline: lookupDeadline,
+        signature: await signAccountLookup(fixtureAccount(0), {
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          chainId: 11155111,
+          nonce: lookupNonce,
+          deadline: lookupDeadline,
+        }),
+      });
+      expect(evmVouchers.solanaVouchers).toEqual([
         {
           solanaAddress: FIXTURE_SOLANA,
           voucherId: bound.binding.voucherId,
@@ -1523,6 +1582,24 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           txHash: null,
         },
       ]);
+      const unsupportedNonce = `0x${'22'.repeat(32)}` as Hex;
+      await expect(
+        harness.service.getAccountVouchers({
+          account: FIXTURE_EVM_0,
+          chainId: 1,
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          nonce: unsupportedNonce,
+          deadline: NOW + 300,
+          signature: await signAccountLookup(fixtureAccount(0), {
+            appDomain: harness.config.appDomain,
+            environment: 'testnet',
+            chainId: 1,
+            nonce: unsupportedNonce,
+            deadline: NOW + 300,
+          }),
+        }),
+      ).rejects.toMatchObject({ code: 'CHAIN_NOT_SUPPORTED', status: 422 });
     });
 
     it('authorizes vouchers with replay, validation and in-transaction checks', async () => {
@@ -1718,8 +1795,8 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       );
       const unboundAuth = await voucherRequestBody(unbound, voucherId);
       await expect(unbound.service.authorizeVoucher(unboundAuth)).rejects.toMatchObject({
-        code: 'SOLANA_BINDING_NOT_FOUND',
-        status: 404,
+        code: 'SOLANA_BINDING_CONFLICT',
+        status: 409,
       });
       await expect(
         unbound.service.reportVoucherClaim({
@@ -1729,16 +1806,15 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           chainId: 11155111,
           txHash: `0x${'aa'.repeat(32)}`,
         }),
-      ).rejects.toMatchObject({ code: 'SOLANA_BINDING_NOT_FOUND', status: 404 });
+      ).rejects.toMatchObject({ code: 'TX_PENDING', status: 202 });
 
       await pool.query(`TRUNCATE ${CLAIM_TABLES.join(', ')}`);
       const inactive = await createHarness(pool, { seed: false });
       expect(await inactive.service.getSolanaAccount(FIXTURE_SOLANA)).toMatchObject({
         eligible: false,
         allocation: null,
-        binding: null,
-        voucher: null,
       });
+      expect('bound' in (await inactive.service.getSolanaAccount(FIXTURE_SOLANA))).toBe(false);
       await expect(
         inactive.service.reportVoucherClaim({
           poolId: '1',
@@ -1750,6 +1826,34 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       ).rejects.toMatchObject({ code: 'SNAPSHOT_NOT_ACTIVE', status: 503 });
     });
 
+    it('rejects voucher authorization when the stored binding proof is invalid', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool);
+      const pubkey = Buffer.from(solanaSigningKey().rawPublic);
+      const voucherId = voucherIdFor(1n, `0x${pubkey.toString('hex')}` as Hex);
+      await pool.query(
+        `INSERT INTO solana_binding
+           (environment, pool_id, solana_pubkey, evm_address, base58_address,
+            app_domain, target_chain_id, nonce, deadline, evm_signature, solana_signature)
+         VALUES ('testnet', '1', $1, $2, $3, $4, 11155111, $5, $6, $7, $8)`,
+        [
+          pubkey,
+          FIXTURE_EVM_0,
+          FIXTURE_SOLANA,
+          harness.config.appDomain,
+          randomNonce(),
+          NOW + 300,
+          `0x${'11'.repeat(65)}`,
+          `0x${'22'.repeat(64)}`,
+        ],
+      );
+      const request = await voucherRequestBody(harness, voucherId);
+      await expect(harness.service.authorizeVoucher(request)).rejects.toMatchObject({
+        code: 'CONFIG_MISMATCH',
+        status: 503,
+      });
+    });
+
     it('reports voucher claims and exposes claimed/unclaimed voucher statuses', async () => {
       const pool = getPool();
       const harness = await createHarness(pool);
@@ -1758,12 +1862,14 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       const secret2 = solanaSigningKeyForSeed(seed2);
       const address2 = encodeBase58(secret2.rawPublic);
       const voucherId2 = voucherIdFor(1n, `0x${secret2.rawPublic.toString('hex')}` as Hex);
-      await pool.query(
-        `INSERT INTO claim_solana_allocation
-           (environment, pool_id, solana_pubkey, solana_address, voucher_id, amount_usd, amount_wei, tier, protocols)
-         VALUES ('testnet', '1', $1, $2, $3, '5', $4, 'T2', '{}')`,
-        [secret2.rawPublic, address2, voucherId2, (5n * ETHER).toString()],
-      );
+      await withMutationGuardsDisabled(pool, async (client) => {
+        await client.query(
+          `INSERT INTO claim_solana_allocation
+             (environment, pool_id, solana_pubkey, solana_address, voucher_id, amount_usd, amount_wei, tier, protocols)
+           VALUES ('testnet', '1', $1, $2, $3, '5', $4, 'T2', '{}')`,
+          [secret2.rawPublic, address2, voucherId2, (5n * ETHER).toString()],
+        );
+      });
       const bind2 = await bindRequestFor(harness, {
         solanaAddress: address2,
         solanaSeedHex: seed2,
@@ -1771,12 +1877,38 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       const bound2 = await harness.service.bindSolana(bind2.body);
       expect(bound2.binding.voucherId).toBe(voucherId2);
 
-      const twoVouchers = await harness.service.getAccount(FIXTURE_EVM_0);
+      const vouchersNonce1 = `0x${'31'.repeat(32)}` as Hex;
+      const twoVouchers = await harness.service.getAccountVouchers({
+        account: FIXTURE_EVM_0,
+        chainId: 11155111,
+        appDomain: harness.config.appDomain,
+        environment: 'testnet',
+        nonce: vouchersNonce1,
+        deadline: NOW + 300,
+        signature: await signAccountLookup(fixtureAccount(0), {
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          chainId: 11155111,
+          nonce: vouchersNonce1,
+          deadline: NOW + 300,
+        }),
+      });
       expect(twoVouchers.solanaVouchers).toHaveLength(2);
       expect(twoVouchers.solanaVouchers.map((item) => item.voucherId).sort()).toEqual(
         [voucherId1, voucherId2].sort(),
       );
-      expect((await harness.service.getSolanaAccount(address2)).voucher).toMatchObject({
+      expect(
+        (
+          await harness.service.lookupSolanaBinding(
+            buildSolanaLookupRequest({
+              appDomain: harness.config.appDomain,
+              environment: 'testnet',
+              solanaAddress: address2,
+              solanaSeedHex: seed2,
+            }),
+          )
+        ).voucher,
+      ).toMatchObject({
         voucherId: voucherId2,
         status: 'unclaimed',
         txHash: null,
@@ -1804,7 +1936,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       ).rejects.toMatchObject({ code: 'VOUCHER_NOT_FOUND', status: 404 });
       await expect(
         harness.service.reportVoucherClaim({ ...baseBody, account: FIXTURE_EVM_1 }),
-      ).rejects.toMatchObject({ code: 'SOLANA_BINDING_CONFLICT', status: 409 });
+      ).rejects.toMatchObject({ code: 'TX_PENDING', status: 202 });
 
       await expect(harness.service.reportVoucherClaim(baseBody)).rejects.toMatchObject({
         code: 'TX_PENDING',
@@ -1834,7 +1966,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         code: 'TX_VERIFICATION_FAILED',
       });
 
-      const baseLog = voucherLog(FIXTURE_EVM_0, amount, txHash, voucherId1);
+      const baseLog = voucherLog(FIXTURE_EVM_0, amount, txHash, voucherId1, 90n);
       const mismatchedLogs: ChainLog[][] = [
         [],
         [{ ...baseLog, address: BASE_DISTRIBUTOR }],
@@ -1899,7 +2031,22 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         harness.service.reportVoucherClaim({ ...baseBody, txHash: `0x${'ee'.repeat(32)}` }),
       ).rejects.toMatchObject({ code: 'VOUCHER_ALREADY_USED', status: 409 });
 
-      const afterClaim = await harness.service.getAccount(FIXTURE_EVM_0);
+      const vouchersNonce2 = `0x${'32'.repeat(32)}` as Hex;
+      const afterClaim = await harness.service.getAccountVouchers({
+        account: FIXTURE_EVM_0,
+        chainId: 11155111,
+        appDomain: harness.config.appDomain,
+        environment: 'testnet',
+        nonce: vouchersNonce2,
+        deadline: NOW + 300,
+        signature: await signAccountLookup(fixtureAccount(0), {
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          chainId: 11155111,
+          nonce: vouchersNonce2,
+          deadline: NOW + 300,
+        }),
+      });
       const byVoucher = new Map(afterClaim.solanaVouchers.map((item) => [item.voucherId, item]));
       expect(byVoucher.get(voucherId1)).toMatchObject({
         status: 'claimed',
@@ -1909,14 +2056,27 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         status: 'unclaimed',
         txHash: null,
       });
-      const solana1 = await harness.service.getSolanaAccount(FIXTURE_SOLANA);
+      const solana1 = await harness.service.lookupSolanaBinding(
+        buildSolanaLookupRequest({
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          solanaAddress: FIXTURE_SOLANA,
+        }),
+      );
       expect(solana1.voucher).toEqual({
         voucherId: voucherId1,
         claimChainId: 11155111,
         status: 'claimed',
         txHash,
       });
-      const solana2 = await harness.service.getSolanaAccount(address2);
+      const solana2 = await harness.service.lookupSolanaBinding(
+        buildSolanaLookupRequest({
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          solanaAddress: address2,
+          solanaSeedHex: seed2,
+        }),
+      );
       expect(solana2.voucher).toMatchObject({
         voucherId: voucherId2,
         status: 'unclaimed',
@@ -1931,7 +2091,13 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       });
       const { body: bindBody } = await bindRequestFor(harness);
       const bound = await harness.service.bindSolana(bindBody);
-      const state = await harness.service.getSolanaAccount(FIXTURE_SOLANA);
+      const state = await harness.service.lookupSolanaBinding(
+        buildSolanaLookupRequest({
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          solanaAddress: FIXTURE_SOLANA,
+        }),
+      );
       expect(state.binding).not.toBeNull();
       expect(state.voucher?.status).toBe('unclaimed');
       const authorization = await voucherRequestBody(harness, bound.binding.voucherId);
@@ -1945,7 +2111,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         transactionHash: txHash,
         blockNumber: 90n,
         status: 'success',
-        logs: [voucherLog(FIXTURE_EVM_0, amount, txHash, bound.binding.voucherId)],
+        logs: [voucherLog(FIXTURE_EVM_0, amount, txHash, bound.binding.voucherId, 90n)],
       });
       harness.chains.ethereum.setUsedVoucher(1n, bound.binding.voucherId, true);
       const reported = await harness.service.reportVoucherClaim({
@@ -1956,7 +2122,22 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         txHash,
       });
       expect(reported.status).toBe('claimed');
-      const account = await harness.service.getAccount(FIXTURE_EVM_0);
+      const vouchersNonce3 = `0x${'33'.repeat(32)}` as Hex;
+      const account = await harness.service.getAccountVouchers({
+        account: FIXTURE_EVM_0,
+        chainId: 11155111,
+        appDomain: harness.config.appDomain,
+        environment: 'testnet',
+        nonce: vouchersNonce3,
+        deadline: NOW + 300,
+        signature: await signAccountLookup(fixtureAccount(0), {
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          chainId: 11155111,
+          nonce: vouchersNonce3,
+          deadline: NOW + 300,
+        }),
+      });
       expect(account.solanaVouchers[0]).toMatchObject({ status: 'claimed', txHash });
     });
 
@@ -2238,21 +2419,21 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           bodies.map((body) => postClaim(baseUrl, '/v1/airdrop/merkle/authorizations', body)),
         );
         const statuses = responses.map((response) => response.status).sort((a, b) => a - b);
-        expect(statuses).toEqual([200, 200, 429, 429, 429, 429, 429]);
+        expect(statuses).toEqual([200, 409, 429, 429, 429, 429, 429]);
         for (const response of responses.filter((res) => res.status === 429)) {
           expect(response.headers.get('retry-after')).toBeTruthy();
         }
       });
-      expect(signCalls - signBaseline).toBe(TEST_RATE_LIMIT.perAddressMax);
-      expect(connectCalls - connectBaseline).toBe(TEST_RATE_LIMIT.perAddressMax * 2);
+      expect(signCalls - signBaseline).toBe(1);
+      expect(connectCalls - connectBaseline).toBe(3);
       const intents = await pool.query<{ count: string }>(
         `SELECT count(*)::text AS count FROM claim_intent WHERE action = 'merkle_authorize'`,
       );
-      expect(intents.rows[0]?.count).toBe(String(TEST_RATE_LIMIT.perAddressMax));
+      expect(intents.rows[0]?.count).toBe('1');
       const auths = await pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM claim_authorization',
       );
-      expect(auths.rows[0]?.count).toBe(String(TEST_RATE_LIMIT.perAddressMax));
+      expect(auths.rows[0]?.count).toBe('1');
     });
   });
 
@@ -2329,14 +2510,35 @@ describe.skipIf(!databaseUrl)('claim service', () => {
          VALUES ('testnet', '1', $1, $2, $3)`,
         [Buffer.from(solanaSigningKey().rawPublic), FIXTURE_EVM_0, FIXTURE_SOLANA],
       );
-      const solanaState = await harness.service.getSolanaAccount(FIXTURE_SOLANA);
+      const solanaState = await harness.service.lookupSolanaBinding(
+        buildSolanaLookupRequest({
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          solanaAddress: FIXTURE_SOLANA,
+        }),
+      );
       expect(solanaState.voucher).toEqual({
         voucherId,
         claimChainId: 11155111,
         status: 'claimed',
         txHash: voucherTx,
       });
-      const accountState = await harness.service.getAccount(FIXTURE_EVM_0);
+      const vouchersNonce4 = `0x${'34'.repeat(32)}` as Hex;
+      const accountState = await harness.service.getAccountVouchers({
+        account: FIXTURE_EVM_0,
+        chainId: 11155111,
+        appDomain: harness.config.appDomain,
+        environment: 'testnet',
+        nonce: vouchersNonce4,
+        deadline: NOW + 300,
+        signature: await signAccountLookup(fixtureAccount(0), {
+          appDomain: harness.config.appDomain,
+          environment: 'testnet',
+          chainId: 11155111,
+          nonce: vouchersNonce4,
+          deadline: NOW + 300,
+        }),
+      });
       expect(accountState.solanaVouchers).toEqual([
         expect.objectContaining({ voucherId, status: 'claimed', txHash: voucherTx }),
       ]);
@@ -2368,13 +2570,9 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       expect(sync3.rows[0]?.finalized_block).toBe('120');
     });
 
-    it('skips malformed or unverified logs and does not record them', async () => {
+    it('ignores logs that do not decode as current campaign events', async () => {
       const pool = getPool();
       const harness = await createHarness(pool, { chainOverrides: simpleChains });
-      const voucherId = voucherIdFor(
-        1n,
-        `0x${solanaSigningKey().rawPublic.toString('hex')}` as Hex,
-      );
       harness.chains.ethereum.finalizedBlock = 100n;
       const tx = `0x${'12'.repeat(32)}` as Hex;
       const valid = merkleLog(FIXTURE_EVM_0, 10n * ETHER, tx, 80n);
@@ -2385,33 +2583,27 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       harness.chains.ethereum.addLog(
         merkleLog(FIXTURE_EVM_0, 10n * ETHER, tx, 81n, { credit: BASE_CREDIT }),
       );
-      harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_0, 11n * ETHER, tx, 82n));
-      harness.chains.ethereum.addLog(
-        merkleLog(FIXTURE_EVM_0, 10n * ETHER, tx, 83n, { to: FIXTURE_EVM_1 }),
+      const voucherLogBase = voucherLog(
+        FIXTURE_EVM_0,
+        25n * ETHER,
+        tx,
+        `0x${'77'.repeat(32)}`,
+        90n,
       );
-      harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_1, 50n * ETHER, tx, 84n));
-      harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_2, 100n * ETHER, tx, 85n));
-      harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_2, 101n * ETHER);
-
-      const voucherLogBase = voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 90n);
       harness.chains.ethereum.addLog({
         ...voucherLogBase,
         topics: [voucherLogBase.topics[0]!],
       });
       harness.chains.ethereum.addLog(
-        voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 91n, { poolId: 2n }),
+        voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, `0x${'77'.repeat(32)}`, 91n, {
+          poolId: 2n,
+        }),
       );
       harness.chains.ethereum.addLog(
-        voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, `0x${'77'.repeat(32)}`, 92n),
+        voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, `0x${'77'.repeat(32)}`, 92n, {
+          credit: BASE_CREDIT,
+        }),
       );
-      harness.chains.ethereum.addLog(voucherLog(FIXTURE_EVM_0, 26n * ETHER, tx, voucherId, 93n));
-      harness.chains.ethereum.addLog(
-        voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 94n, { to: FIXTURE_EVM_1 }),
-      );
-      harness.chains.ethereum.addLog(
-        voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 95n, { credit: BASE_CREDIT }),
-      );
-      harness.chains.ethereum.addLog(voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 96n));
 
       const result = await harness.service.reconcile();
       expect(result.chains[0]).toMatchObject({
@@ -2425,6 +2617,124 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         'SELECT finalized_block FROM claim_sync_state WHERE chain_id = 11155111',
       );
       expect(sync.rows[0]?.finalized_block).toBe('100');
+    });
+
+    it('fails closed without advancing the cursor on inconsistent relevant events', async () => {
+      const pool = getPool();
+      const voucherId = voucherIdFor(
+        1n,
+        `0x${solanaSigningKey().rawPublic.toString('hex')}` as Hex,
+      );
+      const unknownVoucherId = `0x${'77'.repeat(32)}` as Hex;
+      const tx = `0x${'12'.repeat(32)}` as Hex;
+      const cases: Array<[string, (harness: Harness) => void]> = [
+        [
+          'missing merkle allocation',
+          (harness) => {
+            harness.chains.ethereum.addLog(merkleLog(ZERO_ADDRESS, 10n * ETHER, tx, 80n));
+          },
+        ],
+        [
+          'merkle amount mismatch',
+          (harness) => {
+            harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_0, 11n * ETHER, tx, 80n));
+          },
+        ],
+        [
+          'merkle recipient mismatch',
+          (harness) => {
+            harness.chains.ethereum.addLog(
+              merkleLog(FIXTURE_EVM_0, 10n * ETHER, tx, 80n, { to: FIXTURE_EVM_1 }),
+            );
+          },
+        ],
+        [
+          'claimed readback mismatch',
+          (harness) => {
+            harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_2, 100n * ETHER, tx, 80n));
+            harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_2, 101n * ETHER);
+          },
+        ],
+        [
+          'missing voucher allocation',
+          (harness) => {
+            harness.chains.ethereum.addLog(
+              voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, unknownVoucherId, 81n),
+            );
+            harness.chains.ethereum.setUsedVoucher(1n, unknownVoucherId, true);
+          },
+        ],
+        [
+          'voucher amount mismatch',
+          (harness) => {
+            harness.chains.ethereum.addLog(
+              voucherLog(FIXTURE_EVM_0, 26n * ETHER, tx, voucherId, 81n),
+            );
+            harness.chains.ethereum.setUsedVoucher(1n, voucherId, true);
+          },
+        ],
+        [
+          'voucher recipient mismatch',
+          (harness) => {
+            harness.chains.ethereum.addLog(
+              voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 81n, {
+                to: FIXTURE_EVM_1,
+              }),
+            );
+            harness.chains.ethereum.setUsedVoucher(1n, voucherId, true);
+          },
+        ],
+        [
+          'usedVoucher readback mismatch',
+          (harness) => {
+            harness.chains.ethereum.addLog(
+              voucherLog(FIXTURE_EVM_0, 25n * ETHER, tx, voucherId, 81n),
+            );
+          },
+        ],
+      ];
+
+      for (const [name, arrange] of cases) {
+        await pool.query(`TRUNCATE ${CLAIM_TABLES.join(', ')}`);
+        const harness = await createHarness(pool, { chainOverrides: simpleChains });
+        harness.chains.ethereum.finalizedBlock = 100n;
+        arrange(harness);
+
+        await expect(harness.service.reconcile(), name).rejects.toMatchObject({
+          code: 'CONFIG_MISMATCH',
+        });
+        expect((await pool.query('SELECT * FROM claim_record')).rows, name).toHaveLength(0);
+        expect((await pool.query('SELECT * FROM voucher_record')).rows, name).toHaveLength(0);
+        expect((await pool.query('SELECT * FROM claim_sync_state')).rows, name).toHaveLength(0);
+      }
+    });
+
+    it('rolls back earlier writes when a later record conflicts in the chunk transaction', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool, { chainOverrides: simpleChains });
+      const existingTx = `0x${'aa'.repeat(32)}` as Hex;
+      const firstTx = `0x${'bb'.repeat(32)}` as Hex;
+      const secondTx = `0x${'cc'.repeat(32)}` as Hex;
+      await pool.query(
+        `INSERT INTO claim_record
+           (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number)
+         VALUES ('testnet', 1, $1, 11155111, $2, $3, 70)`,
+        [FIXTURE_EVM_1, (50n * ETHER).toString(), existingTx],
+      );
+      harness.chains.ethereum.finalizedBlock = 100n;
+      harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_0, 10n * ETHER, firstTx, 80n));
+      harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_1, 50n * ETHER, secondTx, 81n));
+      harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_0, 10n * ETHER);
+      harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_1, 50n * ETHER);
+
+      await expect(harness.service.reconcile()).rejects.toMatchObject({
+        code: 'CONFIG_MISMATCH',
+      });
+      const claims = await pool.query<{ account: string }>(
+        'SELECT account FROM claim_record ORDER BY account',
+      );
+      expect(claims.rows).toEqual([{ account: FIXTURE_EVM_1 }]);
+      expect((await pool.query('SELECT * FROM claim_sync_state')).rows).toHaveLength(0);
     });
 
     it('requires a startBlock, halves log spans on range limits and rejects pruned history', async () => {
@@ -2573,7 +2883,13 @@ describe.skipIf(!databaseUrl)('claim service', () => {
          VALUES ('testnet', '1', $1, $2, $3)`,
         [Buffer.from(solanaSigningKey().rawPublic), FIXTURE_EVM_0, FIXTURE_SOLANA],
       );
-      const state = await noVoucher.service.getSolanaAccount(FIXTURE_SOLANA);
+      const state = await noVoucher.service.lookupSolanaBinding(
+        buildSolanaLookupRequest({
+          appDomain: noVoucher.config.appDomain,
+          environment: 'testnet',
+          solanaAddress: FIXTURE_SOLANA,
+        }),
+      );
       expect(state.binding).toBeNull();
       expect(state.voucher).toBeNull();
     });
@@ -2631,12 +2947,8 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       const nonInfraService = makeService(async () => {
         throw new Error('unexpected connection failure');
       });
-      const voucherId = voucherIdFor(
-        1n,
-        `0x${solanaSigningKey().rawPublic.toString('hex')}` as Hex,
-      );
-      const voucher = await voucherRequestBody(harness, voucherId);
-      await expect(nonInfraService.authorizeVoucher(voucher)).rejects.toThrow(
+      const merkleForFailure = await merkleRequestBody(harness);
+      await expect(nonInfraService.authorizeMerkle(merkleForFailure)).rejects.toThrow(
         'unexpected connection failure',
       );
 
@@ -2697,7 +3009,11 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       const lock = await pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM claim_chain_lock',
       );
-      expect(lock.rows[0]?.count).toBe('1');
+      expect(lock.rows[0]?.count).toBe('0');
+      const lease = await pool.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM claim_chain_lease',
+      );
+      expect(lease.rows[0]?.count).toBe('1');
       const intent = await pool.query<{ response_json: unknown }>(
         `SELECT response_json FROM claim_intent WHERE action = 'merkle_authorize'`,
       );

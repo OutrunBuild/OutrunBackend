@@ -238,7 +238,7 @@ Required:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DATABASE_URL` | none | Postgres connection string. `.env.example` leaves it empty; fill it with the host connection string (for the compose Postgres, `postgres://outrun:outrun@localhost:5433/outrun`). The compose worker overrides it to `postgres://outrun:outrun@postgres:5432/outrun`. |
+| `DATABASE_URL` | none | Postgres connection string. `.env.example` leaves it empty; fill it with the host connection string (for the compose Postgres, `postgres://outrun:<POSTGRES_PASSWORD>@localhost:5433/outrun`). The compose worker builds `postgres://<POSTGRES_USER>:<POSTGRES_PASSWORD>@postgres:5432/<POSTGRES_DB>` from the required Postgres env values. |
 | `RECOMPUTE_TOKEN` | none | shared secret for `POST /recompute`; compared in constant time and never logged. |
 | `SUBGRAPH_URL_<chainId>` | none | subgraph endpoint per configured chain (`SUBGRAPH_URL_421614`, `SUBGRAPH_URL_84532`, `SUBGRAPH_URL_11155111`). The ENV value wins over the entry's `subgraphUrl`; a chain with neither is a `ConfigError`. |
 
@@ -327,7 +327,7 @@ Production runs two containers on one host:
 
 | Service | Image / build | Notes |
 | --- | --- | --- |
-| `postgres` | `postgres:16-alpine` | volume `pgdata`, healthcheck `pg_isready -U outrun -d outrun`, host `5433:5432`, `restart: unless-stopped`, json-file logs 10 MB × 3. Credentials `outrun/outrun`, database `outrun`. |
+| `postgres` | `postgres:16-alpine` | volume `pgdata`, healthcheck `pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB`, host `127.0.0.1:${POSTGRES_PORT:-5433}:5432`, `restart: unless-stopped`, json-file logs 10 MB × 3. Credentials and database come from required `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` values; no password is hardcoded in compose. |
 | `worker` | built from `Dockerfile` (`node:26-bookworm-slim`, pnpm 12.28, production deps) | only in `compose.prod.yml`; `depends_on` postgres healthy, `restart: on-failure:5`, `env_file: .env`, healthcheck `node src/health.ts --live`, json-file logs 50 MB × 10. |
 
 Compose creates one default bridge network for the project. Inside it the
@@ -530,13 +530,19 @@ tracked in `docs/validation-plan.md`.
 `src/claim-api.ts` is a separate loopback Claim API process (`127.0.0.1:4177`,
 bearer token from `CLAIM_API_TOKEN`, no browser CORS) serving `/v1/airdrop/*`.
 Its tables (`claim_snapshot`, `claim_evm_allocation`,
-`claim_solana_allocation`, `claim_chain_lock`, `claim_intent`,
-`claim_authorization`, `claim_record`, `solana_binding`, `voucher_record`,
-`claim_sync_state`) live in migration `020_claim_api.sql`; migration
+`claim_solana_allocation`, `claim_chain_lock`, `claim_chain_lease`,
+`claim_intent`, `claim_authorization`, `claim_record`, `solana_binding`,
+`voucher_record`, `claim_sync_state`) live in migration `020_claim_api.sql`;
+migration
 `021_claim_voucher_id.sql` adds the nullable `voucher_id` unique key on Solana
-allocations and `022_claim_query_indexes.sql` adds
-`solana_binding(environment, evm_address)`. They never share the metrics write
-locks. The process backfills missing `voucher_id` values before listening and
+allocations, `022_claim_query_indexes.sql` adds
+`solana_binding(environment, evm_address)`, `023_claim_hardening.sql` adds
+`claim_chain_lease` and `claim_sync_state.finalized_block_hash`.
+`024_claim_binding_proof_and_snapshot_guards.sql` persists the Solana
+binding signatures, makes active snapshots and allocation rows immutable, and
+drops legacy null-hash reconcile cursors so replay starts from `startBlock`.
+They never share the metrics write locks. The process backfills missing
+`voucher_id` values before listening and
 refuses to start while any row remains NULL.
 
 - Testnet runtime exposes only the enabled Season 1 claim chains `11155111`
@@ -559,8 +565,17 @@ refuses to start while any row remains NULL.
   events are recorded. The finalized head is the lower of the chain's
   `finalized` block tag and `latest - CLAIM_FINALITY_CONFIRMATIONS` (floored at
   zero), so the confirmation setting can add safety depth but cannot advance
-  past chain finality. Receipts above the finalized head return `TX_PENDING`
-  with HTTP 202.
+  past chain finality. `reportMerkleClaim` and `reportVoucherClaim` verify that
+  the receipt `blockHash` matches the canonical finalized chain block hash
+  before writing irreversible records; receipts above the finalized head return
+  `TX_PENDING` with HTTP 202. Reconciliation persists `finalized_block_hash`
+  alongside `finalized_block` and verifies stored cursor hash continuity on
+  every round, failing closed with `CONFIG_MISMATCH` without advancing the
+  cursor if a mismatch occurs. Reconcile also verifies each fetched log's block
+  hash against the canonical chain, rejects logs outside the requested block
+  range, and re-checks the previous chunk hash before advancing. A stored cursor
+  with a NULL hash fails closed; migration `024` deletes legacy NULL-hash
+  cursors so the next run replays from `startBlock`.
 - Snapshot imports validate the `claim_manifest.json` file hashes, rebuild the
   EVM Merkle root from double-hash leaves, verify every proof, validate Solana
   addresses/base58 and totals, and reject `simulation=true` or missing/mismatched
@@ -571,13 +586,34 @@ refuses to start while any row remains NULL.
   replaces an inactive snapshot row in place only while all claim state tables
   are empty; an active snapshot or same-directory content change conflicts.
   Re-activating an active snapshot is idempotent and never overwrites its
-  approval fields.
-- `merkle_authorize`, `solana_bind`, and `voucher_authorize` lock the active
-  `claim_snapshot` row (`active = true`), persist intent/lock/binding state in a
-  transaction with bounded statement/lock timeouts, commit and release before
-  calling a signer, and record the signed authorization plus stored intent
-  response atomically. Activation locks the same row and refuses while any
-  lock, binding, intent, authorization, or claim record exists.
+  approval fields. Database triggers reject updates/deletes on active snapshots
+  and inserts/updates/deletes on their allocation rows; only the one-time
+  `voucher_id` backfill on a legacy NULL row is permitted.
+- `merkle_authorize` uses a two-phase chain lease (`claim_chain_lease`) before
+  calling the signer so permanent `claim_chain_lock` is never written before a
+  valid signature is issued. Definitive signer rejections release the lease
+  immediately so the user can select another chain; uncertain transport
+  timeouts retain the lease until `deadline` (at most 15 minutes) to prevent
+  cross-chain double-signing. On signing success, `claim_chain_lock`,
+  `claim_authorization`, and `claim_intent.response_json` commit atomically in
+  one transaction and clear the lease. Lease acquisition is a conditional
+  upsert: an active lease is never overwritten, even by the same chain and
+  nonce, so concurrent requests cannot both obtain signatures. Authorization requests
+  never hold a database transaction across chain RPC reads; they perform
+  preflight reads and RPC validation first, then use a short transaction for
+  lease and intent writes. Activation is idempotent for an active snapshot and
+  refuses while any lock, active lease, binding, intent, authorization, or
+  claim record exists.
+- Public `GET /v1/airdrop/accounts/:evm` and `GET /v1/airdrop/solana/:solana`
+  return only public eligibility/allocation and claim state. They never return
+  `bound`, binding addresses, vouchers, or voucher/address mappings. All Solana
+  binding relationships and bound voucher details require wallet-signed private
+  queries:
+  `POST /v1/airdrop/accounts/vouchers` (EIP-712 `AirdropAccountLookup`, max
+  10-minute deadline) and `POST /v1/airdrop/solana/lookup` (Phantom Ed25519
+  `OutrunAirdropLookup`, max 10-minute deadline). The lookup nonce is consumed
+  atomically with the subject rate-limit buckets for the remaining deadline
+  window, so a signed lookup cannot be replayed.
 - Claim API and Signer Service use separate configuration and trust boundaries.
   `loadClaimConfig` requires the Claim API credentials, validates rate-limit
   settings, and requires `CLAIM_SIGNER_PROVIDER=signer-service` in production.
@@ -589,14 +625,30 @@ refuses to start while any row remains NULL.
 - The API sends structured Merkle or Voucher requests to the private Signer
   Service (`/v1/identities`, `/v1/sign`) through `createRemoteClaimSigner`.
   Remote callers cannot submit an arbitrary digest. Signer Service authenticates
-  the caller, verifies the domain, environment, deadline, and user EIP-712
+  the caller via native TLS 1.3 mTLS (`SIGNER_SERVICE_TLS_*`, optional client
+  certificate CN allowlist in non-production, required in production) plus
+  Bearer token.
+  The `*_ALLOW_HTTP_SIDECAR` switches are local-test-only, loopback-restricted,
+  and rejected in production. Plaintext HTTP is only accepted on loopback;
+  non-loopback Signer Service and Claim API signer URLs must use HTTPS, and
+  production Claim API must bind loopback behind a TLS reverse proxy. The
+  service also verifies the domain, environment,
+  deadline, and user EIP-712
   signature, then independently re-reads the active snapshot, eligibility,
-  permanent chain lock, Solana binding, existing claim/voucher record, on-chain
-  campaign or VoucherPool configuration, pause state, time window, caps,
-  `claimed`, and `usedVoucher` before signing. It is fail-closed, limits request
-  bodies to 64 KiB, defaults to `127.0.0.1:4180`, and uses a database pool of
-  at most 2 connections. Safe request and signing audit metadata is logged
-  without request bodies, tokens, or signatures.
+  permanent chain lock or matching unexpired `claim_chain_lease`, Solana
+  binding, existing claim/voucher record, on-chain campaign or VoucherPool
+  configuration, pause state, time window, caps, `claimed`, and `usedVoucher`
+  before signing. Voucher signing recomputes and verifies the stored EVM and
+  Ed25519 binding proof, so a forged or modified `solana_binding` row is
+  rejected even if the Claim API database write path is compromised.
+  `scripts/signer-readonly-role.sql` defines the least-privilege read-only
+  PostgreSQL role limited to `SELECT` on the 8 claim tables and creates it
+  NOLOGIN until an operator sets a secret-manager password. Request
+  correlation propagates `x-request-id` end to end from Claim API to Signer
+  Service, and structured audit logs record `requestId`, `action`, `actor`,
+  `chainId`, `txHash`, `rateLimitResult`, `clientIp`/`clientCn`, `status`, and
+  `errorCode` without logging request bodies, tokens, private keys, or
+  signatures.
 - The active signer is a local viem key only for non-production testnet. In
   production Signer Service uses two distinct `ECC_SECG_P256K1` AWS KMS keys
   (`CLAIM_EVM_KMS_KEY_ARN` and `CLAIM_VOUCHER_KMS_KEY_ARN`) through an injected
@@ -606,14 +658,28 @@ refuses to start while any row remains NULL.
   when a signer, RPC, or config prerequisite is unavailable; all signing
   endpoints fail closed with `503` (`SIGNER_UNAVAILABLE`, `RPC_UNAVAILABLE`, or
   `CONFIG_MISMATCH`) until startup validation succeeds.
-- `GET` routes consume only the global rate-limit bucket; `POST` subject buckets
-  are checked before service work and charged atomically only after the request
-  passes pre-verification (invalid requests, signatures, expired intents,
-  unavailable signers, and unsupported targets do not consume a victim's
-  bucket). `GET /accounts` and `GET /solana` do not key buckets by arbitrary
-  addresses. All authenticated routes share `CLAIM_RATE_WINDOW_MS`,
-  `CLAIM_RATE_GLOBAL_MAX`, `CLAIM_RATE_ADDRESS_MAX`, and
-  `CLAIM_RATE_SOLANA_MAX`.
+- `GET` routes consume `global:read`; `POST` routes (signing, private lookups,
+  and report submissions) consume the separate `global:write` bucket, so public
+  read traffic cannot starve signing.
+  Unauthenticated requests are bounded before the token check by an in-memory
+  pre-authentication bucket (`120` global and `30` per client address per
+  window), and repeated pre-authentication rejections suppress request info
+  logs.
+  Subject buckets are charged atomically only after signature verification
+  (invalid requests, signatures, expired intents, unavailable signers, and
+  unsupported targets do not consume a victim's bucket), with no preflight
+  oracle for unverified accounts. Unsigned `report*Claim` routes do not charge
+  victim account buckets; they reserve an atomic per-`(chainId, account,
+  txHash)` cooldown (`CLAIM_RATE_REPORT_COOLDOWN_MS`, default 10 seconds) before
+  any receipt RPC work, so concurrent retries and ignored `targetChainId`
+  fields cannot bypass it. `GET /accounts` and `GET /solana`
+  do not key buckets by arbitrary addresses and support an optional short-TTL
+  read cache (`CLAIM_ACCOUNT_CACHE_MS`) invalidated on writes; `getConfig` uses
+  the short `CLAIM_STARTUP_CACHE_MS` cache. All routes
+  support either in-memory or shared Upstash Redis REST rate limiting
+  (`CLAIM_RATE_LIMIT_REDIS_REST_URL` / `CLAIM_RATE_LIMIT_REDIS_REST_TOKEN`),
+  failing closed with HTTP `503` on write/sign/private-query routes when Redis
+  is unavailable. Production Redis REST and chain RPC URLs must use HTTPS.
 - Reconciliation is a separate process, not part of the Claim API server.
   `pnpm claim-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
   tracked chains from the persisted cursor/finalized cursor and writes

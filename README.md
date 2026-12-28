@@ -46,17 +46,19 @@ type stripping runs the `.ts` sources directly. Every runtime script loads
 overrides and is git-ignored.
 
 ```bash
-# 1. Postgres 16 on host port 5433 (skip if you already run one; set DATABASE_URL)
+# 1. Configure local values (including a unique POSTGRES_PASSWORD)
+cp .env.example .env
+
+# 2. Postgres 16 on 127.0.0.1:5433 (skip if you already run one; set DATABASE_URL)
 docker compose up -d --wait
 
-# 2. Install dependencies
+# 3. Install dependencies
 pnpm install
 
-# 3. Configure
-cp .env.example .env        # fill DATABASE_URL, SUBGRAPH_URL_* and RECOMPUTE_TOKEN
+# 4. Finish .env with DATABASE_URL, SUBGRAPH_URL_* and RECOMPUTE_TOKEN
 # optional: .env.local overrides .env for this machine (git-ignored)
 
-# 4. Migrate + run
+# 5. Migrate + run
 pnpm migrate
 pnpm dev                    # node --watch src/worker.ts
 ```

@@ -298,6 +298,7 @@ describe('loadClaimConfig', () => {
       globalMax: 600,
       perAddressMax: 30,
       perSolanaMax: 30,
+      reportCooldownMs: 10_000,
     });
 
     const overridden = loadClaimConfig({
@@ -342,6 +343,7 @@ describe('loadClaimConfig', () => {
       globalMax: 10,
       perAddressMax: 2,
       perSolanaMax: 3,
+      reportCooldownMs: 10_000,
     });
     expect(overridden.chains[0]?.enabled).toBe(false);
     expect(overridden.chains[0]?.tracked).toBe(true);
@@ -666,6 +668,9 @@ describe('loadClaimConfig', () => {
     expect(config.signerServiceUrl).toBe('http://127.0.0.1:4180');
     expect(config.signerServiceToken).toBe('s'.repeat(40));
     expect(config.signerServiceTimeoutMs).toBe(2500);
+    expect(() =>
+      loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: 'http://signer.internal:4180' }),
+    ).toThrow(/https unless it targets loopback/);
 
     expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: undefined })).toThrow(
       /CLAIM_SIGNER_SERVICE_URL/,
@@ -700,6 +705,12 @@ describe('loadClaimConfig', () => {
         SIGNER_SERVICE_PORT: '70000',
       }),
     ).toThrow(/valid port/);
+    expect(() =>
+      loadSignerServiceConfig({
+        SIGNER_SERVICE_TOKEN: 's'.repeat(40),
+        SIGNER_SERVICE_HOST: '0.0.0.0',
+      }),
+    ).toThrow(/loopback or configure mTLS/);
   });
 
   it('loads signer policy without Claim API credentials and enforces service role boundaries', () => {

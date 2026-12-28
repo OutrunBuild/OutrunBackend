@@ -38,6 +38,7 @@ export interface ChainLog {
   topics: readonly Hex[];
   data: Hex;
   blockNumber: bigint;
+  blockHash?: Hex | undefined;
   transactionHash: Hex;
   logIndex: number;
 }
@@ -45,6 +46,7 @@ export interface ChainLog {
 export interface TxReceipt {
   transactionHash: Hex;
   blockNumber: bigint;
+  blockHash?: Hex | undefined;
   status: 'success' | 'reverted';
   logs: readonly ChainLog[];
 }
@@ -62,6 +64,7 @@ export interface ChainReader {
   readClaimed(campaignId: bigint, account: EvmAddress): Promise<bigint>;
   readUsedVoucher(poolId: bigint, voucherId: Hex): Promise<boolean>;
   getFinalizedBlock(): Promise<bigint>;
+  getBlockHash?(blockNumber: bigint): Promise<Hex | null>;
   getReceipt(txHash: Hex): Promise<TxReceipt | null>;
   getLogs(input: {
     fromBlock: bigint;
@@ -270,6 +273,15 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
       const chainFinalized = BigInt(finalizedNumber);
       return chainFinalized < confirmationFloor ? chainFinalized : confirmationFloor;
     },
+    async getBlockHash(blockNumber) {
+      const block = (await client.request({
+        method: 'eth_getBlockByNumber',
+        params: [`0x${blockNumber.toString(16)}`, false],
+      })) as { hash?: string | null } | null;
+      const hash = block?.hash;
+      if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash)) return null;
+      return hash.toLowerCase() as Hex;
+    },
     async getReceipt(txHash) {
       let receipt;
       try {
@@ -281,12 +293,14 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
       return {
         transactionHash: receipt.transactionHash,
         blockNumber: receipt.blockNumber,
+        blockHash: receipt.blockHash.toLowerCase() as Hex,
         status: receipt.status,
         logs: receipt.logs.map((log) => ({
           address: toAddress(log.address),
           topics: log.topics as readonly Hex[],
           data: log.data,
           blockNumber: log.blockNumber,
+          blockHash: log.blockHash.toLowerCase() as Hex,
           transactionHash: log.transactionHash,
           logIndex: log.logIndex,
         })),
@@ -309,6 +323,7 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
         topics: string[];
         data: string;
         blockNumber: string;
+        blockHash: string;
         transactionHash: string;
         logIndex: string;
       }>;
@@ -318,6 +333,10 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
         topics: log.topics.map((topic) => topic.toLowerCase() as Hex),
         data: log.data.toLowerCase() as Hex,
         blockNumber: BigInt(log.blockNumber),
+        blockHash:
+          typeof log.blockHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(log.blockHash)
+            ? (log.blockHash.toLowerCase() as Hex)
+            : undefined,
         transactionHash: log.transactionHash.toLowerCase() as Hex,
         logIndex: Number(BigInt(log.logIndex)),
       }));

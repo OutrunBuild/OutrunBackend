@@ -18,7 +18,7 @@ const EVM_2 = '0x2222222222222222222222222222222222222222' as `0x${string}`;
 const SOLANA_1 = FIXTURE_SOLANA;
 const SOLANA_2 = 'FAe4sisG95oZ42w7buUn5qEE4TAnfTTFPiguZUHmhiF2';
 
-type OnVerified = (subject: VerifiedRateLimitSubject) => void;
+type OnVerified = (subject: VerifiedRateLimitSubject) => void | Promise<void>;
 
 function evmSubject(body: unknown): VerifiedRateLimitSubject {
   const record = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
@@ -52,7 +52,9 @@ interface FakeService {
   calls: {
     getConfig: ReturnType<typeof vi.fn>;
     getAccount: ReturnType<typeof vi.fn>;
+    getAccountVouchers: ReturnType<typeof vi.fn>;
     getSolanaAccount: ReturnType<typeof vi.fn>;
+    lookupSolanaBinding: ReturnType<typeof vi.fn>;
     authorizeMerkle: ReturnType<typeof vi.fn>;
     reportMerkleClaim: ReturnType<typeof vi.fn>;
     bindSolana: ReturnType<typeof vi.fn>;
@@ -67,25 +69,59 @@ function fakeService(
   const calls = {
     getConfig: vi.fn(async () => ({ tokenSymbol: 'crUUSD', claimChains: [] })),
     getAccount: vi.fn(async (address: string) => ({ account: address, eligible: true })),
+    getAccountVouchers: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
+      await options?.onVerified?.(evmSubject(body));
+      return {
+        environment: 'testnet',
+        poolId: '1',
+        account: evmSubject(body).evmAddress ?? EVM_1,
+        solanaVouchers: [],
+      };
+    }),
     getSolanaAccount: vi.fn(async (address: string) => ({ solanaAddress: address })),
+    lookupSolanaBinding: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
+      const record =
+        body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+      const solanaAddress =
+        typeof record.solanaAddress === 'string' ? record.solanaAddress : SOLANA_1;
+      await options?.onVerified?.({ solanaAddress });
+      return {
+        environment: 'testnet',
+        poolId: '1',
+        solanaAddress,
+        bound: false,
+        binding: null,
+        voucher: null,
+      };
+    }),
     authorizeMerkle: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
-      options?.onVerified?.(evmSubject(body));
+      await options?.onVerified?.(evmSubject(body));
       return { ok: true, route: 'merkle', body };
     }),
-    reportMerkleClaim: vi.fn(async (body: unknown) => ({ ok: true, route: 'merkle-claim', body })),
+    reportMerkleClaim: vi.fn(
+      async (body: unknown, options?: { reserveReport?: () => Promise<void> }) => {
+        await options?.reserveReport?.();
+        return { ok: true, route: 'merkle-claim', body };
+      },
+    ),
     bindSolana: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
-      options?.onVerified?.(bindingSubject(body));
+      await options?.onVerified?.(bindingSubject(body));
       return { ok: true, route: 'bind', body };
     }),
     authorizeVoucher: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
-      options?.onVerified?.(evmSubject(body));
+      await options?.onVerified?.(evmSubject(body));
       return { ok: true, route: 'voucher', body };
     }),
-    reportVoucherClaim: vi.fn(async (body: unknown) => ({
-      ok: true,
-      route: 'voucher-claim',
-      body,
-    })),
+    reportVoucherClaim: vi.fn(
+      async (body: unknown, options?: { reserveReport?: () => Promise<void> }) => {
+        await options?.reserveReport?.();
+        return {
+          ok: true,
+          route: 'voucher-claim',
+          body,
+        };
+      },
+    ),
   };
   for (const [name, impl] of Object.entries(overrides)) {
     calls[name as keyof FakeService['calls']].mockImplementation(impl as never);
@@ -206,6 +242,18 @@ describe('RateLimiter', () => {
     const longKey = 'x'.repeat(300);
     expect(capped.consume(longKey, 1).allowed).toBe(true);
     expect(capped.consume(longKey, 1).allowed).toBe(false);
+
+    clock = 0;
+    const mixedWindows = new RateLimiter(1_000, () => clock, 2);
+    expect(
+      mixedWindows.consumeMany([{ key: 'lookup-nonce', max: 1, windowMs: 10_000 }]).allowed,
+    ).toBe(true);
+    expect(mixedWindows.consume('short-window', 1).allowed).toBe(true);
+    clock = 2_000;
+    expect(mixedWindows.consume('new-bucket', 1).allowed).toBe(true);
+    expect(
+      mixedWindows.consumeMany([{ key: 'lookup-nonce', max: 1, windowMs: 10_000 }]).allowed,
+    ).toBe(false);
   });
 });
 
@@ -280,6 +328,33 @@ describe('claim HTTP routes and auth', () => {
     });
   });
 
+  it('bounds unauthenticated request flood and suppresses repeated unauthorized audit logs', async () => {
+    const fake = fakeService();
+    const log = fakeLog();
+    await withServer(
+      fake,
+      makeConfig(),
+      async (baseUrl) => {
+        for (let index = 0; index < 30; index += 1) {
+          const response = await fetch(`${baseUrl}/v1/airdrop/config`, {
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+          });
+          expect(response.status).toBe(401);
+        }
+        const limited = await fetch(`${baseUrl}/v1/airdrop/config`, {
+          headers: { 'x-forwarded-for': '203.0.113.10' },
+        });
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get('retry-after')).toBeTruthy();
+        expect(((await limited.json()) as { error: { code: string } }).error.code).toBe(
+          'RATE_LIMITED',
+        );
+      },
+      log,
+    );
+    expect(log.infos).toHaveLength(30);
+  });
+
   it('validates POST bodies and forwards all POST routes', async () => {
     const fake = fakeService();
     const config = makeConfig();
@@ -325,6 +400,34 @@ describe('claim HTTP routes and auth', () => {
         expect(response.status, path).toBe(200);
         expect(fake.calls[method].mock.calls[0]?.[0]).toEqual(body);
       }
+    });
+  });
+
+  it('rejects replayed wallet lookup nonces while allowing fresh ones', async () => {
+    const fake = fakeService();
+    const deadline = Math.floor(Date.now() / 1_000) + 300;
+    const nonce = `0x${'11'.repeat(32)}`;
+    await withServer(fake, makeConfig(), async (baseUrl) => {
+      const body = {
+        account: EVM_1,
+        chainId: 11155111,
+        nonce,
+        deadline,
+      };
+      expect((await post(baseUrl, '/v1/airdrop/accounts/vouchers', body)).status).toBe(200);
+      const replayed = await post(baseUrl, '/v1/airdrop/accounts/vouchers', body);
+      expect(replayed.status).toBe(429);
+      expect(((await replayed.json()) as { error: { code: string } }).error.code).toBe(
+        'RATE_LIMITED',
+      );
+      expect(
+        (
+          await post(baseUrl, '/v1/airdrop/accounts/vouchers', {
+            ...body,
+            nonce: `0x${'12'.repeat(32)}`,
+          })
+        ).status,
+      ).toBe(200);
     });
   });
 
@@ -409,7 +512,7 @@ describe('claim HTTP rate limiting', () => {
         if (mode === 'invalid') {
           throw new ClaimError('INVALID_SIGNATURE', 'invalid');
         }
-        options?.onVerified?.(evmSubject(body));
+        await options?.onVerified?.(evmSubject(body));
         return { ok: true };
       },
     });
@@ -441,7 +544,7 @@ describe('claim HTTP rate limiting', () => {
       expect(limited.status).toBe(429);
       expect(limited.headers.get('retry-after')).toBeTruthy();
       expect(fake.calls.authorizeMerkle.mock.calls.length).toBe(before);
-      expect(fake.calls.authorizeVoucher).not.toHaveBeenCalled();
+      expect(fake.calls.authorizeVoucher).toHaveBeenCalledTimes(1);
       const getAfter = await fetch(`${baseUrl}/v1/airdrop/accounts/${victim}`, {
         headers: authHeaders(),
       });
@@ -466,7 +569,7 @@ describe('claim HTTP rate limiting', () => {
     const fake = fakeService({
       authorizeMerkle: async (body: unknown, options?: { onVerified?: OnVerified }) => {
         if (shouldThrow) throw new ClaimError(currentCode as never, 'nope');
-        options?.onVerified?.(evmSubject(body));
+        await options?.onVerified?.(evmSubject(body));
         return { ok: true };
       },
     });
@@ -489,7 +592,7 @@ describe('claim HTTP rate limiting', () => {
     let firstAttempt = true;
     const postVerifyError = fakeService({
       authorizeMerkle: async (body: unknown, options?: { onVerified?: OnVerified }) => {
-        options?.onVerified?.(evmSubject(body));
+        await options?.onVerified?.(evmSubject(body));
         if (firstAttempt) {
           firstAttempt = false;
           throw new ClaimError('ALREADY_CLAIMED', 'claimed');
@@ -506,7 +609,7 @@ describe('claim HTTP rate limiting', () => {
         account: EVM_2,
       });
       expect(blocked.status).toBe(429);
-      expect(postVerifyError.calls.authorizeMerkle).toHaveBeenCalledTimes(1);
+      expect(postVerifyError.calls.authorizeMerkle).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -544,6 +647,41 @@ describe('claim HTTP rate limiting', () => {
     });
   });
 
+  it('atomically reserves report cooldowns by validated chain field and account', async () => {
+    const fake = fakeService();
+    const config = makeConfig({ reportCooldownMs: 60_000, globalMax: 1000 });
+    const victim = FIXTURE_EVM_0;
+    const sameTx = `0x${'ab'.repeat(32)}`;
+    await withServer(fake, config, async (baseUrl) => {
+      const first = await post(baseUrl, '/v1/airdrop/merkle/claims', {
+        account: victim,
+        chainId: 11155111,
+        targetChainId: 84532,
+        txHash: sameTx,
+      });
+      expect(first.status).toBe(200);
+
+      const attempts = await Promise.all(
+        Array.from({ length: 4 }, (_, index) =>
+          post(baseUrl, '/v1/airdrop/merkle/claims', {
+            account: victim,
+            chainId: 11155111,
+            targetChainId: index % 2 === 0 ? 84532 : 11155111,
+            txHash: sameTx,
+          }),
+        ),
+      );
+      expect(attempts.map((response) => response.status)).toEqual([429, 429, 429, 429]);
+
+      const otherAccount = await post(baseUrl, '/v1/airdrop/merkle/claims', {
+        account: EVM_1,
+        chainId: 11155111,
+        txHash: sameTx,
+      });
+      expect(otherAccount.status).toBe(200);
+    });
+  });
+
   it('consumes EVM and Solana buckets atomically and enforces per-Solana limits', async () => {
     const fake = fakeService();
     const config = makeConfig({ perAddressMax: 100, perSolanaMax: 1, globalMax: 1000 });
@@ -558,8 +696,8 @@ describe('claim HTTP rate limiting', () => {
         solanaAddress: SOLANA_1,
       });
       expect(blockedBind.status).toBe(429);
-      expect(fake.calls.bindSolana).toHaveBeenCalledTimes(1);
-      // EVM_2 was not charged because the preflight failed on the Solana bucket.
+      expect(fake.calls.bindSolana).toHaveBeenCalledTimes(2);
+      // EVM_2 was not charged because the atomic subject charge failed on the Solana bucket.
       const evmOk = await post(baseUrl, '/v1/airdrop/merkle/authorizations', { account: EVM_2 });
       expect(evmOk.status).toBe(200);
     });
@@ -593,7 +731,7 @@ describe('claim HTTP rate limiting', () => {
         solanaAddress: SOLANA_1,
       });
       expect(blockedSolana.status).toBe(429);
-      expect(fake.calls.bindSolana).toHaveBeenCalledTimes(1);
+      expect(fake.calls.bindSolana).toHaveBeenCalledTimes(3);
     });
   });
 
@@ -611,7 +749,7 @@ describe('claim HTTP rate limiting', () => {
         solanaAddress: SOLANA_2,
       });
       expect(again.status).toBe(429);
-      expect(fake.calls.authorizeMerkle).toHaveBeenCalledTimes(1);
+      expect(fake.calls.authorizeMerkle).toHaveBeenCalledTimes(2);
       const bind = await post(baseUrl, '/v1/airdrop/solana/bindings', {
         evmAddress: EVM_2,
         solanaAddress: SOLANA_1,
@@ -620,7 +758,7 @@ describe('claim HTTP rate limiting', () => {
     });
   });
 
-  it('applies the global bucket to all authenticated routes and leaves unknown routes 404', async () => {
+  it('applies independent read and write global buckets and leaves unknown routes 404', async () => {
     const fake = fakeService();
     const config = makeConfig({ globalMax: 3 });
     await withServer(fake, config, async (baseUrl) => {
@@ -636,11 +774,16 @@ describe('claim HTTP rate limiting', () => {
       ).toBe(200);
       const unknown = await post(baseUrl, '/v1/airdrop/unknown', {});
       expect(unknown.status).toBe(404);
-      expect(fake.calls.getConfig).toHaveBeenCalledTimes(1);
+      expect((await fetch(`${baseUrl}/v1/airdrop/config`, { headers: authHeaders() })).status).toBe(
+        200,
+      );
+      expect(fake.calls.getConfig).toHaveBeenCalledTimes(2);
       const limited = await fetch(`${baseUrl}/v1/airdrop/config`, { headers: authHeaders() });
       expect(limited.status).toBe(429);
       expect(limited.headers.get('retry-after')).toBeTruthy();
-      expect(fake.calls.getConfig).toHaveBeenCalledTimes(1);
+      const writeStillAvailable = await post(baseUrl, '/v1/airdrop/unknown', {});
+      expect(writeStillAvailable.status).toBe(404);
+      expect(fake.calls.getConfig).toHaveBeenCalledTimes(2);
     });
   });
 });

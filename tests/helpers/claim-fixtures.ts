@@ -15,7 +15,9 @@ import { generatePrivateKey, mnemonicToAccount } from 'viem/accounts';
 import { keccak256, stringToHex, type Hex } from 'viem';
 
 import {
+  AIRDROP_ACCOUNT_LOOKUP_TYPES,
   airdropDomain,
+  buildSolanaLookupMessage,
   CLAIM_CHAIN_INTENT_TYPES,
   VOUCHER_AUTHORIZATION_INTENT_TYPES,
 } from '../../src/claim/auth.ts';
@@ -58,6 +60,7 @@ export const VOUCHER_CLAIMED_TOPIC = keccak256(
 export const CLAIM_TABLES = [
   'claim_authorization',
   'claim_intent',
+  'claim_chain_lease',
   'claim_chain_lock',
   'claim_record',
   'voucher_record',
@@ -295,6 +298,67 @@ export async function signChainIntent(
   });
 }
 
+export async function signAccountLookup(
+  account: ReturnType<typeof fixtureAccount>,
+  input: {
+    appDomain: string;
+    environment: string;
+    chainId: number;
+    nonce: Hex;
+    deadline: number;
+  },
+): Promise<Hex> {
+  return await account.signTypedData({
+    domain: airdropDomain(input.chainId),
+    types: AIRDROP_ACCOUNT_LOOKUP_TYPES,
+    primaryType: 'AirdropAccountLookup',
+    message: {
+      appDomain: input.appDomain,
+      environment: input.environment,
+      account: account.address,
+      nonce: input.nonce,
+      deadline: BigInt(input.deadline),
+    },
+  });
+}
+
+export function buildSolanaLookupRequest(input: {
+  appDomain: string;
+  environment: string;
+  poolId?: string;
+  solanaAddress: string;
+  solanaSeedHex?: string;
+  nonce?: Hex;
+  deadline?: number;
+}): Record<string, unknown> {
+  const poolId = input.poolId ?? '1';
+  const nonce =
+    input.nonce ?? (`0x${createHash('sha256').update(randomUUID()).digest('hex')}` as Hex);
+  const deadline = input.deadline ?? NOW + 300;
+  const key =
+    input.solanaSeedHex !== undefined
+      ? solanaSigningKeyForSeed(input.solanaSeedHex).privateKey
+      : solanaSigningKey().privateKey;
+  const message = buildSolanaLookupMessage({
+    appDomain: input.appDomain,
+    environment: input.environment,
+    poolId: BigInt(poolId),
+    solanaAddress: input.solanaAddress,
+    nonce,
+    deadline,
+  });
+  const sig = nodeSign(null, Buffer.from(message, 'utf8'), key);
+  return {
+    poolId,
+    solanaAddress: input.solanaAddress,
+    appDomain: input.appDomain,
+    environment: input.environment,
+    nonce,
+    deadline,
+    solanaSignature: `0x${sig.toString('hex')}`,
+  };
+}
+
 export async function signVoucherIntent(
   account: ReturnType<typeof fixtureAccount>,
   input: {
@@ -423,6 +487,7 @@ export function merkleClaimedLog(input: {
   to?: EvmAddress;
   amountWei: bigint;
   blockNumber: bigint;
+  blockHash?: Hex;
   txHash: Hex;
   logIndex?: number;
 }): ChainLog {
@@ -436,6 +501,7 @@ export function merkleClaimedLog(input: {
     ],
     data: encodeClaimData(input.to ?? input.account, input.amountWei),
     blockNumber: input.blockNumber,
+    ...(input.blockHash === undefined ? {} : { blockHash: input.blockHash }),
     transactionHash: input.txHash,
     logIndex: input.logIndex ?? 0,
   };
@@ -450,6 +516,7 @@ export function voucherClaimedLog(input: {
   to?: EvmAddress;
   amountWei: bigint;
   blockNumber: bigint;
+  blockHash?: Hex;
   txHash: Hex;
   logIndex?: number;
 }): ChainLog {
@@ -463,6 +530,7 @@ export function voucherClaimedLog(input: {
     ],
     data: encodeVoucherClaimData(input.account, input.to ?? input.account, input.amountWei),
     blockNumber: input.blockNumber,
+    ...(input.blockHash === undefined ? {} : { blockHash: input.blockHash }),
     transactionHash: input.txHash,
     logIndex: input.logIndex ?? 0,
   };

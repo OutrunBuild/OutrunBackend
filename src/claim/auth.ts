@@ -34,6 +34,16 @@ export const VOUCHER_AUTHORIZATION_INTENT_TYPES = {
   ],
 } as const;
 
+export const AIRDROP_ACCOUNT_LOOKUP_TYPES = {
+  AirdropAccountLookup: [
+    { name: 'appDomain', type: 'string' },
+    { name: 'environment', type: 'string' },
+    { name: 'account', type: 'address' },
+    { name: 'nonce', type: 'bytes32' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+} as const;
+
 export const MERKLE_CLAIM_TYPES = {
   MerkleClaim: [
     { name: 'campaignId', type: 'uint256' },
@@ -71,6 +81,14 @@ export interface VoucherAuthorizationIntentMessage {
   voucherId: Hex;
   account: EvmAddress;
   targetChainId: number;
+  nonce: Hex;
+  deadline: number;
+}
+
+export interface AirdropAccountLookupMessage {
+  appDomain: string;
+  environment: string;
+  account: EvmAddress;
   nonce: Hex;
   deadline: number;
 }
@@ -145,6 +163,31 @@ export async function verifyVoucherAuthorizationIntent(
   }
 }
 
+export async function verifyAirdropAccountLookup(
+  message: AirdropAccountLookupMessage,
+  chainId: number,
+  signature: Hex,
+): Promise<boolean> {
+  try {
+    return await verifyTypedData({
+      address: message.account,
+      domain: airdropDomain(chainId),
+      types: AIRDROP_ACCOUNT_LOOKUP_TYPES,
+      primaryType: 'AirdropAccountLookup',
+      message: {
+        appDomain: message.appDomain,
+        environment: message.environment,
+        account: message.account,
+        nonce: message.nonce,
+        deadline: BigInt(message.deadline),
+      },
+      signature,
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function buildBindingMessage(input: {
   appDomain: string;
   environment: string;
@@ -164,6 +207,26 @@ export function buildBindingMessage(input: {
     `solanaAddress=${input.solanaAddress}`,
     `evmAddress=${input.evmAddress.toLowerCase()}`,
     `targetChainId=${input.targetChainId}`,
+    `nonce=${input.nonce.toLowerCase()}`,
+    `deadline=${input.deadline}`,
+  ].join('\n');
+}
+
+export function buildSolanaLookupMessage(input: {
+  appDomain: string;
+  environment: string;
+  poolId: bigint;
+  solanaAddress: string;
+  nonce: Hex;
+  deadline: number;
+}): string {
+  return [
+    'OutrunAirdropLookup',
+    'version=1',
+    `appDomain=${input.appDomain}`,
+    `environment=${input.environment}`,
+    `poolId=${input.poolId.toString()}`,
+    `solanaAddress=${input.solanaAddress}`,
     `nonce=${input.nonce.toLowerCase()}`,
     `deadline=${input.deadline}`,
   ].join('\n');
@@ -199,6 +262,37 @@ export function verifyEd25519Signature(
   } catch {
     return false;
   }
+}
+
+export interface BindingProof {
+  appDomain: string;
+  environment: string;
+  poolId: bigint;
+  solanaAddress: string;
+  evmAddress: EvmAddress;
+  targetChainId: number;
+  nonce: Hex;
+  deadline: number;
+  evmSignature: Hex;
+  solanaSignature: Hex;
+}
+
+export async function verifyBindingProof(
+  input: BindingProof,
+  solanaPubkey: Uint8Array,
+): Promise<boolean> {
+  if (!isValidSignature65(input.evmSignature) || !isValidSolanaSignature(input.solanaSignature)) {
+    return false;
+  }
+  const message = buildBindingMessage(input);
+  if (!(await verifyBindingEvmSignature(message, input.evmAddress, input.evmSignature))) {
+    return false;
+  }
+  return verifyEd25519Signature(
+    message,
+    solanaPubkey,
+    Buffer.from(input.solanaSignature.slice(2), 'hex'),
+  );
 }
 
 export function merkleClaimDigest(input: {

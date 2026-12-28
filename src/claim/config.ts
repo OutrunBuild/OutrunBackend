@@ -45,6 +45,15 @@ export interface RateLimitConfig {
   globalMax: number;
   perAddressMax: number;
   perSolanaMax: number;
+  reportCooldownMs?: number | undefined;
+  redisRestUrl?: string | undefined;
+  redisRestToken?: string | undefined;
+}
+
+export interface SignerServiceTlsClientConfig {
+  cert: string;
+  key: string;
+  ca: string;
 }
 
 export interface ClaimPolicyConfig {
@@ -70,7 +79,9 @@ export interface ClaimConfig extends ClaimPolicyConfig {
   signerServiceUrl?: string | undefined;
   signerServiceToken?: string | undefined;
   signerServiceTimeoutMs: number;
+  signerServiceTls?: SignerServiceTlsClientConfig | undefined;
   rateLimit: RateLimitConfig;
+  accountCacheMs?: number | undefined;
 }
 
 export class ClaimConfigError extends Error {
@@ -257,6 +268,23 @@ function parsePositiveIntEnv(
   return value;
 }
 
+function parseNonNegativeIntEnv(
+  env: Record<string, string | undefined>,
+  key: string,
+  fallback: number,
+): number {
+  const raw = env[key]?.trim();
+  if (raw === undefined || raw.length === 0) return fallback;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new ClaimConfigError(`${key} must be a non-negative integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new ClaimConfigError(`${key} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parseBooleanEnv(
   env: Record<string, string | undefined>,
   key: string,
@@ -267,6 +295,42 @@ function parseBooleanEnv(
   if (raw === 'true') return true;
   if (raw === 'false') return false;
   throw new ClaimConfigError(`${key} must be true or false`);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+function loadOptionalTlsClientConfig(
+  env: Record<string, string | undefined>,
+): SignerServiceTlsClientConfig | undefined {
+  const certPath = env.CLAIM_SIGNER_SERVICE_TLS_CERT_PATH?.trim();
+  const keyPath = env.CLAIM_SIGNER_SERVICE_TLS_KEY_PATH?.trim();
+  const caPath = env.CLAIM_SIGNER_SERVICE_TLS_CA_PATH?.trim();
+  const present = [certPath, keyPath, caPath].filter(
+    (value) => value !== undefined && value.length > 0,
+  );
+  if (present.length === 0) return undefined;
+  if (present.length !== 3) {
+    throw new ClaimConfigError(
+      'CLAIM_SIGNER_SERVICE_TLS_CERT_PATH, CLAIM_SIGNER_SERVICE_TLS_KEY_PATH, and CLAIM_SIGNER_SERVICE_TLS_CA_PATH must all be set together',
+    );
+  }
+  try {
+    return {
+      cert: readFileSync(certPath!, 'utf8'),
+      key: readFileSync(keyPath!, 'utf8'),
+      ca: readFileSync(caPath!, 'utf8'),
+    };
+  } catch {
+    throw new ClaimConfigError('failed to read CLAIM_SIGNER_SERVICE_TLS_* certificate files');
+  }
 }
 
 const RPC_BY_CHAIN: Readonly<Record<number, readonly string[]>> = {
@@ -518,12 +582,19 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
   if (!Number.isInteger(apiPort) || apiPort <= 0 || apiPort > 65535) {
     throw new ClaimConfigError('CLAIM_API_PORT must be a valid port');
   }
+  const apiHost = env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST;
+  if (env.NODE_ENV === 'production' && !isLoopbackHostname(apiHost)) {
+    throw new ClaimConfigError(
+      'production Claim API must bind loopback behind a TLS reverse proxy',
+    );
+  }
   const signerServiceUrlRaw = env.CLAIM_SIGNER_SERVICE_URL?.trim();
   const signerServiceUrl =
     signerServiceUrlRaw === undefined || signerServiceUrlRaw.length === 0
       ? undefined
       : signerServiceUrlRaw.replace(/\/+$/, '');
   const signerServiceToken = env.CLAIM_SIGNER_SERVICE_TOKEN?.trim() || undefined;
+  const signerServiceTls = loadOptionalTlsClientConfig(env);
   if (policy.signerProvider === 'signer-service') {
     if (signerServiceUrl === undefined) {
       throw new ClaimConfigError(
@@ -544,20 +615,93 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
         'CLAIM_SIGNER_SERVICE_TOKEN must be at least 32 bytes for signer-service',
       );
     }
+    if (signerServiceTls !== undefined && parsedUrl.protocol !== 'https:') {
+      throw new ClaimConfigError('CLAIM_SIGNER_SERVICE_URL must use https when mTLS is configured');
+    }
+    const allowHttpSidecar = parseBooleanEnv(env, 'CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR', false);
+    if (env.NODE_ENV === 'production') {
+      if (allowHttpSidecar) {
+        throw new ClaimConfigError(
+          'CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR is forbidden in production; use mTLS',
+        );
+      }
+      if (parsedUrl.protocol !== 'https:' || signerServiceTls === undefined) {
+        throw new ClaimConfigError(
+          'production signer-service requires https CLAIM_SIGNER_SERVICE_URL and mTLS client certificates',
+        );
+      }
+    } else {
+      if (parsedUrl.protocol === 'http:' && !isLoopbackHostname(parsedUrl.hostname)) {
+        throw new ClaimConfigError(
+          'CLAIM_SIGNER_SERVICE_URL must use https unless it targets loopback',
+        );
+      }
+      if (allowHttpSidecar && !isLoopbackHostname(parsedUrl.hostname)) {
+        throw new ClaimConfigError(
+          'CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR only permits a loopback URL',
+        );
+      }
+    }
+  }
+  const redisRestUrlRaw = env.CLAIM_RATE_LIMIT_REDIS_REST_URL?.trim();
+  const redisRestTokenRaw = env.CLAIM_RATE_LIMIT_REDIS_REST_TOKEN?.trim();
+  const hasRedisUrl = redisRestUrlRaw !== undefined && redisRestUrlRaw.length > 0;
+  const hasRedisToken = redisRestTokenRaw !== undefined && redisRestTokenRaw.length > 0;
+  if (hasRedisUrl !== hasRedisToken) {
+    throw new ClaimConfigError(
+      'CLAIM_RATE_LIMIT_REDIS_REST_URL and CLAIM_RATE_LIMIT_REDIS_REST_TOKEN must be set together',
+    );
+  }
+  if (hasRedisUrl) {
+    let parsedRedis: URL;
+    try {
+      parsedRedis = new URL(redisRestUrlRaw!);
+    } catch {
+      throw new ClaimConfigError('CLAIM_RATE_LIMIT_REDIS_REST_URL must be a valid URL');
+    }
+    if (parsedRedis.protocol !== 'http:' && parsedRedis.protocol !== 'https:') {
+      throw new ClaimConfigError('CLAIM_RATE_LIMIT_REDIS_REST_URL must use http or https');
+    }
+    if (env.NODE_ENV === 'production' && parsedRedis.protocol !== 'https:') {
+      throw new ClaimConfigError('production CLAIM_RATE_LIMIT_REDIS_REST_URL must use https');
+    }
+  }
+  for (const chain of policy.chains) {
+    let parsedRpc: URL;
+    try {
+      parsedRpc = new URL(chain.rpcUrl);
+    } catch {
+      throw new ClaimConfigError(`chain ${chain.chainId} rpcUrl must be a valid URL`);
+    }
+    if (parsedRpc.protocol !== 'http:' && parsedRpc.protocol !== 'https:') {
+      throw new ClaimConfigError(`chain ${chain.chainId} rpcUrl must use http or https`);
+    }
+    if (env.NODE_ENV === 'production' && parsedRpc.protocol !== 'https:') {
+      throw new ClaimConfigError(`production chain ${chain.chainId} rpcUrl must use https`);
+    }
   }
   return {
     ...policy,
-    apiHost: env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST,
+    apiHost,
     apiPort,
     apiToken,
     signerServiceUrl,
     signerServiceToken,
     signerServiceTimeoutMs: parsePositiveIntEnv(env, 'CLAIM_SIGNER_SERVICE_TIMEOUT_MS', 3_000),
+    signerServiceTls,
     rateLimit: {
       windowMs: parsePositiveIntEnv(env, 'CLAIM_RATE_WINDOW_MS', 60_000),
       globalMax: parsePositiveIntEnv(env, 'CLAIM_RATE_GLOBAL_MAX', 600),
       perAddressMax: parsePositiveIntEnv(env, 'CLAIM_RATE_ADDRESS_MAX', 30),
       perSolanaMax: parsePositiveIntEnv(env, 'CLAIM_RATE_SOLANA_MAX', 30),
+      reportCooldownMs: parseNonNegativeIntEnv(env, 'CLAIM_RATE_REPORT_COOLDOWN_MS', 10_000),
+      ...(hasRedisUrl ? { redisRestUrl: redisRestUrlRaw!.replace(/\/+$/, '') } : {}),
+      ...(hasRedisToken ? { redisRestToken: redisRestTokenRaw! } : {}),
     },
+    accountCacheMs: parseNonNegativeIntEnv(
+      env,
+      'CLAIM_ACCOUNT_CACHE_MS',
+      env.NODE_ENV === 'test' ? 0 : 3_000,
+    ),
   };
 }
