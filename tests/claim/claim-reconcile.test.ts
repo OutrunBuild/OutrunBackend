@@ -1,0 +1,94 @@
+import type { Logger } from 'pino';
+import { describe, expect, it } from 'vitest';
+
+import { runClaimReconcile } from '../../src/claim-reconcile.ts';
+import { useDbSuite } from '../helpers/db-suite.ts';
+import {
+  BASE_CREDIT,
+  BASE_DISTRIBUTOR,
+  CLAIM_TABLES,
+  ETH_CREDIT,
+  ETH_DISTRIBUTOR,
+  createHarness,
+} from '../helpers/claim-fixtures.ts';
+
+const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
+const reconcileLockId = 847392615204;
+
+function noopLog(): Logger {
+  return {
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+    debug: () => {},
+  } as unknown as Logger;
+}
+
+describe.skipIf(!databaseUrl)('claim reconcile process', () => {
+  const getPool = useDbSuite(CLAIM_TABLES);
+
+  it('uses the advisory lock and runs without Claim API or signer credentials', async () => {
+    const pool = getPool();
+    const harness = await createHarness(pool);
+    const env = {
+      CLAIM_ENVIRONMENT: 'testnet',
+      CLAIM_APP_DOMAIN: harness.config.appDomain,
+      CLAIM_CAMPAIGN_ID: harness.config.campaignId.toString(),
+      CLAIM_POOL_ID: harness.config.poolId.toString(),
+      CLAIM_SIGNING_ENABLED: 'false',
+      CLAIM_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
+      CLAIM_ETHEREUM_CREDIT: ETH_CREDIT,
+      CLAIM_ETHEREUM_RPC: 'http://unused-ethereum.invalid',
+      CLAIM_ETHEREUM_START_BLOCK: '100',
+      CLAIM_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
+      CLAIM_BASE_CREDIT: BASE_CREDIT,
+      CLAIM_BASE_RPC: 'http://unused-base.invalid',
+      CLAIM_BASE_START_BLOCK: '100',
+      DATABASE_URL: databaseUrl,
+    };
+    const readers = new Map([
+      [11155111, harness.chains.ethereum],
+      [84532, harness.chains.base],
+    ]);
+    const log = noopLog();
+    const client = await pool.connect();
+    try {
+      const held = await client.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1::bigint) AS locked',
+        [reconcileLockId],
+      );
+      expect(held.rows[0]?.locked).toBe(true);
+
+      await runClaimReconcile(['--once'], env, log, { pool, readers });
+      const skipped = await pool.query<{ count: number }>(
+        'SELECT count(*)::int AS count FROM claim_sync_state',
+      );
+      expect(skipped.rows[0]?.count).toBe(0);
+
+      await client.query('SELECT pg_advisory_unlock($1::bigint)', [reconcileLockId]);
+    } finally {
+      client.release();
+    }
+
+    await runClaimReconcile(['--once'], env, log, { pool, readers });
+    const synced = await pool.query<{ chain_id: number; finalized_block: string }>(
+      'SELECT chain_id, finalized_block::text FROM claim_sync_state ORDER BY chain_id',
+    );
+    expect(synced.rows).toEqual([
+      { chain_id: 84532, finalized_block: '100' },
+      { chain_id: 11155111, finalized_block: '100' },
+    ]);
+
+    const checkClient = await pool.connect();
+    try {
+      const released = await checkClient.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1::bigint) AS locked',
+        [reconcileLockId],
+      );
+      expect(released.rows[0]?.locked).toBe(true);
+      await checkClient.query('SELECT pg_advisory_unlock($1::bigint)', [reconcileLockId]);
+    } finally {
+      checkClient.release();
+    }
+  });
+});

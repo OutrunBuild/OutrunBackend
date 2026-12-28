@@ -1,7 +1,8 @@
 import type { Logger } from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 
-import { shutdownClaimApi, startReconcileLoop } from '../../src/claim-api.ts';
+import { shutdownClaimApi } from '../../src/claim-api.ts';
+import { startReconcileLoop } from '../../src/claim/reconcile-loop.ts';
 import type { ClaimServer } from '../../src/claim/server.ts';
 import { deferred } from '../helpers/claim-fixtures.ts';
 
@@ -133,8 +134,7 @@ describe('startReconcileLoop', () => {
 });
 
 describe('shutdownClaimApi', () => {
-  it('drains the loop and server, ends the pool and is idempotent', async () => {
-    const stopGate = deferred<void>();
+  it('drains the server, ends the pool and is idempotent', async () => {
     const closeGate = deferred<void>();
     const server = fakeServer(async () => await closeGate.promise);
     const pool = { end: vi.fn(async () => {}) };
@@ -142,9 +142,6 @@ describe('shutdownClaimApi', () => {
     const deps = {
       server,
       pool,
-      stopLoop: async () => {
-        await stopGate.promise;
-      },
       graceMs: 500,
       log,
     };
@@ -157,7 +154,6 @@ describe('shutdownClaimApi', () => {
     });
     await sleep(10);
     expect(settled).toBe(false);
-    stopGate.resolve();
     closeGate.resolve();
     await first;
     expect(settled).toBe(true);
@@ -166,16 +162,17 @@ describe('shutdownClaimApi', () => {
   });
 
   it('forces connections closed after the grace budget and logs pool/close failures', async () => {
-    const server = fakeServer(async () => {
-      throw new Error('close failed');
-    });
-    const pool = { end: vi.fn(async () => {}) };
+    const server = fakeServer(async () => await new Promise<never>(() => {}));
+    const pool = {
+      end: vi.fn(async () => {
+        throw new Error('pool end failed');
+      }),
+    };
     const log = fakeLog();
     const started = Date.now();
     await shutdownClaimApi({
       server,
       pool,
-      stopLoop: async () => await new Promise<never>(() => {}),
       graceMs: 25,
       log,
     });
@@ -183,20 +180,5 @@ describe('shutdownClaimApi', () => {
     expect(server.forceCloseCalls).toBe(1);
     expect(pool.end).toHaveBeenCalledOnce();
     expect(log.warnings.length).toBeGreaterThanOrEqual(1);
-
-    const stopFailureServer = fakeServer(async () => {});
-    const stopFailurePool = { end: vi.fn(async () => {}) };
-    const stopLog = fakeLog();
-    await shutdownClaimApi({
-      server: stopFailureServer,
-      pool: stopFailurePool,
-      stopLoop: async () => {
-        throw new Error('stop failed');
-      },
-      graceMs: 200,
-      log: stopLog,
-    });
-    expect(stopFailurePool.end).toHaveBeenCalledOnce();
-    expect(stopLog.warnings).toHaveLength(1);
   });
 });

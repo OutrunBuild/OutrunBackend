@@ -28,7 +28,9 @@
     "health": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/health.ts",
     "health:alert": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/health-alert.ts",
     "seed": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/seed.ts",
-    "claim-api": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-api.ts"
+    "claim-api": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-api.ts",
+    "claim-reconcile": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-reconcile.ts",
+    "signer-service": "node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.1197.0",

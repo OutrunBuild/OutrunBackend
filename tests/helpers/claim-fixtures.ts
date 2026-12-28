@@ -138,6 +138,7 @@ export function buildConfig(
     poolId: 1n,
     signingEnabled: true,
     signerProvider: 'local',
+    signerServiceTimeoutMs: 3_000,
     expectedEvmSignerAddress: evmAddress,
     expectedVoucherSignerAddress: voucherAddress,
     chains: [ethereum, base],

@@ -47,16 +47,13 @@ export interface RateLimitConfig {
   perSolanaMax: number;
 }
 
-export interface ClaimConfig {
+export interface ClaimPolicyConfig {
   environment: 'testnet';
   appDomain: string;
-  apiHost: string;
-  apiPort: number;
-  apiToken: string;
   campaignId: bigint;
   poolId: bigint;
   signingEnabled: boolean;
-  signerProvider: 'local' | 'aws-kms';
+  signerProvider: 'local' | 'aws-kms' | 'signer-service';
   expectedEvmSignerAddress?: EvmAddress | undefined;
   expectedVoucherSignerAddress?: EvmAddress | undefined;
   evmKmsKeyArn?: string | undefined;
@@ -64,6 +61,15 @@ export interface ClaimConfig {
   chains: readonly ClaimChainConfig[];
   finalityConfirmations: number;
   logBlockRange: bigint;
+}
+
+export interface ClaimConfig extends ClaimPolicyConfig {
+  apiHost: string;
+  apiPort: number;
+  apiToken: string;
+  signerServiceUrl?: string | undefined;
+  signerServiceToken?: string | undefined;
+  signerServiceTimeoutMs: number;
   rateLimit: RateLimitConfig;
 }
 
@@ -360,21 +366,12 @@ function defaultTestnetChains(env: Record<string, string | undefined>): ClaimCha
   );
 }
 
-export function loadClaimConfig(env: Record<string, string | undefined>): ClaimConfig {
+export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
   const environmentRaw = env.CLAIM_ENVIRONMENT?.trim() ?? 'testnet';
   if (environmentRaw !== 'testnet') {
     throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
   }
-  const apiToken = parseRequiredEnv(env, 'CLAIM_API_TOKEN');
-  if (Buffer.byteLength(apiToken, 'utf8') < 32) {
-    throw new ClaimConfigError('CLAIM_API_TOKEN must be at least 32 bytes');
-  }
   const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
-  const apiPortRaw = env.CLAIM_API_PORT?.trim() ?? String(DEFAULT_API_PORT);
-  const apiPort = Number(apiPortRaw);
-  if (!Number.isInteger(apiPort) || apiPort <= 0 || apiPort > 65535) {
-    throw new ClaimConfigError('CLAIM_API_PORT must be a valid port');
-  }
   const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
   if (!/^[0-9]{1,78}$/.test(campaignIdRaw) || BigInt(campaignIdRaw) <= 0n) {
     throw new ClaimConfigError('CLAIM_CAMPAIGN_ID must be a positive uint256');
@@ -385,11 +382,8 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
   }
   const poolId = BigInt(poolIdRaw);
   const providerRaw = env.CLAIM_SIGNER_PROVIDER?.trim() ?? 'local';
-  if (providerRaw !== 'local' && providerRaw !== 'aws-kms') {
-    throw new ClaimConfigError('CLAIM_SIGNER_PROVIDER must be local or aws-kms');
-  }
-  if (env.NODE_ENV === 'production' && providerRaw !== 'aws-kms') {
-    throw new ClaimConfigError('NODE_ENV=production requires CLAIM_SIGNER_PROVIDER=aws-kms');
+  if (providerRaw !== 'local' && providerRaw !== 'aws-kms' && providerRaw !== 'signer-service') {
+    throw new ClaimConfigError('CLAIM_SIGNER_PROVIDER must be local, aws-kms, or signer-service');
   }
   const rawChains = parseChainsJsonValue(env);
   if (rawChains !== null) {
@@ -481,9 +475,6 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
   return {
     environment: 'testnet',
     appDomain,
-    apiHost: env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST,
-    apiPort,
-    apiToken,
     campaignId: BigInt(campaignIdRaw),
     poolId,
     signingEnabled: env.CLAIM_SIGNING_ENABLED?.trim() === 'true',
@@ -495,6 +486,73 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
     chains,
     finalityConfirmations,
     logBlockRange: BigInt(parsePositiveIntEnv(env, 'CLAIM_LOG_BLOCK_RANGE', 2000)),
+  };
+}
+
+export function loadSignerServicePolicyConfig(
+  env: Record<string, string | undefined>,
+): ClaimPolicyConfig {
+  const policy = loadClaimPolicyConfig(env);
+  if (policy.signerProvider === 'signer-service') {
+    throw new ClaimConfigError('Signer Service cannot use CLAIM_SIGNER_PROVIDER=signer-service');
+  }
+  if (env.NODE_ENV === 'production' && policy.signerProvider !== 'aws-kms') {
+    throw new ClaimConfigError('production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms');
+  }
+  return policy;
+}
+
+export function loadClaimConfig(env: Record<string, string | undefined>): ClaimConfig {
+  const policy = loadClaimPolicyConfig(env);
+  if (env.NODE_ENV === 'production' && policy.signerProvider !== 'signer-service') {
+    throw new ClaimConfigError(
+      'production Claim API requires CLAIM_SIGNER_PROVIDER=signer-service',
+    );
+  }
+  const apiToken = parseRequiredEnv(env, 'CLAIM_API_TOKEN');
+  if (Buffer.byteLength(apiToken, 'utf8') < 32) {
+    throw new ClaimConfigError('CLAIM_API_TOKEN must be at least 32 bytes');
+  }
+  const apiPortRaw = env.CLAIM_API_PORT?.trim() ?? String(DEFAULT_API_PORT);
+  const apiPort = Number(apiPortRaw);
+  if (!Number.isInteger(apiPort) || apiPort <= 0 || apiPort > 65535) {
+    throw new ClaimConfigError('CLAIM_API_PORT must be a valid port');
+  }
+  const signerServiceUrlRaw = env.CLAIM_SIGNER_SERVICE_URL?.trim();
+  const signerServiceUrl =
+    signerServiceUrlRaw === undefined || signerServiceUrlRaw.length === 0
+      ? undefined
+      : signerServiceUrlRaw.replace(/\/+$/, '');
+  const signerServiceToken = env.CLAIM_SIGNER_SERVICE_TOKEN?.trim() || undefined;
+  if (policy.signerProvider === 'signer-service') {
+    if (signerServiceUrl === undefined) {
+      throw new ClaimConfigError(
+        'CLAIM_SIGNER_SERVICE_URL is required for CLAIM_SIGNER_PROVIDER=signer-service',
+      );
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(signerServiceUrl);
+    } catch {
+      throw new ClaimConfigError('CLAIM_SIGNER_SERVICE_URL must be a valid URL');
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new ClaimConfigError('CLAIM_SIGNER_SERVICE_URL must use http or https');
+    }
+    if (signerServiceToken === undefined || Buffer.byteLength(signerServiceToken, 'utf8') < 32) {
+      throw new ClaimConfigError(
+        'CLAIM_SIGNER_SERVICE_TOKEN must be at least 32 bytes for signer-service',
+      );
+    }
+  }
+  return {
+    ...policy,
+    apiHost: env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST,
+    apiPort,
+    apiToken,
+    signerServiceUrl,
+    signerServiceToken,
+    signerServiceTimeoutMs: parsePositiveIntEnv(env, 'CLAIM_SIGNER_SERVICE_TIMEOUT_MS', 3_000),
     rateLimit: {
       windowMs: parsePositiveIntEnv(env, 'CLAIM_RATE_WINDOW_MS', 60_000),
       globalMax: parsePositiveIntEnv(env, 'CLAIM_RATE_GLOBAL_MAX', 600),

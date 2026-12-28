@@ -1,0 +1,132 @@
+import { pathToFileURL } from 'node:url';
+
+import type { Pool } from 'pg';
+import type { Logger } from 'pino';
+
+import { createViemChainReader, type ChainReader } from './claim/chain.ts';
+import {
+  loadSignerServicePolicyConfig,
+  ClaimConfigError,
+  type ClaimPolicyConfig,
+} from './claim/config.ts';
+import {
+  createSignerServiceServer,
+  loadSignerServiceConfig,
+  type SignerServiceConfig,
+  type SignerServiceServer,
+} from './claim/signer-service.ts';
+import type { ClaimSigner } from './claim/signer.ts';
+import { buildSigner, type KmsModuleLoader } from './claim/signer-runtime.ts';
+import { createDatabasePool } from './db.ts';
+import { logger } from './logger.ts';
+import { errorMessageOf } from './redact.ts';
+
+export interface SignerServiceRuntime {
+  config: SignerServiceConfig;
+  claimConfig: ClaimPolicyConfig;
+  pool: Pool;
+  server: SignerServiceServer;
+}
+
+export interface SignerServiceRuntimeDeps {
+  pool?: Pool | undefined;
+  createPool?: ((databaseUrl: string, max: number) => Pool) | undefined;
+  readers?: Map<number, ChainReader> | undefined;
+  evmSigner?: ClaimSigner | undefined;
+  voucherSigner?: ClaimSigner | undefined;
+  kmsLoader?: KmsModuleLoader | undefined;
+}
+
+function requireDatabaseUrl(env: Record<string, string | undefined>): string {
+  const value = env.DATABASE_URL?.trim();
+  if (value === undefined || value.length === 0) {
+    throw new ClaimConfigError('DATABASE_URL is required');
+  }
+  return value;
+}
+
+export async function buildSignerServiceRuntime(
+  env: Record<string, string | undefined> = process.env,
+  log: Logger = logger,
+  deps: SignerServiceRuntimeDeps = {},
+): Promise<SignerServiceRuntime> {
+  const claimConfig = loadSignerServicePolicyConfig(env);
+  const config = loadSignerServiceConfig(env);
+  const databaseUrl = requireDatabaseUrl(env);
+  const pool =
+    deps.pool ??
+    (deps.createPool !== undefined
+      ? deps.createPool(databaseUrl, config.dbPoolMax)
+      : createDatabasePool(
+          databaseUrl,
+          config.dbPoolMax,
+          (error) => {
+            log.error({ error: errorMessageOf(error) }, 'signer database pool idle error');
+          },
+          { connectionTimeoutMs: 10_000 },
+        ));
+
+  const evmSigner =
+    deps.evmSigner ?? (await buildSigner(env, 'evm', claimConfig, log, deps.kmsLoader));
+  const voucherSigner =
+    deps.voucherSigner ?? (await buildSigner(env, 'voucher', claimConfig, log, deps.kmsLoader));
+
+  const readers = deps.readers ?? new Map<number, ChainReader>();
+  if (deps.readers === undefined) {
+    for (const chain of claimConfig.chains) {
+      readers.set(
+        chain.chainId,
+        createViemChainReader({
+          chainId: chain.chainId,
+          rpcUrl: chain.rpcUrl,
+          distributor: chain.distributor,
+          credit: chain.credit,
+          finalityConfirmations: claimConfig.finalityConfirmations,
+        }),
+      );
+    }
+  }
+  const server = createSignerServiceServer({
+    config,
+    claimConfig,
+    pool,
+    evmSigner,
+    voucherSigner,
+    readers,
+    logger: log,
+  });
+  return { config, claimConfig, pool, server };
+}
+
+export async function runSignerService(
+  env: Record<string, string | undefined> = process.env,
+  log: Logger = logger,
+  deps: SignerServiceRuntimeDeps = {},
+): Promise<void> {
+  const runtime = await buildSignerServiceRuntime(env, log, deps);
+  const port = await runtime.server.start();
+  log.info({ address: runtime.server.address(), port }, 'signer service listening');
+  let shuttingDown: Promise<void> | null = null;
+  const shutdown = (): void => {
+    if (shuttingDown !== null) return;
+    shuttingDown = (async () => {
+      await runtime.server.close().catch((error: unknown) => {
+        log.warn({ error: errorMessageOf(error) }, 'signer service close failed');
+      });
+      await runtime.pool.end();
+    })().finally(() => {
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+const isMain =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  runSignerService().catch((error: unknown) => {
+    console.error(errorMessageOf(error));
+    process.exitCode = 1;
+  });
+}

@@ -10,13 +10,11 @@ import {
   isValidEvmAddress,
   isValidSignature65,
   isValidSolanaSignature,
-  merkleClaimDigest,
   normalizeEvmAddress,
   verifyBindingEvmSignature,
   verifyClaimChainIntent,
   verifyEd25519Signature,
   verifyVoucherAuthorizationIntent,
-  voucherClaimDigest,
 } from './auth.ts';
 import {
   isBlockRangeLimitError,
@@ -33,10 +31,15 @@ import {
   type ClaimChainStatus,
   type EvmAddress,
 } from './chains.ts';
-import { TOKEN_DECIMALS, TOKEN_SYMBOL, type ClaimChainConfig, type ClaimConfig } from './config.ts';
+import {
+  TOKEN_DECIMALS,
+  TOKEN_SYMBOL,
+  type ClaimChainConfig,
+  type ClaimPolicyConfig,
+} from './config.ts';
 import { ClaimError, type ClaimErrorCode } from './errors.ts';
 import { decodeSolanaAddress, voucherIdFor } from './merkle.ts';
-import type { ClaimSigner } from './signer.ts';
+import { signClaimRequest, type ClaimSigner } from './signer.ts';
 import {
   activateSnapshot,
   findActiveSnapshot,
@@ -73,7 +76,7 @@ export interface StartupIssue {
 }
 
 export interface ClaimServiceDeps {
-  config: ClaimConfig;
+  config: ClaimPolicyConfig;
   pool: Pool;
   evmSigner: ClaimSigner;
   voucherSigner: ClaimSigner;
@@ -421,7 +424,7 @@ export interface VerifiedRateLimitSubject {
 }
 
 export interface ClaimService {
-  readonly config: ClaimConfig;
+  readonly config: ClaimPolicyConfig;
   readonly pool: Pool;
   importSnapshot(
     globalDir: string,
@@ -1425,17 +1428,22 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       if (stored !== null) return stored;
       if (prepared === null) throw new Error('merkle authorization did not prepare');
-      const digest = merkleClaimDigest({
-        chainId: prepared.chain.chainId,
-        verifyingContract: prepared.chain.distributor,
-        campaignId,
-        credit: prepared.chain.credit,
-        account,
-        deadline,
-      });
       let signed: Hex;
       try {
-        signed = await evmSigner.signDigest(digest);
+        signed = await signClaimRequest(evmSigner, {
+          kind: 'merkle',
+          appDomain,
+          environment,
+          campaignId: campaignId.toString(),
+          account,
+          targetChainId,
+          nonce: prepared.nonce,
+          deadline: prepared.deadline,
+          userSignature: signature,
+          chainId: prepared.chain.chainId,
+          verifyingContract: prepared.chain.distributor,
+          credit: prepared.chain.credit,
+        });
       } catch {
         throw new ClaimError('SIGNER_UNAVAILABLE', 'merkle signer failed');
       }
@@ -1986,19 +1994,24 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       if (stored !== null) return stored;
       if (prepared === null) throw new Error('voucher authorization did not prepare');
-      const digest = voucherClaimDigest({
-        chainId: voucherChain.chainId,
-        verifyingContract: voucherChain.distributor,
-        poolId,
-        voucherId,
-        credit: voucherChain.credit,
-        account,
-        amount: prepared.allocation.amountWei,
-        deadline: prepared.deadline,
-      });
       let signed: Hex;
       try {
-        signed = await voucherSigner.signDigest(digest);
+        signed = await signClaimRequest(voucherSigner, {
+          kind: 'voucher',
+          appDomain,
+          environment,
+          poolId: poolId.toString(),
+          voucherId,
+          amount: prepared.allocation.amountWei.toString(),
+          account,
+          targetChainId,
+          nonce: prepared.nonce,
+          deadline: prepared.deadline,
+          userSignature: signature,
+          chainId: voucherChain.chainId,
+          verifyingContract: voucherChain.distributor,
+          credit: voucherChain.credit,
+        });
       } catch {
         throw new ClaimError('SIGNER_UNAVAILABLE', 'voucher signer failed');
       }

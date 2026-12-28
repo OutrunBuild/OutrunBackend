@@ -2,6 +2,7 @@ node_modules/
 coverage/
 .env*
 !.env.example
+!.env.signer.example
 
 docs/review/
 docs/superpowers/

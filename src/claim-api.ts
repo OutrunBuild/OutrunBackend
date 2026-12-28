@@ -2,19 +2,14 @@ import { pathToFileURL } from 'node:url';
 
 import type { Pool } from 'pg';
 import type { Logger } from 'pino';
-import type { Hex } from 'viem';
 
 import { createViemChainReader, type ChainReader } from './claim/chain.ts';
 import { loadClaimConfig, ClaimConfigError, type ClaimConfig } from './claim/config.ts';
 import { loadValidatedSnapshot } from './claim/manifest.ts';
 import { createClaimServer, type ClaimServer } from './claim/server.ts';
 import { createClaimService, type ClaimService } from './claim/service.ts';
-import {
-  createSignerFromConfig,
-  createUnavailableSigner,
-  type ClaimSigner,
-  type KmsSignClient,
-} from './claim/signer.ts';
+import type { ClaimSigner } from './claim/signer.ts';
+import { buildSigner, type KmsModuleLoader } from './claim/signer-runtime.ts';
 import {
   activateSnapshot,
   backfillVoucherIds,
@@ -30,91 +25,6 @@ function requireEnv(env: Record<string, string | undefined>, name: string): stri
   const value = env[name]?.trim();
   if (value === undefined || value.length === 0) throw new ClaimConfigError(`${name} is required`);
   return value;
-}
-
-export function parsePrivateKey(env: Record<string, string | undefined>, name: string): Hex {
-  const value = requireEnv(env, name);
-  if (!/^0x[0-9a-fA-F]{64}$/.test(value)) {
-    throw new ClaimConfigError(`${name} must be a 32-byte hex private key`);
-  }
-  return value as Hex;
-}
-
-export type KmsModuleLoader = () => Promise<Record<string, unknown>>;
-
-export async function createSdkKmsClient(
-  keyArn: string,
-  loader: KmsModuleLoader = () =>
-    import('@aws-sdk/client-kms') as unknown as Promise<Record<string, unknown>>,
-): Promise<KmsSignClient> {
-  let sdk: Record<string, unknown>;
-  try {
-    sdk = await loader();
-  } catch {
-    throw new ClaimConfigError(
-      'CLAIM_SIGNER_PROVIDER=aws-kms requires @aws-sdk/client-kms in the runtime image',
-    );
-  }
-  const KMSClient = sdk.KMSClient as new () => { send(command: unknown): Promise<unknown> };
-  const GetPublicKeyCommand = sdk.GetPublicKeyCommand as new (input: unknown) => unknown;
-  const SignCommand = sdk.SignCommand as new (input: unknown) => unknown;
-  const client = new KMSClient();
-  return {
-    async getPublicKey() {
-      const result = (await client.send(new GetPublicKeyCommand({ KeyId: keyArn }))) as {
-        PublicKey: Uint8Array;
-      };
-      return { PublicKey: result.PublicKey };
-    },
-    async sign(input) {
-      const result = (await client.send(new SignCommand(input))) as { Signature: Uint8Array };
-      return { Signature: result.Signature };
-    },
-  };
-}
-
-export async function buildSigner(
-  env: Record<string, string | undefined>,
-  kind: 'evm' | 'voucher',
-  config: ClaimConfig,
-  log: Logger = logger,
-  kmsLoader: KmsModuleLoader = () =>
-    import('@aws-sdk/client-kms') as unknown as Promise<Record<string, unknown>>,
-): Promise<ClaimSigner> {
-  if (!config.signingEnabled) {
-    return createUnavailableSigner('claim signing is disabled');
-  }
-  const prefix = kind === 'evm' ? 'EVM' : 'VOUCHER';
-  try {
-    if (config.signerProvider === 'local') {
-      const envName = `CLAIM_SIGNER_${prefix}_PRIVATE_KEY`;
-      const privateKey = parsePrivateKey(env, envName);
-      return await createSignerFromConfig({
-        provider: 'local',
-        environment: config.environment,
-        nodeEnv: env.NODE_ENV,
-        localPrivateKey: privateKey,
-        localPrivateKeyEnvName: envName,
-      });
-    }
-    const keyArn = kind === 'evm' ? config.evmKmsKeyArn : config.voucherKmsKeyArn;
-    if (keyArn === undefined) {
-      throw new ClaimConfigError(
-        `CLAIM_${prefix}_KMS_KEY_ARN is required for the aws-kms signer provider`,
-      );
-    }
-    const kmsClient = await createSdkKmsClient(keyArn, kmsLoader);
-    return await createSignerFromConfig({
-      provider: 'aws-kms',
-      environment: config.environment,
-      nodeEnv: env.NODE_ENV,
-      kmsKeyArn: keyArn,
-      kmsClient,
-    });
-  } catch (error) {
-    log.warn({ kind, error: errorMessageOf(error) }, 'claim signer is unavailable');
-    return createUnavailableSigner('claim signer is unavailable');
-  }
 }
 
 export interface ClaimRuntimeDeps {
@@ -157,15 +67,6 @@ function parseNonNegativeIntegerEnv(
 
 export function parseStartupCacheMs(env: Record<string, string | undefined>): number {
   return parseNonNegativeIntegerEnv(env.CLAIM_STARTUP_CACHE_MS, 'CLAIM_STARTUP_CACHE_MS', 5000);
-}
-
-export function parseReconcileIntervalMs(env: Record<string, string | undefined>): number | null {
-  const intervalMs = parseNonNegativeIntegerEnv(
-    env.CLAIM_RECONCILE_INTERVAL_MS,
-    'CLAIM_RECONCILE_INTERVAL_MS',
-    60_000,
-  );
-  return intervalMs === 0 ? null : intervalMs;
 }
 
 export function parseShutdownGraceMs(env: Record<string, string | undefined>): number {
@@ -229,70 +130,9 @@ export async function buildClaimRuntime(
   return { service, server, config };
 }
 
-export interface ReconcileLoop {
-  stop(): Promise<void>;
-}
-
-export function startReconcileLoop(options: {
-  run: () => Promise<void>;
-  intervalMs: number | null;
-  log?: Logger | undefined;
-  runImmediately?: boolean | undefined;
-}): ReconcileLoop {
-  const { run, intervalMs, log } = options;
-  let timer: NodeJS.Timeout | null = null;
-  let inFlight: Promise<void> | null = null;
-  let stopped = false;
-
-  const scheduleNext = (): void => {
-    if (stopped || intervalMs === null || !Number.isFinite(intervalMs) || intervalMs <= 0) return;
-    if (timer !== null) return;
-    timer = setTimeout(() => {
-      timer = null;
-      tick();
-    }, intervalMs);
-    timer.unref?.();
-  };
-
-  const tick = (): void => {
-    if (stopped) return;
-    if (inFlight !== null) {
-      scheduleNext();
-      return;
-    }
-    const round = (async () => {
-      try {
-        await run();
-      } catch (error) {
-        log?.warn({ error: errorMessageOf(error) }, 'claim reconcile round failed');
-      }
-    })();
-    inFlight = round;
-    void round.then(() => {
-      if (inFlight === round) inFlight = null;
-      scheduleNext();
-    });
-  };
-
-  if (options.runImmediately === false) scheduleNext();
-  else tick();
-
-  return {
-    async stop() {
-      stopped = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (inFlight !== null) await inFlight;
-    },
-  };
-}
-
 export interface ClaimShutdownDeps {
   server: ClaimServer;
   pool: Pick<Pool, 'end'>;
-  stopLoop: () => Promise<void>;
   graceMs: number;
   log?: Logger | undefined;
 }
@@ -304,13 +144,9 @@ export function shutdownClaimApi(deps: ClaimShutdownDeps): Promise<void> {
   if (existing !== undefined) return existing;
   const shutdown = (async () => {
     deps.log?.info({}, 'claim api shutting down');
-    const stopPromise = deps.stopLoop().catch((error: unknown) => {
-      deps.log?.warn({ error: errorMessageOf(error) }, 'claim reconcile loop stop failed');
-    });
     const closePromise = deps.server.close().catch((error: unknown) => {
       deps.log?.warn({ error: errorMessageOf(error) }, 'claim server close failed');
     });
-    const drained = Promise.all([stopPromise, closePromise]);
     const outcome = await new Promise<'drained' | 'timeout'>((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -319,7 +155,7 @@ export function shutdownClaimApi(deps: ClaimShutdownDeps): Promise<void> {
         resolve('timeout');
       }, deps.graceMs);
       timer.unref?.();
-      void drained.then(() => {
+      void closePromise.then(() => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -330,7 +166,9 @@ export function shutdownClaimApi(deps: ClaimShutdownDeps): Promise<void> {
       deps.log?.warn({ graceMs: deps.graceMs }, 'claim api shutdown grace expired; forcing close');
       deps.server.forceClose();
     }
-    await deps.pool.end();
+    await deps.pool.end().catch((error: unknown) => {
+      deps.log?.warn({ error: errorMessageOf(error) }, 'claim database pool close failed');
+    });
   })();
   shutdownPromises.set(deps.server, shutdown);
   return shutdown;
@@ -340,7 +178,6 @@ async function runServe(
   env: Record<string, string | undefined> = process.env,
   cliDeps: ClaimCliDeps = {},
 ): Promise<void> {
-  const intervalMs = parseReconcileIntervalMs(env);
   const graceMs = parseShutdownGraceMs(env);
   parseStartupCacheMs(env);
   const runtimeFactory = cliDeps.runtimeFactory ?? buildClaimRuntime;
@@ -370,18 +207,12 @@ async function runServe(
       );
     },
   );
-  const loop = startReconcileLoop({
-    run: () => service.reconcile().then(() => undefined),
-    intervalMs,
-    log: logger,
-  });
   let shuttingDown: Promise<void> | null = null;
   const shutdown = (): Promise<void> => {
     if (shuttingDown === null) {
       shuttingDown = shutdownClaimApi({
         server,
         pool: service.pool,
-        stopLoop: () => loop.stop(),
         graceMs,
         log: logger,
       }).then(() => {

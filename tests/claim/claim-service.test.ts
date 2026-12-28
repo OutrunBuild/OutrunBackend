@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { buildBindingMessage } from '../../src/claim/auth.ts';
 import type { ChainLog } from '../../src/claim/chain.ts';
+import type { ClaimConfig } from '../../src/claim/config.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
 import {
   createClaimService,
@@ -258,9 +259,10 @@ const TEST_RATE_LIMIT = {
 
 async function withClaimHttp(
   service: ClaimService,
+  config: ClaimConfig,
   run: (baseUrl: string) => Promise<void>,
 ): Promise<void> {
-  const server = createClaimServer({ service, config: service.config });
+  const server = createClaimServer({ service, config });
   const port = await server.start(0, '127.0.0.1');
   try {
     await run(`http://127.0.0.1:${port}`);
@@ -2115,7 +2117,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         configOverrides: { rateLimit: TEST_RATE_LIMIT },
       });
       await insertLock(pool, FIXTURE_EVM_0, 11155111);
-      await withClaimHttp(harness.service, async (baseUrl) => {
+      await withClaimHttp(harness.service, harness.config, async (baseUrl) => {
         for (let index = 0; index < 5; index += 1) {
           const hash = `0x${(index + 1).toString(16).padStart(64, '0')}`;
           const merkle = await postClaim(baseUrl, '/v1/airdrop/merkle/claims', {
@@ -2155,7 +2157,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         });
         if (mode === 'config') harness.chains.ethereum.campaign!.credit = BASE_CREDIT;
         else harness.chains.ethereum.failReads = true;
-        await withClaimHttp(harness.service, async (baseUrl) => {
+        await withClaimHttp(harness.service, harness.config, async (baseUrl) => {
           for (let index = 0; index < 5; index += 1) {
             const degraded = await postClaim(
               baseUrl,
@@ -2231,7 +2233,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       for (let index = 0; index < TEST_RATE_LIMIT.perAddressMax + 5; index += 1) {
         bodies.push(await merkleRequestBody(harness));
       }
-      await withClaimHttp(harness.service, async (baseUrl) => {
+      await withClaimHttp(harness.service, harness.config, async (baseUrl) => {
         const responses = await Promise.all(
           bodies.map((body) => postClaim(baseUrl, '/v1/airdrop/merkle/authorizations', body)),
         );

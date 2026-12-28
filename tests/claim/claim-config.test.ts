@@ -15,9 +15,11 @@ import {
 import {
   ClaimConfigError,
   loadClaimConfig,
+  loadSignerServicePolicyConfig,
   parseClaimChainsConfig,
   type ClaimChainConfig,
 } from '../../src/claim/config.ts';
+import { loadSignerServiceConfig } from '../../src/claim/signer-service.ts';
 import {
   API_TOKEN,
   BASE_CREDIT,
@@ -382,7 +384,16 @@ describe('loadClaimConfig', () => {
     );
     expect(() =>
       loadClaimConfig({ ...env, NODE_ENV: 'production', CLAIM_SIGNER_PROVIDER: 'local' }),
-    ).toThrow(/aws-kms/);
+    ).toThrow(/signer-service/);
+    expect(() =>
+      loadClaimConfig({
+        ...env,
+        NODE_ENV: 'production',
+        CLAIM_SIGNER_PROVIDER: 'aws-kms',
+        CLAIM_EVM_KMS_KEY_ARN: 'arn:evm',
+        CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
+      }),
+    ).toThrow(/signer-service/);
     expect(() => loadClaimConfig({ ...env, CLAIM_RATE_GLOBAL_MAX: '1x' })).toThrow(
       /CLAIM_RATE_GLOBAL_MAX/,
     );
@@ -640,5 +651,92 @@ describe('loadClaimConfig', () => {
         }),
       ),
     ).toThrow(/must map to/);
+  });
+
+  it('loads the remote signer-service provider and validates its connection settings', () => {
+    const base = {
+      ...baseEnv(),
+      CLAIM_SIGNER_PROVIDER: 'signer-service',
+      CLAIM_SIGNER_SERVICE_URL: 'http://127.0.0.1:4180/',
+      CLAIM_SIGNER_SERVICE_TOKEN: 's'.repeat(40),
+      CLAIM_SIGNER_SERVICE_TIMEOUT_MS: '2500',
+    };
+    const config = loadClaimConfig(base);
+    expect(config.signerProvider).toBe('signer-service');
+    expect(config.signerServiceUrl).toBe('http://127.0.0.1:4180');
+    expect(config.signerServiceToken).toBe('s'.repeat(40));
+    expect(config.signerServiceTimeoutMs).toBe(2500);
+
+    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: undefined })).toThrow(
+      /CLAIM_SIGNER_SERVICE_URL/,
+    );
+    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: 'ftp://signer' })).toThrow(
+      /http or https/,
+    );
+    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_TOKEN: 'short' })).toThrow(
+      /CLAIM_SIGNER_SERVICE_TOKEN/,
+    );
+    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_TIMEOUT_MS: '0' })).toThrow(
+      /CLAIM_SIGNER_SERVICE_TIMEOUT_MS/,
+    );
+  });
+
+  it('loads signer-service listener settings with safe defaults', () => {
+    expect(
+      loadSignerServiceConfig({
+        SIGNER_SERVICE_TOKEN: 's'.repeat(40),
+      }),
+    ).toEqual({
+      host: '127.0.0.1',
+      port: 4180,
+      token: 's'.repeat(40),
+      maxDeadlineSeconds: 900,
+      dbPoolMax: 2,
+    });
+    expect(() => loadSignerServiceConfig({})).toThrow(/TOKEN/);
+    expect(() =>
+      loadSignerServiceConfig({
+        SIGNER_SERVICE_TOKEN: 's'.repeat(40),
+        SIGNER_SERVICE_PORT: '70000',
+      }),
+    ).toThrow(/valid port/);
+  });
+
+  it('loads signer policy without Claim API credentials and enforces service role boundaries', () => {
+    const env = baseEnv();
+    const policy = loadSignerServicePolicyConfig({
+      ...env,
+      CLAIM_API_TOKEN: undefined,
+      CLAIM_API_PORT: undefined,
+      CLAIM_SIGNER_SERVICE_URL: undefined,
+      CLAIM_SIGNER_SERVICE_TOKEN: undefined,
+      CLAIM_SIGNER_PROVIDER: 'local',
+    });
+    expect(policy.signerProvider).toBe('local');
+    expect(policy.appDomain).toBe(env.CLAIM_APP_DOMAIN);
+
+    expect(() =>
+      loadSignerServicePolicyConfig({
+        ...env,
+        CLAIM_SIGNER_PROVIDER: 'signer-service',
+      }),
+    ).toThrow(/cannot use CLAIM_SIGNER_PROVIDER=signer-service/);
+    expect(() =>
+      loadSignerServicePolicyConfig({
+        ...env,
+        NODE_ENV: 'production',
+        CLAIM_SIGNER_PROVIDER: 'local',
+      }),
+    ).toThrow(/production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms/);
+
+    const production = loadSignerServicePolicyConfig({
+      ...env,
+      NODE_ENV: 'production',
+      CLAIM_API_TOKEN: undefined,
+      CLAIM_SIGNER_PROVIDER: 'aws-kms',
+      CLAIM_EVM_KMS_KEY_ARN: 'arn:evm',
+      CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
+    });
+    expect(production.signerProvider).toBe('aws-kms');
   });
 });

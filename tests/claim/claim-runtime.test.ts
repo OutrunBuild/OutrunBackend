@@ -5,20 +5,23 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   buildClaimRuntime,
-  buildSigner,
-  createSdkKmsClient,
-  parsePrivateKey,
-  parseReconcileIntervalMs,
   parseShutdownGraceMs,
   parseStartupCacheMs,
   runCli,
   type ClaimRuntimeFactory,
 } from '../../src/claim-api.ts';
+import { buildClaimReconcileRuntime } from '../../src/claim-reconcile.ts';
 import type { ChainReader } from '../../src/claim/chain.ts';
 import { ClaimConfigError } from '../../src/claim/config.ts';
 import { ClaimError } from '../../src/claim/errors.ts';
+import { parseReconcileIntervalMs } from '../../src/claim/reconcile-loop.ts';
 import { createClaimService } from '../../src/claim/service.ts';
 import { createUnavailableSigner } from '../../src/claim/signer.ts';
+import {
+  buildSigner,
+  createSdkKmsClient,
+  parsePrivateKey,
+} from '../../src/claim/signer-runtime.ts';
 import {
   API_TOKEN,
   BASE_CREDIT,
@@ -306,11 +309,7 @@ describe('buildClaimRuntime and CLI', () => {
     ).rejects.toBeInstanceOf(ClaimConfigError);
     expect(startupCreatePool).not.toHaveBeenCalled();
 
-    for (const badEnv of [
-      { CLAIM_RECONCILE_INTERVAL_MS: '0x10' },
-      { CLAIM_SHUTDOWN_GRACE_MS: '-1' },
-      { CLAIM_STARTUP_CACHE_MS: 'abc' },
-    ]) {
+    for (const badEnv of [{ CLAIM_SHUTDOWN_GRACE_MS: '-1' }, { CLAIM_STARTUP_CACHE_MS: 'abc' }]) {
       const createPool = vi.fn((_databaseUrl: string) => fakePool());
       const start = vi.fn(async () => 0);
       const runtimeFactory = vi.fn(async () => ({
@@ -382,6 +381,24 @@ describe('buildClaimRuntime and CLI', () => {
     expect(createPool).toHaveBeenCalledOnce();
     expect(runtime.service.pool).toBe(pool);
     await runtime.service.pool.end();
+  });
+
+  it('builds the reconcile runtime without Claim API credentials or signer access', async () => {
+    const pool = fakePool();
+    const runtime = await buildClaimReconcileRuntime(
+      baseRuntimeEnv({
+        CLAIM_API_TOKEN: undefined,
+        CLAIM_SIGNER_PROVIDER: 'signer-service',
+        CLAIM_SIGNER_SERVICE_URL: undefined,
+        CLAIM_SIGNER_SERVICE_TOKEN: undefined,
+      }),
+      fakeLog(),
+      { pool, readers: new Map() },
+    );
+    expect(runtime.config.signerProvider).toBe('signer-service');
+    expect(runtime.service.pool).toBe(pool);
+    await runtime.pool.end();
+    expect(pool.ended).toBe(true);
   });
 
   it('validates signer distinctness, expected addresses and deduplicates in-flight startup checks', async () => {

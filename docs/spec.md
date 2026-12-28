@@ -578,11 +578,30 @@ refuses to start while any row remains NULL.
   calling a signer, and record the signed authorization plus stored intent
   response atomically. Activation locks the same row and refuses while any
   lock, binding, intent, authorization, or claim record exists.
-- Signing uses `ClaimSigner.getAddress/signDigest`: local viem keys are allowed
-  only for non-production testnet, while `CLAIM_SIGNER_PROVIDER=aws-kms` uses
-  two distinct `ECC_SECG_P256K1` KMS keys (`CLAIM_EVM_KMS_KEY_ARN` and
-  `CLAIM_VOUCHER_KMS_KEY_ARN`) through an injected client, and the two signer
-  addresses must be distinct and match their expected addresses when configured.
+- Claim API and Signer Service use separate configuration and trust boundaries.
+  `loadClaimConfig` requires the Claim API credentials, validates rate-limit
+  settings, and requires `CLAIM_SIGNER_PROVIDER=signer-service` in production.
+  `loadSignerServicePolicyConfig` loads signing policy without
+  `CLAIM_API_TOKEN`, rejects the recursive `signer-service` provider, and
+  requires `CLAIM_SIGNER_PROVIDER=aws-kms` in production. `pnpm claim-api` loads
+  only `.env` and `.env.local`; `pnpm signer-service` loads only
+  `.env.signer` and `.env.signer.local`.
+- The API sends structured Merkle or Voucher requests to the private Signer
+  Service (`/v1/identities`, `/v1/sign`) through `createRemoteClaimSigner`.
+  Remote callers cannot submit an arbitrary digest. Signer Service authenticates
+  the caller, verifies the domain, environment, deadline, and user EIP-712
+  signature, then independently re-reads the active snapshot, eligibility,
+  permanent chain lock, Solana binding, existing claim/voucher record, on-chain
+  campaign or VoucherPool configuration, pause state, time window, caps,
+  `claimed`, and `usedVoucher` before signing. It is fail-closed, limits request
+  bodies to 64 KiB, defaults to `127.0.0.1:4180`, and uses a database pool of
+  at most 2 connections. Safe request and signing audit metadata is logged
+  without request bodies, tokens, or signatures.
+- The active signer is a local viem key only for non-production testnet. In
+  production Signer Service uses two distinct `ECC_SECG_P256K1` AWS KMS keys
+  (`CLAIM_EVM_KMS_KEY_ARN` and `CLAIM_VOUCHER_KMS_KEY_ARN`) through an injected
+  client. The two signer addresses must be distinct and match
+  `CLAIM_SIGNER_EVM_ADDRESS` and `CLAIM_SIGNER_VOUCHER_ADDRESS` when configured.
   Read endpoints start and answer with degraded `status`/`reasonCode` values
   when a signer, RPC, or config prerequisite is unavailable; all signing
   endpoints fail closed with `503` (`SIGNER_UNAVAILABLE`, `RPC_UNAVAILABLE`, or
@@ -595,16 +614,23 @@ refuses to start while any row remains NULL.
   addresses. All authenticated routes share `CLAIM_RATE_WINDOW_MS`,
   `CLAIM_RATE_GLOBAL_MAX`, `CLAIM_RATE_ADDRESS_MAX`, and
   `CLAIM_RATE_SOLANA_MAX`.
-- The reconciliation loop scans `MerkleClaimed` and `VoucherClaimed` on all
-  tracked chains from the persisted cursor/finalized cursor and only writes
-  `claim_record`/`voucher_record` from verified chain events and readbacks;
-  voucher records do not depend on a stored Solana binding. Reconcile failures
-  log redacted error messages and distinguish RPC failures from database errors.
-  Shutdown stops the reconcile loop, drains in-flight HTTP requests up to
-  `CLAIM_SHUTDOWN_GRACE_MS` before forcing sockets closed, and then ends the
-  pool.
+- Reconciliation is a separate process, not part of the Claim API server.
+  `pnpm claim-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
+  tracked chains from the persisted cursor/finalized cursor and writes
+  `claim_record`/`voucher_record` only from verified chain events and readbacks.
+  It uses policy configuration without Claim API credentials or signer access,
+  holds a PostgreSQL advisory lock so replicas cannot overlap, and supports
+  `--once` or `CLAIM_RECONCILE_INTERVAL_MS` (default 60 seconds; `0` runs one
+  round and exits). Voucher records do not depend on a stored Solana binding.
+  Before issuing a signature, Claim API and Signer Service read the current
+  on-chain `claimed` and `usedVoucher` state, so background scan lag cannot
+  authorize a duplicate claim. Reconcile failures log redacted metadata and
+  distinguish RPC failures from database errors. Claim API shutdown drains
+  in-flight HTTP requests up to `CLAIM_SHUTDOWN_GRACE_MS` before forcing sockets
+  closed, then ends its pool.
 
-`pnpm claim-api` runs the server; `pnpm claim-api import <global-dir>`,
-`pnpm claim-api seed-fixture <global-dir>`, and `pnpm claim-api activate
-<snapshot-id> --approved-by ... --approval-ref ...` handle offline lifecycle
-operations.
+`pnpm claim-api` runs the server; `pnpm signer-service` runs the independent
+signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm claim-api import
+<global-dir>`, `pnpm claim-api seed-fixture <global-dir>`, and `pnpm claim-api
+activate <snapshot-id> --approved-by ... --approval-ref ...` handle offline
+lifecycle operations.
