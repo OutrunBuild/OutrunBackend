@@ -6,9 +6,9 @@
 
 ## 1. 跨仓契约
 
-Dapp 仅经服务端消费三个面：只读 Metrics API、可配置 recompute 端点、Claim API `/v1/airdrop/*`。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12。
+Dapp 目标仅经服务端消费三个面：只读 Metrics API、可配置 recompute 端点、Claim API `/v1/airdrop/*`。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12。
 
-**1）只读 Metrics API（生产目标）。** `../OutrunDapp/lib/data/metrics-repository.ts` 经 `OUTRUN_METRICS_API_URL`、`OUTRUN_METRICS_API_TOKEN` 和 Cloudflare Access 调用；降级 `api → graph(search) → live → none`。API 用只读 Postgres 角色并返回不透明游标；Vercel 不得配置 `DATABASE_URL`。
+**1）只读 Metrics API（生产目标，未落地）。** `../OutrunDapp/lib/data/metrics-repository.ts` 目标经 `OUTRUN_METRICS_API_URL`、`OUTRUN_METRICS_API_TOKEN` 和 Cloudflare Access 调用，降级 `api → graph(search) → live → none`；当前 Dapp 仍直连 Postgres（`db → graph(search) → live → none`）。API 用只读 Postgres 角色并返回不透明游标；Vercel 不得配置 `DATABASE_URL`。
 
 Metrics API 暴露的字段语义和数据库契约：
 
@@ -17,7 +17,7 @@ Metrics API 暴露的字段语义和数据库契约：
 - `sync_state.backfill_done`：Metrics API 的 auto 模式闸门，逐链必须为 true；API 还要求 worker 心跳未过期（默认 1h），且 `service_heartbeat.note` 为 null 或可解析并满足 `ok !== false`。
 - `service_heartbeat`：`id='worker'` 的 `beat_at` + `note` 是判断 worker 是否仍在维护派生数据的主要信号（回填闸门另看 `sync_state`）。`note` 形如 `{ ok, reason, lanes }`，`lanes` 是 lane 名到 `lastError | null` 的映射。改了 note 结构等于改前端行为。
 
-**2）`POST http://127.0.0.1:4176/recompute`。** 默认回环监听（容器内 `RECOMPUTE_HOST=0.0.0.0`，宿主只发布 `127.0.0.1:4176`）；token 恒时比较且不记日志。契约在 `src/recompute.ts`、`contracts/recompute.json`、`tests/contracts/`：header `x-recompute-token`，body `{ chainId: number, verseId: string }`，成功 `200 { ok: true }`。生产经 `OUTRUN_RECOMPUTE_URL`、`RECOMPUTE_TOKEN` 和 Cloudflare Access 调用；客户端超时 2.5s、失败不抛。
+**2）`POST http://127.0.0.1:4176/recompute`。** 默认回环监听（容器内 `RECOMPUTE_HOST=0.0.0.0`，宿主只发布 `127.0.0.1:4176`）；token 恒时比较且不记日志。契约在 `src/recompute.ts`、`contracts/recompute.json`、`tests/contracts/`：header `x-recompute-token`，body `{ chainId: number, verseId: string }`，成功 `200 { ok: true }`。生产经 `OUTRUN_RECOMPUTE_URL`、`RECOMPUTE_TOKEN` 和 Cloudflare Access 调用（目标；当前 Dapp 客户端仍硬编码 127.0.0.1:4176）；客户端超时 2.5s、失败不抛。
 
 **3）Claim API。** 监听 `127.0.0.1:4177`，生产由本机 `cloudflared` 经 Tunnel + Access 暴露 `/v1/airdrop/*`。它不持有私钥；签名走独立 Signer Service，回执由 `claim-reconcile` 补齐。路径、字段、错误码和状态枚举是跨仓 ABI。完整边界见 `docs/spec.md` §12。
 
@@ -97,8 +97,8 @@ Lane 实现位于 `src/lanes/<name>/`，`src/lanes/<name>.ts` 只做公开面 re
 
 ## 4. 配置不变量（config/chains.json）
 
-- 当前是三条测试网：421614（Arbitrum Sepolia）、84532（Base Sepolia）、11155111（Ethereum Sepolia，注册中心 hub）。链集合与地址也是跨仓契约：加链/换地址要同步 `../OutrunDapp/lib/web3/chains.ts`（`TESTNET_CHAIN_IDS`）与 `../OutrunDapp/deployments/`。
-- 合约地址、chain id、RPC 列表与 `../OutrunDapp` 的 `lib/web3/chains.ts`、`lib/web3/browser-rpc.ts`、`deployments/<chainId>.json` 对齐。部署变化时手工重拷，不要运行时 import 前端。`subgraphUrl` 是空字符串，真实端点是 `SUBGRAPH_URL_<chainId>` 环境变量。
+- 当前是三条测试网：421614（Arbitrum Sepolia）、84532（Base Sepolia）、11155111（Ethereum Sepolia，注册中心 hub）。链集合与地址也是跨仓契约：加链/换地址要同步 `../OutrunDapp/lib/web3/chain-ids.ts`（`TESTNET_CHAIN_IDS`）与 `../OutrunDapp/deployments/`。
+- 合约地址、chain id 与 `../OutrunDapp` 的 `lib/web3/chain-ids.ts`、`deployments/<chainId>.json` 对齐；`rpc.public` 以 `lib/web3/browser-rpc.ts` 为参照，当前 11155111 第二项不同（本仓 `sepolia.drpc.org`，Dapp `1rpc.io/sepolia`）。部署变化时手工重拷，不要运行时 import 前端。`subgraphUrl` 是空字符串，真实端点是 `SUBGRAPH_URL_<chainId>` 环境变量。
 - `rpc.public` 是测试网/笔记本默认列表：第一项优先，其余 failover。生产部署必须换成专用服务端 RPC；Dapp 不允许把这张表合进它的服务端配置，本仓是测试网 ingestion 的显式例外。
 - `treasuryWhitelist` 是七资产宇宙的逐链子集：只列该链上真实存在且地址可验证的资产。`priceFamily` 映射固定（UUSD/稳定币 = 1，`native` = ETH 家族 feed，`bnb` = BNB 家族 feed）；缺失 feed 绝不拿别的资产价格顶替；该资产有余额时，该 verse 的 `treasury_usd` 为 NULL，不发布部分和。
 - `decimals` 是配置断言：backfill 会逐链抽样白名单资产的链上 `decimals()`；读成功且任一非 18 位会把 `omni_complete` 标 false（读失败只记日志）。
@@ -109,7 +109,7 @@ Lane 实现位于 `src/lanes/<name>/`，`src/lanes/<name>.ts` 只做公开面 re
 - 迁移是 `migrations/*.sql`，由打过补丁的 `node-pg-migrate` 应用：ledger 按插入顺序而不是 `run_on` 排序（`run_on` 是 wall-clock，时钟回拨会乱序）。补丁必须与依赖版本同步更新，并由 `tests/migrations.test.ts` 验证；没有重新证明补丁前不要升级/替换该依赖。
 - 首次共享部署前只维护完整基线 `migrations/001_init.sql`；重塑基线须在同一变更更新 `migrations/.manifest.json` 并重建旧本地库。`pnpm invariants:update` 只追加新文件，不改已有哈希。
 - 首次共享部署后进入 append-only：不得删除、重排或改写已应用迁移；新变化追加编号文件并运行 `pnpm invariants:update`。已记录哈希变化会使 `pnpm invariants` 失败。
-- 迁移不是热升级：先停 worker，再无 lane 写入地跑 `pnpm migrate`。当前 subgraph 必须暴露 `totalLeveragedDebt` 与 `totalCreditInterest`，否则 worker 的 readiness probe 拒绝启动；迁移后跑一次 `pnpm backfill`，核对 `pnpm health` 与 gate。
+- 迁移不是热升级：先停 worker，再无 lane 写入地跑 `pnpm migrate`。当前 subgraph 必须暴露 `lastActivityAt`、`totalLeveragedDebt` 与 `totalCreditInterest`，且最新 verse 的 `lastActivityAt` 非零，否则 worker 的 readiness probe 拒绝启动；迁移后跑一次 `pnpm backfill`，核对 `pnpm health` 与 gate。
 - 重建派生表：只清 `sync_state.backfill_cursor` 不够——gate 只开不关，前端会继续读半空表；完整重建 = `pnpm backfill` 加一个 worker/reconcile 周期。truncate/clear 清单见 `docs/spec.md` §10。
 - `pnpm backfill --limit` 的最小值是 1000（一页 Graph）；它是页粒度的软上限，可能越过一页后停止。
 - `pnpm seed` 写入的行与真实数据不可区分：默认拒绝非本地数据库，别在共享库上随手跑。
@@ -119,7 +119,7 @@ Lane 实现位于 `src/lanes/<name>/`，`src/lanes/<name>.ts` 只做公开面 re
 ## 6. 改动纪律
 
 - 新指标先决定归属：逐链值进 `verse_metrics`，verse 级聚合进 `verse_totals`。不要在两处同时维护同一数值。
-- 新指标的落地清单：`metrics/derive.ts` 纯函数（BigInt）→ 所属 lane → 迁移（首次共享部署前更新基线，之后追加迁移）→ 若进入排序键则登记 `src/health.ts` 的 `SORT_KEY_COLUMNS` / `VERSE_SORT_KEY_COLUMNS` 与 `docs/spec.md` 口径 → 前端读取点与测试。
+- 新指标的落地清单：`metrics/derive.ts` 纯函数（BigInt）→ 所属 lane → 迁移（首次共享部署前更新基线，之后追加迁移）→ 若进入排序键则登记 `src/health/snapshot.ts` 的 `SORT_KEY_COLUMNS` / `VERSE_SORT_KEY_COLUMNS` 与 `docs/spec.md` 口径 → 前端读取点与测试。
 - 指标列的修复路径是 `dirty` + 所属 lane 的重算；手工只用于清理 parked `dirty` 行，不要手工改指标列：会绕过版本守卫并使派生表与链上脱节。
 - DB 套件用 `describe.skipIf` / `it.skipIf` 跟随 `DATABASE_URL_TEST`。
 - 代码注释只写当前行为、不变量和当前原因；不得引用文档，不得写历史、历史决策或遗留语义。改行为时同步改代码、注释、测试与 `docs/spec.md`；本文件只放规则，不复制系统模型。
