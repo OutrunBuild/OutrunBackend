@@ -142,7 +142,7 @@ export class MemoryRateLimitStore implements RateLimitStore {
   }
 }
 
-export interface UpstashRedisRateLimitOptions {
+interface UpstashRedisRateLimitOptions {
   restUrl: string;
   restToken: string;
   windowMs: number;

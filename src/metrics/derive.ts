@@ -29,7 +29,7 @@ export type FundraisingLegs = {
   preorder: bigint;
 };
 
-export type PoolTokenDecimals = {
+type PoolTokenDecimals = {
   uAssetDecimals: number;
   memecoinDecimals: number;
 };

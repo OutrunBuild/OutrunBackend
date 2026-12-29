@@ -14,7 +14,7 @@ import {
   verifyProof,
 } from './merkle.ts';
 
-export type SnapshotImportMode = 'production' | 'fixture';
+type SnapshotImportMode = 'production' | 'fixture';
 
 export class SnapshotValidationError extends Error {
   constructor(message: string) {

@@ -21,14 +21,14 @@ import { createDatabasePool } from './db.ts';
 import { logger } from './logger.ts';
 import { errorMessageOf } from './redact.ts';
 
-export interface SignerServiceRuntime {
+interface SignerServiceRuntime {
   config: SignerServiceConfig;
   claimConfig: ClaimPolicyConfig;
   pool: Pool;
   server: SignerServiceServer;
 }
 
-export interface SignerServiceRuntimeDeps {
+interface SignerServiceRuntimeDeps {
   pool?: Pool | undefined;
   createPool?: ((databaseUrl: string, max: number) => Pool) | undefined;
   readers?: Map<number, ChainReader> | undefined;
@@ -45,7 +45,7 @@ function requireDatabaseUrl(env: Record<string, string | undefined>): string {
   return value;
 }
 
-export async function buildSignerServiceRuntime(
+async function buildSignerServiceRuntime(
   env: Record<string, string | undefined> = process.env,
   log: Logger = logger,
   deps: SignerServiceRuntimeDeps = {},
@@ -98,7 +98,7 @@ export async function buildSignerServiceRuntime(
   return { config, claimConfig, pool, server };
 }
 
-export async function runSignerService(
+async function runSignerService(
   env: Record<string, string | undefined> = process.env,
   log: Logger = logger,
   deps: SignerServiceRuntimeDeps = {},

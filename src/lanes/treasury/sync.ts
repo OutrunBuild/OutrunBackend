@@ -32,7 +32,7 @@ import {
 
 const FALLBACK_RPC_CONCURRENCY = 8;
 
-export async function syncWithoutGovernor(
+async function syncWithoutGovernor(
   deps: TreasuryLaneDeps,
   config: TreasuryLaneConfig,
   verseId: bigint,
@@ -92,7 +92,7 @@ export async function syncWithoutGovernor(
   };
 }
 
-export async function syncWithGovernor(
+async function syncWithGovernor(
   deps: TreasuryLaneDeps,
   config: TreasuryLaneConfig,
   verseId: bigint,

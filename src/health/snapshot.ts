@@ -32,19 +32,19 @@ import type {
 } from './types.ts';
 
 /** A sort key that is null on >5% of rows is a data problem. */
-export const NULL_RATIO_THRESHOLD = 0.05;
+const NULL_RATIO_THRESHOLD = 0.05;
 
 /** A chain whose watermark trails the newest configured chain by more than this is lagging. */
-export const DEFAULT_LAG_SECONDS = 3_600;
+const DEFAULT_LAG_SECONDS = 3_600;
 
 /** The site falls back to live after an hour without a beat; health uses the same line. */
-export const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
+const DEFAULT_HEARTBEAT_STALE_SECONDS = 3_600;
 
 /** Per-chain ranking keys stored on verse_metrics. */
-export const SORT_KEY_COLUMNS = ['progress_sort', 'created_at', 'ends_at', 'unlocks_at'] as const;
+const SORT_KEY_COLUMNS = ['progress_sort', 'created_at', 'ends_at', 'unlocks_at'] as const;
 
 /** Verse-level ranking keys stored once per verse in verse_totals. */
-export const VERSE_SORT_KEY_COLUMNS = [
+const VERSE_SORT_KEY_COLUMNS = [
   'market_cap_uasset',
   'size_uasset',
   'volume_uasset_24h',

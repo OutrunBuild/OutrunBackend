@@ -49,16 +49,16 @@ export const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 // batch-id lookups (rotation window comparison).
 // ---------------------------------------------------------------------------
 
-export type RecordedBatch = { chainId: number; verseIds: string[] };
+type RecordedBatch = { chainId: number; verseIds: string[] };
 
-export type FakeReader = {
+type FakeReader = {
   reader: GraphReader;
   batches: RecordedBatch[];
   /** Chains whose change walk was requested (one entry per page). */
   walks: number[];
 };
 
-export function createFakeReader(
+function createFakeReader(
   rowsByChain: Map<number, VerseRow[]>,
   failChains: ReadonlySet<number> = new Set(),
 ): FakeReader {
@@ -107,7 +107,7 @@ export type FakePorts = {
   ports: StructureLanePorts;
 };
 
-export function createFakePorts(): FakePorts {
+function createFakePorts(): FakePorts {
   const fake: FakePorts = {
     thresholds: new Map(),
     supplies: new Map(),
@@ -143,7 +143,7 @@ export function setSupply(ports: FakePorts, chainId: number, verseId: bigint, va
   ports.supplies.set(chainId, byChain);
 }
 
-export function createFakeGovernors(
+function createFakeGovernors(
   grants: Map<string, Address>,
   failChains: ReadonlySet<number> = new Set(),
 ): {
@@ -597,7 +597,7 @@ export type WorldOptions = {
   hourBuckets?: HourBucket[];
 };
 
-export type World = {
+type World = {
   pool: Pool;
   ports: FakePorts;
   governorCalls: string[];

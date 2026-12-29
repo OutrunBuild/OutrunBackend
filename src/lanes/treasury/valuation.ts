@@ -65,9 +65,9 @@ export type TreasuryWriteItem = {
   readAt: string;
 };
 
-export type TreasuryWriteOutcome = { written: boolean; superseded: boolean };
+type TreasuryWriteOutcome = { written: boolean; superseded: boolean };
 
-export type TreasuryWriteOutcomeMap = Map<string, TreasuryWriteOutcome>;
+type TreasuryWriteOutcomeMap = Map<string, TreasuryWriteOutcome>;
 
 export async function writeTreasuryBatch(
   pool: Pool,

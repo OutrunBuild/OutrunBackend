@@ -79,13 +79,13 @@ import {
 import { loadValidatedSnapshot } from './manifest.ts';
 import { errorMessageOf } from '../redact.ts';
 
-export interface StartupIssue {
+interface StartupIssue {
   code: ClaimErrorCode;
   message: string;
   chainId?: number;
 }
 
-export interface ClaimServiceDeps {
+interface ClaimServiceDeps {
   config: ClaimPolicyConfig;
   pool: Pool;
   evmSigner: ClaimSigner;
@@ -97,7 +97,7 @@ export interface ClaimServiceDeps {
   configStatusTimeoutMs?: number | undefined;
 }
 
-export interface ClaimConfigResponse {
+interface ClaimConfigResponse {
   environment: 'testnet';
   appDomain: string;
   tokenSymbol: string;
@@ -127,7 +127,7 @@ export interface ClaimConfigResponse {
   };
 }
 
-export interface ClaimAllocationView {
+interface ClaimAllocationView {
   amountUsd: string;
   amountWei: string;
   tier: string;
@@ -135,14 +135,14 @@ export interface ClaimAllocationView {
   protocols: string[];
 }
 
-export interface SolanaAllocationView {
+interface SolanaAllocationView {
   amountUsd: string;
   amountWei: string;
   tier: string;
   protocols: string[];
 }
 
-export interface SolanaVoucherView {
+interface SolanaVoucherView {
   solanaAddress: string;
   voucherId: string;
   amountUsd: string;
@@ -154,7 +154,7 @@ export interface SolanaVoucherView {
   txHash: string | null;
 }
 
-export interface ClaimAccountResponse {
+interface ClaimAccountResponse {
   environment: string;
   campaignId: string;
   snapshotUtc: string | null;
@@ -168,14 +168,14 @@ export interface ClaimAccountResponse {
   claimed: { status: 'unclaimed' | 'claimed'; chainId: number | null; txHash: string | null };
 }
 
-export interface AccountVouchersResponse {
+interface AccountVouchersResponse {
   environment: string;
   poolId: string;
   account: EvmAddress;
   solanaVouchers: SolanaVoucherView[];
 }
 
-export interface SolanaAccountResponse {
+interface SolanaAccountResponse {
   environment: string;
   poolId: string;
   solanaAddress: string;
@@ -183,7 +183,7 @@ export interface SolanaAccountResponse {
   allocation: SolanaAllocationView | null;
 }
 
-export interface SolanaBindingLookupResponse {
+interface SolanaBindingLookupResponse {
   environment: string;
   poolId: string;
   solanaAddress: string;
@@ -273,7 +273,7 @@ export interface VoucherClaimResponse {
   amountWei: string;
 }
 
-export interface ReconcileResponse {
+interface ReconcileResponse {
   chains: Array<{
     chainId: number;
     fromBlock: string;
@@ -625,7 +625,7 @@ export interface VerifiedRateLimitSubject {
   solanaAddress?: string;
 }
 
-export interface ClaimReportOptions {
+interface ClaimReportOptions {
   reserveReport?: () => Promise<void>;
 }
 

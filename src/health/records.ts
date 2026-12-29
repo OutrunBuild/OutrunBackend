@@ -56,7 +56,7 @@ export async function recordIndexerReadiness(
 }
 
 /** The pass summary the lane persists; only the tally is required. */
-export type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'> &
+type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'> &
   Partial<
     Pick<
       TreasuryRefreshResult,

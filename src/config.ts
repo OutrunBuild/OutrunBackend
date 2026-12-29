@@ -92,7 +92,7 @@ const treasuryWhitelistSchema = z.array(treasuryAssetSchema).superRefine((entrie
   });
 });
 
-export type TreasuryWhitelistEntry = z.infer<typeof treasuryAssetSchema>;
+type TreasuryWhitelistEntry = z.infer<typeof treasuryAssetSchema>;
 
 // chains.json entries: subgraphUrl is an empty-string placeholder by design — the real
 // endpoint is supplied at runtime via SUBGRAPH_URL_<CHAINID>.

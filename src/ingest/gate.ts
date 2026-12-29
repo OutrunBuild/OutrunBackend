@@ -12,7 +12,7 @@ import type { Pool } from 'pg';
 
 import { DIRTY_MAX_ATTEMPTS } from './dirty.ts';
 
-export type PendingTreasuryRetries = {
+type PendingTreasuryRetries = {
   /** Rows the lanes will still take on their own (`attempts < cap`). */
   retryable: number;
   /** Rows at the cap: health reports them; they do not pin the gate. */
@@ -24,7 +24,7 @@ export type PendingTreasuryRetries = {
  * the flag is already set, `blocked` means a persisted fact is missing. Callers
  * log only on `opened`.
  */
-export type BackfillGateOutcome = 'opened' | 'already-open' | 'blocked';
+type BackfillGateOutcome = 'opened' | 'already-open' | 'blocked';
 
 /** `dirty(treasury)` depth for one chain, split at the retry cap. */
 export async function countPendingTreasuryRetries(

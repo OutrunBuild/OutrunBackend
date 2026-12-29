@@ -10,8 +10,8 @@ import {
   type EvmAddress,
 } from './chains.ts';
 
-export const DEFAULT_API_PORT = 4177;
-export const DEFAULT_API_HOST = '127.0.0.1';
+const DEFAULT_API_PORT = 4177;
+const DEFAULT_API_HOST = '127.0.0.1';
 export const TOKEN_SYMBOL = 'crUUSD';
 export const TOKEN_DECIMALS = 18;
 
@@ -40,7 +40,7 @@ export interface ClaimChainConfig {
   voucherPool?: ClaimVoucherPoolConfig | undefined;
 }
 
-export interface RateLimitConfig {
+interface RateLimitConfig {
   windowMs: number;
   globalMax: number;
   perAddressMax: number;
@@ -138,8 +138,6 @@ const chainJsonSchema = z.object({
 const chainsJsonSchema = z.object({
   chains: z.array(chainJsonSchema).min(1),
 });
-
-export type ClaimChainsJson = z.infer<typeof chainsJsonSchema>;
 
 export function parseClaimChainsConfig(
   raw: unknown,

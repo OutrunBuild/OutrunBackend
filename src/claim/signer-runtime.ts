@@ -63,7 +63,7 @@ export async function createSdkKmsClient(
   };
 }
 
-export interface SignerBuildConfig extends ClaimPolicyConfig {
+interface SignerBuildConfig extends ClaimPolicyConfig {
   signerServiceUrl?: string | undefined;
   signerServiceToken?: string | undefined;
   signerServiceTimeoutMs?: number | undefined;

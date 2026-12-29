@@ -31,7 +31,7 @@ import { FakeChainReader } from './claim-chain.ts';
 export const FIXTURE_GLOBAL = fileURLToPath(
   new URL('../fixtures/claim-testnet-v1/global', import.meta.url),
 );
-export const FIXTURE_METADATA = fileURLToPath(
+const FIXTURE_METADATA = fileURLToPath(
   new URL('../fixtures/claim-testnet-v1/metadata.json', import.meta.url),
 );
 
@@ -50,10 +50,10 @@ export const FIXTURE_EVM_2 = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc' as Evm
 export const FIXTURE_SOLANA = 'FAe4sisG95oZ42w7buUn5qEE4TAnfTTFPiguZUHmhiF';
 export const API_TOKEN = 't'.repeat(48);
 export const NOW = 1_800_000_000;
-export const MERKLE_CLAIMED_TOPIC = keccak256(
+const MERKLE_CLAIMED_TOPIC = keccak256(
   stringToHex('MerkleClaimed(uint256,address,address,address,uint256)'),
 );
-export const VOUCHER_CLAIMED_TOPIC = keccak256(
+const VOUCHER_CLAIMED_TOPIC = keccak256(
   stringToHex('VoucherClaimed(uint256,bytes32,address,address,address,uint256)'),
 );
 
@@ -470,13 +470,13 @@ export function encodeBase58(bytes: Uint8Array): string {
   return encoded;
 }
 
-export function encodeClaimData(to: EvmAddress, amount: bigint): Hex {
+function encodeClaimData(to: EvmAddress, amount: bigint): Hex {
   const toWord = to.slice(2).padStart(64, '0');
   const amountWord = amount.toString(16).padStart(64, '0');
   return `0x${toWord}${amountWord}` as Hex;
 }
 
-export function encodeVoucherClaimData(account: EvmAddress, to: EvmAddress, amount: bigint): Hex {
+function encodeVoucherClaimData(account: EvmAddress, to: EvmAddress, amount: bigint): Hex {
   return `0x${account.slice(2).padStart(64, '0')}${to
     .slice(2)
     .padStart(64, '0')}${amount.toString(16).padStart(64, '0')}` as Hex;

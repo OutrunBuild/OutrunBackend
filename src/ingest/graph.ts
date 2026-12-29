@@ -84,7 +84,7 @@ export function emptyTreasuryEventCursors(seq = 0n): TreasuryEventCursors {
 }
 
 /** Graph head + deployment identity for the treasury event feed. */
-export type TreasuryFeedHead = {
+type TreasuryFeedHead = {
   /** Latest block the subgraph has indexed. */
   block: bigint;
   /** Subgraph deployment id: changes on every full reindex/graft. */
@@ -92,7 +92,7 @@ export type TreasuryFeedHead = {
 };
 
 /** A page of treasury-invalidation events, deduped to the verses they touch. */
-export type TreasuryEventPage = {
+type TreasuryEventPage = {
   /** Distinct verses with a balance-changing event after the cursor. */
   verseIds: bigint[];
   /** Per-feed cursors after this page (last consumed seq). */
@@ -308,7 +308,7 @@ export type SubgraphFailure =
   | { kind: 'graphql'; chainId: number; errors: readonly { message: string }[] };
 
 /** Callers with a different error contract (runtime's governor reader) supply this. */
-export type SubgraphErrorFactory = (failure: SubgraphFailure) => Error;
+type SubgraphErrorFactory = (failure: SubgraphFailure) => Error;
 
 function graphErrorOf(failure: SubgraphFailure): Error {
   switch (failure.kind) {

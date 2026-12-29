@@ -5,7 +5,7 @@
 // exactly once at this boundary; they never pass through Number.
 import type { Pool } from 'pg';
 
-export type Watermark = {
+type Watermark = {
   lastActivityTs: bigint;
   lastActivityVerse: bigint | null;
 };
@@ -87,7 +87,7 @@ export function createWatermarkStore(pool: Pool): WatermarkStore {
   };
 }
 
-export type HeartbeatOptions = {
+type HeartbeatOptions = {
   /** service_heartbeat.id; one row per id (default: the worker's own beat). */
   id?: string;
   note?: string;

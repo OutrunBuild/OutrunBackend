@@ -107,7 +107,7 @@ export async function queryLong<Row extends QueryResultRow>(
  * Retry a deadlock (40P01) exactly once. The operation is re-run
  * only for a deadlock; every other failure propagates unchanged.
  */
-export async function withDeadlockRetry<T>(run: () => Promise<T>): Promise<T> {
+async function withDeadlockRetry<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (error) {

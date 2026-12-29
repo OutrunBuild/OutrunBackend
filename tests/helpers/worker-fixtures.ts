@@ -125,7 +125,7 @@ export const idleReader: GraphReader = {
   },
 };
 
-export const idlePriceReader: PriceGraphReader = {
+const idlePriceReader: PriceGraphReader = {
   async fetchHourBuckets() {
     return [];
   },
@@ -275,7 +275,7 @@ export async function waitFor(
   throw new Error('condition not reached before the deadline');
 }
 
-export type CapturedLog = Record<string, unknown> & { msg: string };
+type CapturedLog = Record<string, unknown> & { msg: string };
 
 /** Records the worker's log lines so a swallowed failure can be observed. */
 export function capturingLogger(level: string): { logger: Logger; logs: CapturedLog[] } {

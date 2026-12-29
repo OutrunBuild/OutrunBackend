@@ -37,7 +37,7 @@ export function isDefinitiveSignerFailure(error: unknown): boolean {
   return false;
 }
 
-export interface MerkleSignRequest {
+interface MerkleSignRequest {
   kind: 'merkle';
   appDomain: string;
   environment: string;
@@ -52,7 +52,7 @@ export interface MerkleSignRequest {
   credit: EvmAddress;
 }
 
-export interface VoucherSignRequest {
+interface VoucherSignRequest {
   kind: 'voucher';
   appDomain: string;
   environment: string;
@@ -213,7 +213,7 @@ export function createUnavailableSigner(reason: string): ClaimSigner {
   };
 }
 
-export interface LocalSignerOptions {
+interface LocalSignerOptions {
   privateKey: Hex;
   environment: 'testnet' | 'mainnet';
   nodeEnv?: string | undefined;
@@ -247,7 +247,7 @@ export interface KmsSignClient {
   }): Promise<{ Signature: Uint8Array }>;
 }
 
-export interface AwsKmsSignerOptions {
+interface AwsKmsSignerOptions {
   keyArn: string;
   client: KmsSignClient;
 }
@@ -326,7 +326,7 @@ export function createAwsKmsSigner(options: AwsKmsSignerOptions): ClaimSigner {
   };
 }
 
-export interface RemoteClaimSignerOptions {
+interface RemoteClaimSignerOptions {
   baseUrl: string;
   token: string;
   kind: 'evm' | 'voucher';
@@ -533,7 +533,7 @@ export function createRemoteClaimSigner(options: RemoteClaimSignerOptions): Clai
   };
 }
 
-export interface SignerProviderConfig {
+interface SignerProviderConfig {
   provider: 'local' | 'aws-kms';
   environment: 'testnet' | 'mainnet';
   nodeEnv?: string | undefined;

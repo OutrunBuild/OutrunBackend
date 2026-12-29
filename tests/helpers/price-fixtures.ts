@@ -21,20 +21,20 @@ export const CHAIN_A = 421614;
 export const CHAIN_B = 84532;
 export const CHAIN_C = 11155111;
 // Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
-export const UUSD = (
+const UUSD = (
   JSON.parse(readFileSync(new URL('../../config/chains.json', import.meta.url), 'utf8')) as {
     chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
   }
 ).chains[String(CHAIN_A)].treasuryWhitelist
   .find((t) => t.symbol === 'UUSD')!
   .address.toLowerCase();
-export const MEMECOIN = '0x00000000000000000000000000000000000000aa';
+const MEMECOIN = '0x00000000000000000000000000000000000000aa';
 export const OTHER_A = '0x00000000000000000000000000000000000000b1';
 export const OTHER_B = '0x00000000000000000000000000000000000000b2';
 export const E18 = 10n ** 18n;
 export const Q96 = 1n << 96n; // sqrt price 1.0
 export const Q97 = 1n << 97n; // sqrt price 4.0 (sqrtPriceX96² = 4 × 2^192)
-export const silentLogger = pino({ enabled: false });
+const silentLogger = pino({ enabled: false });
 
 // ---------------------------------------------------------------------------
 // Fake Graph port (one per chain): rolling-hour keyset + main-pool batch reads
@@ -60,7 +60,7 @@ export type FakePool = {
 export type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
 /** Faithful graph-node semantics for `hourStart_gte` + `hourStart_lt` + `id_gt` + first. */
-export function hourKeysetPage(hours: FakeHour[], variables: Record<string, unknown>): FakeHour[] {
+function hourKeysetPage(hours: FakeHour[], variables: Record<string, unknown>): FakeHour[] {
   const since = BigInt(String(variables.since));
   const until = variables.until === undefined ? null : BigInt(String(variables.until));
   const afterId = String(variables.afterId ?? '');

@@ -14,14 +14,14 @@ import { errorMessageOf } from './redact.ts';
 
 const RECONCILE_ADVISORY_LOCK_ID = '847392615204';
 
-export interface ClaimReconcileRuntime {
+interface ClaimReconcileRuntime {
   config: ClaimPolicyConfig;
   pool: Pool;
   service: ClaimService;
   ownsPool: boolean;
 }
 
-export interface ClaimReconcileRuntimeDeps {
+interface ClaimReconcileRuntimeDeps {
   pool?: Pool | undefined;
   createPool?: ((databaseUrl: string, max: number) => Pool) | undefined;
   readers?: Map<number, ChainReader> | undefined;

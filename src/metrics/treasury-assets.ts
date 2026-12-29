@@ -23,7 +23,7 @@ export const WHITELIST = ['UUSD', 'UETH', 'UBNB', 'USDC', 'USDT', 'WETH', 'WBNB'
 export type TreasurySymbol = (typeof WHITELIST)[number];
 
 /** `uusd`/`stable`: fixed 1; `native`: ETH-family feed; `bnb`: BNB-family feed. */
-export type TreasuryPriceFamily = 'uusd' | 'native' | 'stable' | 'bnb';
+type TreasuryPriceFamily = 'uusd' | 'native' | 'stable' | 'bnb';
 
 const PRICE_FAMILIES: ReadonlySet<string> = new Set<TreasuryPriceFamily>([
   'uusd',
@@ -133,7 +133,7 @@ export function buildWhitelist(
 export const USD_SCALE = 100_000_000n;
 
 /** The subset of a whitelist entry the raise-asset resolution needs. */
-export type RaiseAssetEntry = { symbol: string; address: string };
+type RaiseAssetEntry = { symbol: string; address: string };
 
 /** Resolves the Graph/pool uAsset address of one chain to its `raise_asset` symbol. */
 export type RaiseAssetResolver = (chainId: number, uAsset: string) => string | null;
@@ -188,7 +188,7 @@ export type TreasuryFeedPrices = {
  */
 export type TreasuryPriceSnapshot = Readonly<Record<number, TreasuryFeedPrices | undefined>>;
 
-export type TreasuryValuation = {
+type TreasuryValuation = {
   /** Σ price × balance, 6-decimal USD micros (the treasury_usd scale). */
   usdMicros: bigint;
   /** Held whitelisted assets with no price this pass; excluded from the sum. */
@@ -201,7 +201,7 @@ const FEED_OF: Record<'native' | 'bnb', keyof TreasuryFeedPrices> = {
 };
 
 /** Resolves the current USD price of one asset, or null when it has none. */
-export type TreasuryPriceResolver = (asset: TreasuryAssetSpec) => bigint | null;
+type TreasuryPriceResolver = (asset: TreasuryAssetSpec) => bigint | null;
 
 /**
  * Build the price resolver for one valuation context (a verse's landed chains

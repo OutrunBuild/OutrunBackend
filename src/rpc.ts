@@ -12,9 +12,9 @@ import {
 } from 'viem';
 
 /** The canonical multicall3 deployment shared by every supported chain. */
-export const CANONICAL_MULTICALL3: Address = '0xca11bde05977b3631167028862be2a173976ca11';
+const CANONICAL_MULTICALL3: Address = '0xca11bde05977b3631167028862be2a173976ca11';
 
-export type OutrunChainOptions = {
+type OutrunChainOptions = {
   /** Chain display name; defaults to `outrun-${chainId}`. */
   name?: string;
   /** Include the canonical multicall3 deployment; defaults to true. */
@@ -22,7 +22,7 @@ export type OutrunChainOptions = {
 };
 
 /** Build the chain descriptor every Outrun RPC client uses. */
-export function outrunChain(
+function outrunChain(
   chainId: number,
   rpcUrls: readonly string[],
   options: OutrunChainOptions = {},

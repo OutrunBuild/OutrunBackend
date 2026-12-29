@@ -22,7 +22,7 @@ import type { CandidateRow, ChainReportState, InsertOutcome, ReconcileDeps } fro
  * already durable, so the structure lane still performs the insert/omni work;
  * if the queue write fails nothing is inserted (the next round retries).
  */
-export async function insertMissingRow(
+async function insertMissingRow(
   deps: ReconcileDeps,
   log: Logger,
   graphRow: VerseRow,

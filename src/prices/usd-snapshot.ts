@@ -61,16 +61,16 @@ export type UsdPriceTable = {
   bnb: null;
 };
 
-export type UsdSnapshot = {
+type UsdSnapshot = {
   readonly priceFamily: Readonly<UsdPriceTable>;
 };
 
 /** The snapshot before any feed read: par families priced, native unpriced. */
-export const EMPTY_USD_SNAPSHOT: UsdSnapshot = {
+const EMPTY_USD_SNAPSHOT: UsdSnapshot = {
   priceFamily: { uusd: USD_SCALE, native: null, stable: USD_SCALE, bnb: null },
 };
 
-export type UsdSnapshotDeps = {
+type UsdSnapshotDeps = {
   /** Client on the native-family feed chain; null when no feed is configured. */
   client: PublicClient | null;
   /** ETH-family USD aggregator; null when the chain set has no such feed. */

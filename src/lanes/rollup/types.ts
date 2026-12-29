@@ -59,7 +59,7 @@ export type VaultPayload = {
   startRate7d: string;
 };
 
-export type VerseIdPayload = { verseId: string; yieldVault: string | null };
+type VerseIdPayload = { verseId: string; yieldVault: string | null };
 
 export type RollupGraphData = {
   vaults?: VaultPayload[];

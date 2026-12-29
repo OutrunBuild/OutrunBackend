@@ -83,7 +83,7 @@ export async function readAprState(pool: Pool, chainId: number): Promise<AprStat
   };
 }
 
-export type AprPageOutcome = {
+type AprPageOutcome = {
   /** The mapping read failed: no row state on this page can be trusted. */
   readFailed: boolean;
   /** False when at least one row could not be settled (write failed or row missing). */
@@ -94,7 +94,7 @@ export type AprPageOutcome = {
   minUnsettleAnchor: bigint | null;
 };
 
-export type AprPageWriter = (
+type AprPageWriter = (
   chainId: number,
   vaults: readonly RollupVault[],
   sourceFresh: boolean,

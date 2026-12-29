@@ -62,7 +62,7 @@ const UASSET_CONTRACT_KEYS = ['UAsset.UUSD', 'UAsset.UETH', 'UAsset.UBNB'] as co
 const WORKER_POOL_MAX = 8;
 
 /** The per-chain lane wiring derived from config/chains.json. */
-export type LaneChain = {
+type LaneChain = {
   chainId: number;
   /** The chain's ordered `rpc.public` list: first entry preferred, the rest failover. */
   rpcUrls: string[];
@@ -91,7 +91,7 @@ export type Runtime = {
   };
 };
 
-export type RuntimeOptions = {
+type RuntimeOptions = {
   /** Override the ETH/BNB feed snapshot (×1e8), supplied by the host. */
   prices?: () => TreasuryPriceSnapshot;
   /** Override the Chainlink reader (tests inject a fake transport). */

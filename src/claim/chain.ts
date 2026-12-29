@@ -92,7 +92,7 @@ function toAddress(value: unknown): EvmAddress {
   return String(value).toLowerCase() as EvmAddress;
 }
 
-export interface ViemChainReaderOptions {
+interface ViemChainReaderOptions {
   chainId: number;
   rpcUrl: string;
   distributor: EvmAddress;

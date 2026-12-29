@@ -36,7 +36,7 @@ export type PriceGraphReader = {
   ): Promise<Map<string, PricePool>>;
 };
 
-export type PoolPayload = {
+type PoolPayload = {
   verseId: string;
   currency0: string;
   currency1: string;

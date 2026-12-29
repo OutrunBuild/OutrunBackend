@@ -4,10 +4,10 @@ import { hashTypedData, verifyMessage, verifyTypedData, type Hex } from 'viem';
 
 import type { EvmAddress } from './chains.ts';
 
-export const AIRDROP_DOMAIN_NAME = 'OutrunAirdrop';
-export const AIRDROP_DOMAIN_VERSION = '1';
-export const DISTRIBUTOR_DOMAIN_NAME = 'GenesisCreditDistributor';
-export const DISTRIBUTOR_DOMAIN_VERSION = '1';
+const AIRDROP_DOMAIN_NAME = 'OutrunAirdrop';
+const AIRDROP_DOMAIN_VERSION = '1';
+const DISTRIBUTOR_DOMAIN_NAME = 'GenesisCreditDistributor';
+const DISTRIBUTOR_DOMAIN_VERSION = '1';
 
 export const CLAIM_CHAIN_INTENT_TYPES = {
   ClaimChainIntent: [
@@ -44,7 +44,7 @@ export const AIRDROP_ACCOUNT_LOOKUP_TYPES = {
   ],
 } as const;
 
-export const MERKLE_CLAIM_TYPES = {
+const MERKLE_CLAIM_TYPES = {
   MerkleClaim: [
     { name: 'campaignId', type: 'uint256' },
     { name: 'credit', type: 'address' },
@@ -53,7 +53,7 @@ export const MERKLE_CLAIM_TYPES = {
   ],
 } as const;
 
-export const VOUCHER_CLAIM_TYPES = {
+const VOUCHER_CLAIM_TYPES = {
   VoucherClaim: [
     { name: 'poolId', type: 'uint256' },
     { name: 'voucherId', type: 'bytes32' },
@@ -64,7 +64,7 @@ export const VOUCHER_CLAIM_TYPES = {
   ],
 } as const;
 
-export interface ClaimChainIntentMessage {
+interface ClaimChainIntentMessage {
   appDomain: string;
   environment: string;
   campaignId: bigint;
@@ -74,7 +74,7 @@ export interface ClaimChainIntentMessage {
   deadline: number;
 }
 
-export interface VoucherAuthorizationIntentMessage {
+interface VoucherAuthorizationIntentMessage {
   appDomain: string;
   environment: string;
   poolId: bigint;
@@ -85,7 +85,7 @@ export interface VoucherAuthorizationIntentMessage {
   deadline: number;
 }
 
-export interface AirdropAccountLookupMessage {
+interface AirdropAccountLookupMessage {
   appDomain: string;
   environment: string;
   account: EvmAddress;
@@ -101,7 +101,7 @@ export function airdropDomain(targetChainId: number) {
   } as const;
 }
 
-export function distributorDomain(chainId: number, verifyingContract: EvmAddress) {
+function distributorDomain(chainId: number, verifyingContract: EvmAddress) {
   return {
     name: DISTRIBUTOR_DOMAIN_NAME,
     version: DISTRIBUTOR_DOMAIN_VERSION,
@@ -232,7 +232,7 @@ export function buildSolanaLookupMessage(input: {
   ].join('\n');
 }
 
-export async function verifyBindingEvmSignature(
+async function verifyBindingEvmSignature(
   message: string,
   evmAddress: EvmAddress,
   signature: Hex,
@@ -264,7 +264,7 @@ export function verifyEd25519Signature(
   }
 }
 
-export interface BindingProof {
+interface BindingProof {
   appDomain: string;
   environment: string;
   poolId: bigint;

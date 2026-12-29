@@ -88,9 +88,9 @@ export type FakeVerse = {
   lastActivityAt: string;
 };
 
-export type RecordedRequest = { query: string; variables: Record<string, unknown> };
+type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
-export type GraphMode = 'ok' | 'probe-error' | 'probe-zeros' | 'probe-no-debt' | 'probe-no-credit';
+type GraphMode = 'ok' | 'probe-error' | 'probe-zeros' | 'probe-no-debt' | 'probe-no-credit';
 
 export function fakeVerse(p: {
   chainId: number;
@@ -234,11 +234,11 @@ export class FakeGraph {
 // Fake RPC port (JSON-RPC over node:http, behind the real viem http transport)
 // ---------------------------------------------------------------------------
 
-export type InnerCallLog = { to: string; fn: string };
+type InnerCallLog = { to: string; fn: string };
 
 /** A deliberately-small prefix of IMemeverseLauncher.Memeverse (decode-safe:
  *  viem ignores tuple tail fields past the declared components). */
-export function memeverseTuple(memecoin: string): Record<string, string | number | boolean> {
+function memeverseTuple(memecoin: string): Record<string, string | number | boolean> {
   return {
     name: 'Memecoin',
     symbol: 'MEME',
@@ -382,7 +382,7 @@ export class FakeRpc {
   }
 }
 
-export function decodeInner(data: `0x${string}`): {
+function decodeInner(data: `0x${string}`): {
   abi: Abi;
   functionName: string;
   args: readonly unknown[];
@@ -464,7 +464,7 @@ export async function setupWorld(rowsA: FakeVerse[] = [], rowsB: FakeVerse[] = [
   return { pool, graphA, graphB, graphC, rpc, deps, run: () => runStructureLane(deps) };
 }
 
-export type MetricsRow = {
+type MetricsRow = {
   verse_id: string;
   chain_id: number;
   stage: string;
@@ -537,7 +537,7 @@ export async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 6_0
   throw new Error('condition not reached before the deadline');
 }
 
-export type ThresholdRow = { chain_id: number; u_asset: string; min_total_fund: string | null };
+type ThresholdRow = { chain_id: number; u_asset: string; min_total_fund: string | null };
 
 export async function thresholdRows(pool: Pool): Promise<ThresholdRow[]> {
   const { rows } = await pool.query<ThresholdRow>(

@@ -22,14 +22,14 @@ import { Client, Pool } from 'pg';
 import { parseChainsConfig } from './config.ts';
 import { logger } from './logger.ts';
 
-export type SeedOptions = {
+type SeedOptions = {
   /** Number of rows to insert (verse × chain rows, not distinct verses). */
   synthetic: number;
   /** Chains to spread the rows over; defaults to config/chains.json's set. */
   chains?: readonly number[];
 };
 
-export type SeedResult = { inserted: number };
+type SeedResult = { inserted: number };
 
 /** Per-verse values are derived from this index inside the single statement. */
 const SEED_SQL = `
@@ -120,7 +120,7 @@ FROM calc c
 ON CONFLICT (verse_id) DO NOTHING`;
 
 /** Chain ids from config/chains.json, without requiring the runtime env. */
-export function configuredChainIds(): number[] {
+function configuredChainIds(): number[] {
   const raw = readFileSync(new URL('../config/chains.json', import.meta.url), 'utf8');
   return parseChainsConfig(JSON.parse(raw))
     .map((entry) => entry.chainId)

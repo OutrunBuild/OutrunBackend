@@ -3,7 +3,7 @@ export type ClaimChainKey = 'ethereum' | 'base' | 'bsc';
 export type ClaimChainStatus = 'active' | 'paused' | 'not_started' | 'ended' | 'unavailable';
 export type EvmAddress = `0x${string}`;
 
-export type ChainIdMap = Readonly<Record<ClaimChainKey, number | null>>;
+type ChainIdMap = Readonly<Record<ClaimChainKey, number | null>>;
 
 // The runtime instance only serves testnet; mainnet definitions exist so the
 // same configuration model is exercised by tests before the production launch.
@@ -19,7 +19,7 @@ export const CHAIN_DISPLAY_NAMES: Readonly<
   mainnet: { ethereum: 'Ethereum', bsc: 'BNB Chain', base: 'Base' },
 };
 
-export const CHAIN_KEY_ORDER: readonly ClaimChainKey[] = ['ethereum', 'base', 'bsc'];
+const CHAIN_KEY_ORDER: readonly ClaimChainKey[] = ['ethereum', 'base', 'bsc'];
 
 export function resolveChainId(environment: ClaimEnvironment, key: ClaimChainKey): number | null {
   return ENVIRONMENT_CHAINS[environment][key];

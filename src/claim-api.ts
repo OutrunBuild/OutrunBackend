@@ -27,7 +27,7 @@ function requireEnv(env: Record<string, string | undefined>, name: string): stri
   return value;
 }
 
-export interface ClaimRuntimeDeps {
+interface ClaimRuntimeDeps {
   pool?: Pool;
   createPool?: (databaseUrl: string) => Pool;
   readers?: Map<number, ChainReader>;
@@ -36,7 +36,7 @@ export interface ClaimRuntimeDeps {
   kmsLoader?: KmsModuleLoader;
 }
 
-export interface ClaimRuntime {
+interface ClaimRuntime {
   service: ClaimService;
   server: ClaimServer;
   config: ClaimConfig;
@@ -130,7 +130,7 @@ export async function buildClaimRuntime(
   return { service, server, config };
 }
 
-export interface ClaimShutdownDeps {
+interface ClaimShutdownDeps {
   server: ClaimServer;
   pool: Pick<Pool, 'end'>;
   graceMs: number;
@@ -233,7 +233,7 @@ function readFlag(args: string[], name: string): string | null {
   return args[index + 1] ?? null;
 }
 
-export interface ClaimCliDeps {
+interface ClaimCliDeps {
   createPool?: ((databaseUrl: string) => Pool) | undefined;
   print?: ((value: unknown) => void) | undefined;
   runServe?: (() => Promise<void>) | undefined;

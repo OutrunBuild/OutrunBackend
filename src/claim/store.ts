@@ -30,7 +30,7 @@ export interface SnapshotRow {
   createdAt: string;
 }
 
-export interface AllocationRecord extends EvmAllocationRow {
+interface AllocationRecord extends EvmAllocationRow {
   environment: string;
   campaignId: bigint;
 }
@@ -47,7 +47,7 @@ export interface ChainLockRecord {
   lockedAt: string;
 }
 
-export interface ChainLeaseRecord {
+interface ChainLeaseRecord {
   environment: string;
   campaignId: bigint;
   account: EvmAddress;
@@ -58,17 +58,17 @@ export interface ChainLeaseRecord {
   createdAt: string;
 }
 
-export interface SyncStateRecord {
+interface SyncStateRecord {
   finalizedBlock: bigint;
   finalizedBlockHash: Hex | null;
 }
 
-export interface FinalizedCheckpointRecord {
+interface FinalizedCheckpointRecord {
   finalizedBlock: bigint;
   finalizedBlockHash: Hex;
 }
 
-export interface ActiveClaimAnchor {
+interface ActiveClaimAnchor {
   campaignId: bigint;
   account: EvmAddress;
   txHash: Hex;
@@ -76,7 +76,7 @@ export interface ActiveClaimAnchor {
   blockHash: Hex | null;
 }
 
-export interface ActiveVoucherAnchor {
+interface ActiveVoucherAnchor {
   poolId: bigint;
   voucherId: Hex;
   txHash: Hex;
@@ -99,7 +99,7 @@ export interface BindingRecord {
   createdAt: string;
 }
 
-export interface ClaimRecord {
+interface ClaimRecord {
   environment: string;
   campaignId: bigint;
   account: EvmAddress;
@@ -113,7 +113,7 @@ export interface ClaimRecord {
   orphanedAt: string | null;
 }
 
-export interface VoucherRecord {
+interface VoucherRecord {
   environment: string;
   poolId: bigint;
   voucherId: Hex;
@@ -128,7 +128,7 @@ export interface VoucherRecord {
   orphanedAt: string | null;
 }
 
-export interface IntentRecord {
+interface IntentRecord {
   id: number;
   environment: string;
   action: 'merkle_authorize' | 'solana_bind' | 'voucher_authorize';
@@ -157,7 +157,7 @@ function toBytesHex(value: unknown): Hex {
   throw new Error('invalid bytea value');
 }
 
-export function mapSnapshot(row: Record<string, unknown>): SnapshotRow {
+function mapSnapshot(row: Record<string, unknown>): SnapshotRow {
   return {
     id: Number(row.id),
     environment: String(row.environment),
@@ -181,7 +181,7 @@ export function mapSnapshot(row: Record<string, unknown>): SnapshotRow {
   };
 }
 
-export function mapAllocation(row: Record<string, unknown>): AllocationRecord {
+function mapAllocation(row: Record<string, unknown>): AllocationRecord {
   return {
     environment: String(row.environment),
     campaignId: BigInt(String(row.campaign_id)),
@@ -196,7 +196,7 @@ export function mapAllocation(row: Record<string, unknown>): AllocationRecord {
   };
 }
 
-export function mapSolanaAllocation(row: Record<string, unknown>): SolanaAllocationRecord {
+function mapSolanaAllocation(row: Record<string, unknown>): SolanaAllocationRecord {
   return {
     environment: String(row.environment),
     poolId: BigInt(String(row.pool_id)),
@@ -212,7 +212,7 @@ export function mapSolanaAllocation(row: Record<string, unknown>): SolanaAllocat
   };
 }
 
-export function mapLock(row: Record<string, unknown>): ChainLockRecord {
+function mapLock(row: Record<string, unknown>): ChainLockRecord {
   return {
     environment: String(row.environment),
     campaignId: BigInt(String(row.campaign_id)),
@@ -222,7 +222,7 @@ export function mapLock(row: Record<string, unknown>): ChainLockRecord {
   };
 }
 
-export function mapLease(row: Record<string, unknown>): ChainLeaseRecord {
+function mapLease(row: Record<string, unknown>): ChainLeaseRecord {
   return {
     environment: String(row.environment),
     campaignId: BigInt(String(row.campaign_id)),
@@ -235,7 +235,7 @@ export function mapLease(row: Record<string, unknown>): ChainLeaseRecord {
   };
 }
 
-export function mapBinding(row: Record<string, unknown>): BindingRecord {
+function mapBinding(row: Record<string, unknown>): BindingRecord {
   return {
     environment: String(row.environment),
     poolId: BigInt(String(row.pool_id)),
@@ -262,7 +262,7 @@ export function mapBinding(row: Record<string, unknown>): BindingRecord {
   };
 }
 
-export function mapClaimRecord(row: Record<string, unknown>): ClaimRecord {
+function mapClaimRecord(row: Record<string, unknown>): ClaimRecord {
   return {
     environment: String(row.environment),
     campaignId: BigInt(String(row.campaign_id)),
@@ -282,7 +282,7 @@ export function mapClaimRecord(row: Record<string, unknown>): ClaimRecord {
   };
 }
 
-export function mapVoucherRecord(row: Record<string, unknown>): VoucherRecord {
+function mapVoucherRecord(row: Record<string, unknown>): VoucherRecord {
   return {
     environment: String(row.environment),
     poolId: BigInt(String(row.pool_id)),
@@ -303,7 +303,7 @@ export function mapVoucherRecord(row: Record<string, unknown>): VoucherRecord {
   };
 }
 
-export function mapSyncState(row: Record<string, unknown>): SyncStateRecord {
+function mapSyncState(row: Record<string, unknown>): SyncStateRecord {
   return {
     finalizedBlock: BigInt(String(row.finalized_block)),
     finalizedBlockHash:
@@ -313,14 +313,14 @@ export function mapSyncState(row: Record<string, unknown>): SyncStateRecord {
   };
 }
 
-export function mapFinalizedCheckpoint(row: Record<string, unknown>): FinalizedCheckpointRecord {
+function mapFinalizedCheckpoint(row: Record<string, unknown>): FinalizedCheckpointRecord {
   return {
     finalizedBlock: BigInt(String(row.block_number)),
     finalizedBlockHash: String(row.block_hash).toLowerCase() as Hex,
   };
 }
 
-export function mapIntent(row: Record<string, unknown>): IntentRecord {
+function mapIntent(row: Record<string, unknown>): IntentRecord {
   return {
     id: Number(row.id),
     environment: String(row.environment),
@@ -336,7 +336,7 @@ export function mapIntent(row: Record<string, unknown>): IntentRecord {
   };
 }
 
-export async function insertAllocations(
+async function insertAllocations(
   client: PoolClient,
   environment: string,
   snapshot: ValidatedSnapshot,
@@ -390,18 +390,18 @@ export async function insertAllocations(
   }
 }
 
-export interface ImportResult {
+interface ImportResult {
   snapshotId: number;
   created: boolean;
   active: boolean;
 }
 
-export interface DependentStateCounts {
+interface DependentStateCounts {
   counts: Record<string, string>;
   total: bigint;
 }
 
-export async function countDependentState(
+async function countDependentState(
   db: Queryable,
   environment: string,
   campaignId: bigint,
@@ -950,7 +950,7 @@ export async function insertBinding(
   return existing;
 }
 
-export interface SolanaVoucherRow {
+interface SolanaVoucherRow {
   poolId: bigint;
   solanaPubkeyHex: Hex;
   solanaAddress: string;
@@ -1603,7 +1603,7 @@ export async function orphanStaleRecordAnchors(
   }
 }
 
-export interface RecoverReconcileReorgInput {
+interface RecoverReconcileReorgInput {
   environment: string;
   chainId: number;
   expectedFinalizedBlock: bigint;
@@ -1613,7 +1613,7 @@ export interface RecoverReconcileReorgInput {
   voucherPoolIds: readonly bigint[];
 }
 
-export interface RecoverReconcileReorgResult {
+interface RecoverReconcileReorgResult {
   recovered: boolean;
   orphanedClaims: number;
   orphanedVouchers: number;
@@ -1742,7 +1742,7 @@ export async function recoverReconcileReorg(
   }
 }
 
-export interface ReconcileChunkInput {
+interface ReconcileChunkInput {
   environment: string;
   chainId: number;
   finalizedBlock: bigint;

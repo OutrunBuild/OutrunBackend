@@ -29,7 +29,7 @@ export function parseReconcileIntervalMs(env: Record<string, string | undefined>
   return intervalMs === 0 ? null : intervalMs;
 }
 
-export interface ReconcileLoop {
+interface ReconcileLoop {
   stop(): Promise<void>;
 }
 

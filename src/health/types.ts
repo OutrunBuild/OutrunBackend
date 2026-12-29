@@ -162,7 +162,7 @@ export type TreasuryState = {
  * last poll; a non-empty list means those chains' income/spend/claim
  * invalidations are not flowing (the DB snapshots will go stale).
  */
-export type TreasuryEventFeedState = {
+type TreasuryEventFeedState = {
   errorChains: number[];
   /** ISO timestamp of the last cursor write (null = never polled). */
   checkedAt: string | null;

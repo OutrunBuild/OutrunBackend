@@ -58,7 +58,7 @@ export const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 // JIT is left at the server default on purpose: the long statements turn it off
 // themselves inside queryLong, and the suite must exercise that path instead of
 // hiding it behind a pool-wide override.
-export const poolConfig = { connectionString: databaseUrl };
+const poolConfig = { connectionString: databaseUrl };
 
 // ---------------------------------------------------------------------------
 // Fake ports: balances (the only RPC surface) + governor resolution (Graph)

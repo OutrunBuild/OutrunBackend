@@ -72,7 +72,7 @@ export type BackfillDeps = {
   logger?: Logger;
 };
 
-export type ChainBackfillResult = {
+type ChainBackfillResult = {
   chainId: number;
   scanned: number;
   /** Rows inserted or refreshed (the version guard allowed this snapshot). */
@@ -89,9 +89,9 @@ export type ChainBackfillResult = {
   done: boolean;
 };
 
-export type BackfillResult = { chains: ChainBackfillResult[] };
+type BackfillResult = { chains: ChainBackfillResult[] };
 
-export type BackfillArgs = { chain?: number; limit?: number; rate?: number };
+type BackfillArgs = { chain?: number; limit?: number; rate?: number };
 
 function errorMessage(error: unknown): string {
   return errorMessageOf(error);

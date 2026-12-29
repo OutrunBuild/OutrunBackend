@@ -35,7 +35,7 @@ const MAX_ACCOUNT_CACHE_ENTRIES = 2_000;
 const PREAUTH_GLOBAL_MAX = 120;
 const PREAUTH_IP_MAX = 30;
 
-export interface ClaimServerDeps {
+interface ClaimServerDeps {
   service: ClaimService;
   config: ClaimConfig;
   logger?: Logger | undefined;

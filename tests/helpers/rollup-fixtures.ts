@@ -25,7 +25,7 @@ export const MINUTE = 60n;
 export const HOUR = 3600n;
 export const DAY = 86400n;
 export const E18 = 10n ** 18n;
-export const silentLogger = pino({ enabled: false });
+const silentLogger = pino({ enabled: false });
 
 export const VAULT_1 = '0x00000000000000000000000000000000000000a1';
 export const VAULT_2 = '0x00000000000000000000000000000000000000a2';
@@ -58,7 +58,7 @@ export type FakeVault = {
 
 export type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
-export function page<T extends { id: string }>(
+function page<T extends { id: string }>(
   rows: T[],
   variables: Record<string, unknown>,
   keep: (row: T) => boolean,

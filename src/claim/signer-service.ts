@@ -38,10 +38,10 @@ import {
   type SnapshotRow,
 } from './store.ts';
 
-export const DEFAULT_SIGNER_SERVICE_HOST = '127.0.0.1';
-export const DEFAULT_SIGNER_SERVICE_PORT = 4180;
-export const DEFAULT_SIGNER_SERVICE_MAX_DEADLINE_SECONDS = 900;
-export const DEFAULT_SIGNER_SERVICE_DB_POOL_MAX = 2;
+const DEFAULT_SIGNER_SERVICE_HOST = '127.0.0.1';
+const DEFAULT_SIGNER_SERVICE_PORT = 4180;
+const DEFAULT_SIGNER_SERVICE_MAX_DEADLINE_SECONDS = 900;
+const DEFAULT_SIGNER_SERVICE_DB_POOL_MAX = 2;
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -55,7 +55,7 @@ function isLoopbackHost(host: string): boolean {
   );
 }
 
-export interface SignerServiceTlsServerConfig {
+interface SignerServiceTlsServerConfig {
   cert: string;
   key: string;
   ca: string;
@@ -195,7 +195,7 @@ export function loadSignerServiceConfig(
   };
 }
 
-export interface SignerServiceDeps {
+interface SignerServiceDeps {
   config: SignerServiceConfig;
   claimConfig: ClaimPolicyConfig;
   pool: Pool;
