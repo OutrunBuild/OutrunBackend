@@ -248,10 +248,10 @@ export function checkCrossRepo(
     .map(Number)
     .sort((a, b) => a - b);
 
-  const chainsTs = readFileSync(join(frontendRoot, 'lib', 'web3', 'chains.ts'), 'utf8');
-  const idsMatch = /TESTNET_CHAIN_IDS\s*=\s*\[([^\]]*)\]/.exec(chainsTs);
+  const chainIdsTs = readFileSync(join(frontendRoot, 'lib', 'web3', 'chain-ids.ts'), 'utf8');
+  const idsMatch = /TESTNET_CHAIN_IDS\s*=\s*\[([^\]]*)\]/.exec(chainIdsTs);
   if (idsMatch === null) {
-    problems.push('frontend lib/web3/chains.ts does not export TESTNET_CHAIN_IDS');
+    problems.push('frontend lib/web3/chain-ids.ts does not define TESTNET_CHAIN_IDS');
   } else {
     const frontendIds = [...idsMatch[1]!.matchAll(/\d+/g)]
       .map((match) => Number(match[0]))

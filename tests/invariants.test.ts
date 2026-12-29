@@ -127,9 +127,10 @@ describe('checkCrossRepo', () => {
   function setupFrontend(chainIds: string, contracts: Record<string, string>): void {
     write('config/chains.json', JSON.stringify(backend));
     write(
-      'OutrunDapp/lib/web3/chains.ts',
+      'OutrunDapp/lib/web3/chain-ids.ts',
       `export const TESTNET_CHAIN_IDS = [${chainIds}] as const;\n`,
     );
+    write('OutrunDapp/lib/web3/chains.ts', "export { TESTNET_CHAIN_IDS } from './chain-ids';\n");
     write('OutrunDapp/deployments/1.json', JSON.stringify({ chainId: 1, contracts }));
     for (const name of ['recompute.json', 'heartbeat-note.json', 'schema.json']) {
       write(`contracts/${name}`, '{"fixture":true}');
