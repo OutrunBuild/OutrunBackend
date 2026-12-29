@@ -292,7 +292,7 @@ The manifest mirrors the OutrunDapp testnet deployments and is a cross-repo
 contract. Keep it aligned with:
 
 - Chain ids, names, environments:
-  `OutrunDapp/lib/web3/chains.ts` (`TESTNET_CHAIN_IDS = [421614, 84532,
+  `OutrunDapp/lib/web3/chain-ids.ts` (`TESTNET_CHAIN_IDS = [421614, 84532,
   11155111]`).
 - Public RPC defaults: `OutrunDapp/lib/web3/browser-rpc.ts`. `rpc.public` is
   ordered — the first entry is preferred and the rest are failover. These are
