@@ -1,6 +1,7 @@
 # 需求草案：创世真实资金成盘门槛与 GenesisCredit 子上限（OutrunBackend）
 
 > 状态：已实现于当前工作树，待上游合约与子图部署后联调。
+> 迁移说明（2026-12-29）：开发阶段迁移已合并为单基线 `migrations/001_init.sql`，下文 `019_credit_interest.sql` 仅作为当时的实现记录保留。
 > 上游真源：`../Memeverse/docs/requirements/genesis-credit-real-fund-requirement.md` 与合入后的 `../Memeverse/docs/spec/**`；子图真源在 `../OutrunDapp/subgraph/**`。本仓契约见 `docs/spec.md`、`contracts/schema.json`、`migrations/.manifest.json`。
 
 ## 1. 结论：后端需要改，但只需最小改动面

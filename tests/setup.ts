@@ -64,18 +64,16 @@ async function probeDrift(): Promise<void> {
                            AND NOT attisdropped) AS drifted`,
     );
     if (!rows[0]?.drifted) return;
-    // A ledger missing the backfill_cursor migration also lacks the column and
-    // plain `up` heals that state — only warn when the ledger records that
-    // migration. No ledger table at all: nothing was applied, stay quiet (the
-    // suites surface any reverse drift on their own).
+    // Warn only when the baseline is recorded but the current schema column is
+    // missing. No ledger table at all means nothing was applied yet.
     const ledger = await pool
       .query<{ ok: boolean }>(
-        `SELECT EXISTS (SELECT 1 FROM pgmigrations WHERE name = '002_backfill_cursor') AS ok`,
+        `SELECT EXISTS (SELECT 1 FROM pgmigrations WHERE name = '001_init') AS ok`,
       )
       .catch(() => ({ rows: [{ ok: false }] }));
     if (!ledger.rows[0]?.ok) return;
     console.warn(
-      '[setup] test database drifted from its migration ledger (pgmigrations applied 002_backfill_cursor ' +
+      '[setup] test database drifted from its migration ledger (pgmigrations applied 001_init ' +
         'but sync_state lacks the column): suites running before migrations.test will go red until it ' +
         'heals the schema. Reset with "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public" and rerun.',
     );

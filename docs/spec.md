@@ -365,8 +365,7 @@ the exit-78 log line rather than the exit code.
 `checkpoint_timeout=15min`, `max_wal_size=4GB`, `min_wal_size=1GB`, and
 `shm_size=1gb`. Stock `docker-compose.yml` keeps stock Postgres settings for
 local development. Per-table autovacuum for `verse_metrics`/`verse_totals` and
-`verse_volume_hour` is applied by migrations `016_autovacuum_write_tables` and
-`018_volume_bucket_autovacuum`.
+`verse_volume_hour` is defined in the baseline migration `001_init.sql`.
 
 ## 9. Observability
 
@@ -438,14 +437,16 @@ information only and do not flip `ok`.
 
 ## 10. Operations
 
-- **Migrations.** `migrations/*.sql` are append-only and applied by a patched
-  `node-pg-migrate` whose ledger sorts by insertion order, not `run_on` (a
-  wall-clock stamp that a backwards clock step can reorder). The patch is
-  pinned to the dependency version and guarded by `tests/migrations.test.ts`.
-  Never delete, reorder, or rewrite an applied migration; append a new numbered
-  file. `migrations/.manifest.json` pins each applied file's SHA-256; register a
-  new file with `pnpm invariants:update`, and changing an applied file fails
-  `pnpm invariants`.
+- **Migrations.** The current schema starts from one complete baseline,
+  `migrations/001_init.sql`, applied by a patched `node-pg-migrate` whose ledger
+  sorts by insertion order, not `run_on` (a wall-clock stamp that a backwards
+  clock step can reorder). The patch is pinned to the dependency version and
+  guarded by `tests/migrations.test.ts`. Before the first shared deployment,
+  the baseline can still be reshaped directly. Once a shared database retains
+  data, migrations become append-only: append a new numbered file instead of
+  deleting, reordering, or rewriting an applied migration.
+  `migrations/.manifest.json` pins each file's SHA-256; register a new file with
+  `pnpm invariants:update`, and changing a recorded file fails `pnpm invariants`.
 - **No hot upgrade.** Stop the worker, run `pnpm migrate` with no lane writing,
   then start the worker and run `pnpm backfill` once. The current subgraph must
   expose `totalLeveragedDebt` and `totalCreditInterest` or the worker's
@@ -532,22 +533,14 @@ bearer token from `CLAIM_API_TOKEN`, no browser CORS) serving `/v1/airdrop/*`.
 Its tables (`claim_snapshot`, `claim_evm_allocation`,
 `claim_solana_allocation`, `claim_chain_lock`, `claim_chain_lease`,
 `claim_intent`, `claim_authorization`, `claim_record`, `solana_binding`,
-`voucher_record`, `claim_sync_state`) live in migration `020_claim_api.sql`;
-migration
-`021_claim_voucher_id.sql` adds the nullable `voucher_id` unique key on Solana
-allocations, `022_claim_query_indexes.sql` adds
-`solana_binding(environment, evm_address)`, `023_claim_hardening.sql` adds
-`claim_chain_lease` and `claim_sync_state.finalized_block_hash`.
-`024_claim_binding_proof_and_snapshot_guards.sql` persists the Solana
-binding signatures, makes active snapshots and allocation rows immutable, and
-drops legacy null-hash reconcile cursors so replay starts from `startBlock`.
-`025_claim_authorization_reuse_indexes.sql` adds partial indexes for reusing
-unexpired authorization intents. `026_claim_reorg_checkpoints.sql` stores
-verified finalized checkpoints, claim/voucher block provenance, explicit
-`orphaned_at` state, and an append-only reorg audit log.
-They never share the metrics write locks. The process backfills missing
-`voucher_id` values before listening and
-refuses to start while any row remains NULL.
+`voucher_record`, `claim_sync_state`, `claim_finalized_checkpoint`, and
+`claim_reorg_audit`) live in the baseline migration `001_init.sql`. The
+baseline includes the nullable Solana `voucher_id` unique key, binding proof
+columns, active snapshot and allocation immutability, authorization reuse
+indexes, verified finalized checkpoints, Claim/Voucher block provenance,
+explicit `orphaned_at` state, and the append-only reorg audit log. Claim tables
+never share the metrics write locks. The process backfills missing `voucher_id`
+values before listening and refuses to start while any row remains NULL.
 
 - Testnet runtime exposes only the enabled Season 1 claim chains `11155111`
   (`ethereum`) and `84532` (`base`), with `VoucherPool(1)` only on `11155111`.
@@ -578,8 +571,7 @@ refuses to start while any row remains NULL.
   cursor if a mismatch occurs. Reconcile also verifies each fetched log's block
   hash against the canonical chain, rejects logs outside the requested block
   range, and re-checks the previous chunk hash before advancing. A stored cursor
-  with a NULL hash fails closed; migration `024` deletes legacy NULL-hash
-  cursors so the next run replays from `startBlock`.
+  with a NULL hash fails closed and must be reset to replay from `startBlock`.
 - Snapshot imports validate the `claim_manifest.json` file hashes, rebuild the
   EVM Merkle root from double-hash leaves, verify every proof, validate Solana
   addresses/base58 and totals, and reject `simulation=true` or missing/mismatched
