@@ -25,6 +25,7 @@
     "022_claim_query_indexes.sql": "128bbd268caee0434229e41d7d67e6ad286160905294f9ed254204509f7b0193",
     "023_claim_hardening.sql": "48173e15bfd0c5a3ba2c162c9cc01ff2f74c19336bc5c7f4c0b3c3c855f3ee62",
     "024_claim_binding_proof_and_snapshot_guards.sql": "154ab4400b634cac7a2428e5f3565cf169d177f8555fe0e73bf646c432c11d2f",
-    "025_claim_authorization_reuse_indexes.sql": "54694862b854e859823bc1c744fea58b9bf7f5aa8aa4dd72b048064953417f58"
+    "025_claim_authorization_reuse_indexes.sql": "54694862b854e859823bc1c744fea58b9bf7f5aa8aa4dd72b048064953417f58",
+    "026_claim_reorg_checkpoints.sql": "67bbcdb873f7c7e3943e69369d92f25fed7d83ee5873ced943de2bd8884ff64b"
   }
 }

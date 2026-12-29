@@ -14,6 +14,7 @@ import {
 } from '../../src/claim/service.ts';
 import { createLocalSigner, createUnavailableSigner } from '../../src/claim/signer.ts';
 import { createClaimServer } from '../../src/claim/server.ts';
+import { findClaimRecord, findVoucherRecord } from '../../src/claim/store.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
 import {
   API_TOKEN,
@@ -1287,6 +1288,45 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       expect(account.reasonCode).toBe('ALREADY_CLAIMED');
     });
 
+    it('orphans a merkle report when the block hash changes between verification and commit', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool);
+      await insertLock(pool, FIXTURE_EVM_0, 11155111);
+      const txHash = `0x${'ab'.repeat(32)}` as Hex;
+      const amount = 10n * ETHER;
+      harness.chains.ethereum.setReceipt({
+        transactionHash: txHash,
+        blockNumber: 90n,
+        status: 'success',
+        logs: [merkleLog(FIXTURE_EVM_0, amount, txHash, 90n)],
+      });
+      harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_0, amount);
+
+      const getBlockHash = harness.chains.ethereum.getBlockHash.bind(harness.chains.ethereum);
+      let calls = 0;
+      harness.chains.ethereum.getBlockHash = async (blockNumber) => {
+        calls += 1;
+        if (calls === 2) {
+          harness.chains.ethereum.setBlockHash(90n, `0x${'ef'.repeat(32)}` as Hex);
+        }
+        return await getBlockHash(blockNumber);
+      };
+
+      await expect(
+        harness.service.reportMerkleClaim({
+          campaignId: '1',
+          chainId: 11155111,
+          account: FIXTURE_EVM_0,
+          txHash,
+        }),
+      ).rejects.toMatchObject({ code: 'TX_PENDING', status: 202 });
+      expect(await findClaimRecord(pool, 'testnet', 1n, FIXTURE_EVM_0)).toBeNull();
+      const audit = await pool.query<{ action: string }>(
+        'SELECT action FROM claim_reorg_audit ORDER BY id',
+      );
+      expect(audit.rows).toEqual([{ action: 'orphaned' }]);
+    });
+
     it('rejects merkle claim precondition failures and reports disabled tracked chains', async () => {
       const pool = getPool();
       const inactive = await createHarness(pool, { seed: false });
@@ -2112,6 +2152,49 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       });
     });
 
+    it('orphans a voucher report when the block hash changes between verification and commit', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool);
+      const voucherId = voucherIdFor(
+        1n,
+        `0x${solanaSigningKey().rawPublic.toString('hex')}` as Hex,
+      );
+      const txHash = `0x${'bc'.repeat(32)}` as Hex;
+      const amount = 25n * ETHER;
+      harness.chains.ethereum.setReceipt({
+        transactionHash: txHash,
+        blockNumber: 90n,
+        status: 'success',
+        logs: [voucherLog(FIXTURE_EVM_0, amount, txHash, voucherId, 90n)],
+      });
+      harness.chains.ethereum.setUsedVoucher(1n, voucherId, true);
+
+      const getBlockHash = harness.chains.ethereum.getBlockHash.bind(harness.chains.ethereum);
+      let calls = 0;
+      harness.chains.ethereum.getBlockHash = async (blockNumber) => {
+        calls += 1;
+        if (calls === 2) {
+          harness.chains.ethereum.setBlockHash(90n, `0x${'fe'.repeat(32)}` as Hex);
+        }
+        return await getBlockHash(blockNumber);
+      };
+
+      await expect(
+        harness.service.reportVoucherClaim({
+          poolId: '1',
+          voucherId,
+          account: FIXTURE_EVM_0,
+          chainId: 11155111,
+          txHash,
+        }),
+      ).rejects.toMatchObject({ code: 'TX_PENDING', status: 202 });
+      expect(await findVoucherRecord(pool, 'testnet', 1n, voucherId)).toBeNull();
+      const audit = await pool.query<{ action: string }>(
+        'SELECT action FROM claim_reorg_audit ORDER BY id',
+      );
+      expect(audit.rows).toEqual([{ action: 'orphaned' }]);
+    });
+
     it('keeps disabled tracked voucher chains queryable and reportable while refusing new signing', async () => {
       const pool = getPool();
       const harness = await createHarness(pool, {
@@ -2596,6 +2679,182 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         'SELECT finalized_block FROM claim_sync_state WHERE chain_id = 11155111',
       );
       expect(sync3.rows[0]?.finalized_block).toBe('120');
+    });
+
+    it('rewinds to the last canonical checkpoint and reinstates replaced events after a reorg', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool, {
+        chainOverrides: simpleChains,
+        configOverrides: { logBlockRange: 100n },
+      });
+      const oldClaimTx = `0x${'11'.repeat(32)}` as Hex;
+      const newClaimTx = `0x${'22'.repeat(32)}` as Hex;
+      const oldVoucherTx = `0x${'33'.repeat(32)}` as Hex;
+      const newVoucherTx = `0x${'44'.repeat(32)}` as Hex;
+      const voucherId = voucherIdFor(
+        1n,
+        `0x${solanaSigningKey().rawPublic.toString('hex')}` as Hex,
+      );
+      harness.chains.ethereum.finalizedBlock = 299n;
+      harness.chains.ethereum.addLog(merkleLog(FIXTURE_EVM_0, 10n * ETHER, oldClaimTx, 180n));
+      harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_0, 10n * ETHER);
+      harness.chains.ethereum.addLog(
+        voucherLog(FIXTURE_EVM_0, 25n * ETHER, oldVoucherTx, voucherId, 185n),
+      );
+      harness.chains.ethereum.setUsedVoucher(1n, voucherId, true);
+
+      await harness.service.reconcile();
+      const before = await pool.query<{ block_number: string }>(
+        `SELECT block_number
+         FROM claim_finalized_checkpoint
+         WHERE chain_id = 11155111
+         ORDER BY block_number`,
+      );
+      expect(before.rows.map((row) => String(row.block_number))).toEqual(['99', '199', '299']);
+
+      const reorgedClaimHash = `0x${'aa'.repeat(32)}` as Hex;
+      const reorgedVoucherHash = `0x${'bb'.repeat(32)}` as Hex;
+      harness.chains.ethereum.logs = [
+        merkleLog(FIXTURE_EVM_0, 10n * ETHER, newClaimTx, 150n, {
+          blockHash: reorgedClaimHash,
+        }),
+        voucherLog(FIXTURE_EVM_0, 25n * ETHER, newVoucherTx, voucherId, 160n, {
+          blockHash: reorgedVoucherHash,
+        }),
+      ];
+      harness.chains.ethereum.setBlockHash(150n, reorgedClaimHash);
+      harness.chains.ethereum.setBlockHash(160n, reorgedVoucherHash);
+      harness.chains.ethereum.setBlockHash(199n, `0x${'cc'.repeat(32)}` as Hex);
+      harness.chains.ethereum.setBlockHash(299n, `0x${'dd'.repeat(32)}` as Hex);
+      harness.chains.ethereum.setBlockHash(320n, `0x${'ee'.repeat(32)}` as Hex);
+      harness.chains.ethereum.finalizedBlock = 320n;
+
+      const recovered = await harness.service.reconcile();
+      expect(recovered.chains[0]).toMatchObject({
+        fromBlock: '100',
+        toBlock: '320',
+        merkleEvents: 1,
+        voucherEvents: 1,
+      });
+      const claims = await pool.query<{
+        tx_hash: string;
+        orphaned_at: string | null;
+      }>('SELECT tx_hash, orphaned_at FROM claim_record');
+      expect(claims.rows).toEqual([{ tx_hash: newClaimTx, orphaned_at: null }]);
+      const vouchers = await pool.query<{
+        tx_hash: string;
+        orphaned_at: string | null;
+      }>('SELECT tx_hash, orphaned_at FROM voucher_record');
+      expect(vouchers.rows).toEqual([{ tx_hash: newVoucherTx, orphaned_at: null }]);
+
+      const audit = await pool.query<{
+        table_name: string;
+        action: string;
+        before_tx: string;
+      }>(
+        `SELECT table_name,
+                action,
+                row_before->>'tx_hash' AS before_tx
+         FROM claim_reorg_audit
+         ORDER BY id`,
+      );
+      expect(audit.rows).toEqual([
+        { table_name: 'claim_record', action: 'orphaned', before_tx: oldClaimTx },
+        { table_name: 'voucher_record', action: 'orphaned', before_tx: oldVoucherTx },
+        { table_name: 'claim_record', action: 'reinstated', before_tx: oldClaimTx },
+        { table_name: 'voucher_record', action: 'reinstated', before_tx: oldVoucherTx },
+      ]);
+      const checkpoints = await pool.query<{ block_number: string }>(
+        `SELECT block_number
+         FROM claim_finalized_checkpoint
+         WHERE chain_id = 11155111
+         ORDER BY block_number`,
+      );
+      expect(checkpoints.rows.map((row) => String(row.block_number))).toEqual([
+        '99',
+        '199',
+        '299',
+        '320',
+      ]);
+    });
+
+    it('orphans active records from a reorg above the cursor and reinstates only canonical replacements', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool, { chainOverrides: simpleChains });
+      harness.chains.ethereum.finalizedBlock = 100n;
+      await harness.service.reconcile();
+
+      const oldBlock105 = (await harness.chains.ethereum.getBlockHash(105n))!;
+      const oldBlock106 = (await harness.chains.ethereum.getBlockHash(106n))!;
+      const oldClaimTx0 = `0x${'51'.repeat(32)}` as Hex;
+      const oldClaimTx1 = `0x${'52'.repeat(32)}` as Hex;
+      const replacementTx1 = `0x${'53'.repeat(32)}` as Hex;
+      await pool.query(
+        `INSERT INTO claim_record
+           (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number, block_hash, log_index)
+         VALUES
+           ('testnet', 1, $1, 11155111, $2, $3, 105, $4, 0),
+           ('testnet', 1, $5, 11155111, $6, $7, 106, $8, 0)`,
+        [
+          FIXTURE_EVM_0,
+          (10n * ETHER).toString(),
+          oldClaimTx0,
+          oldBlock105,
+          FIXTURE_EVM_1,
+          (50n * ETHER).toString(),
+          oldClaimTx1,
+          oldBlock106,
+        ],
+      );
+
+      const reorgedBlock110 = `0x${'61'.repeat(32)}` as Hex;
+      const reorgedBlock120 = `0x${'62'.repeat(32)}` as Hex;
+      harness.chains.ethereum.logs = [
+        merkleLog(FIXTURE_EVM_1, 50n * ETHER, replacementTx1, 110n, {
+          blockHash: reorgedBlock110,
+        }),
+      ];
+      harness.chains.ethereum.setClaimed(1n, FIXTURE_EVM_1, 50n * ETHER);
+      harness.chains.ethereum.setBlockHash(105n, `0x${'63'.repeat(32)}` as Hex);
+      harness.chains.ethereum.setBlockHash(106n, `0x${'64'.repeat(32)}` as Hex);
+      harness.chains.ethereum.setBlockHash(110n, reorgedBlock110);
+      harness.chains.ethereum.setBlockHash(120n, reorgedBlock120);
+      harness.chains.ethereum.finalizedBlock = 120n;
+
+      const result = await harness.service.reconcile();
+      expect(result.chains[0]).toMatchObject({
+        fromBlock: '101',
+        toBlock: '120',
+        merkleEvents: 1,
+      });
+      expect(await findClaimRecord(pool, 'testnet', 1n, FIXTURE_EVM_0)).toBeNull();
+      const replacement = await findClaimRecord(pool, 'testnet', 1n, FIXTURE_EVM_1);
+      expect(replacement?.txHash).toBe(replacementTx1);
+      expect(replacement?.blockNumber).toBe(110n);
+      expect(replacement?.orphanedAt).toBeNull();
+      const allClaims = await pool.query<{
+        account: string;
+        tx_hash: string;
+        orphaned_at: string | null;
+      }>(
+        `SELECT account, tx_hash, orphaned_at
+         FROM claim_record
+         ORDER BY account`,
+      );
+      expect(allClaims.rows).toEqual([
+        { account: FIXTURE_EVM_1, tx_hash: replacementTx1, orphaned_at: null },
+        { account: FIXTURE_EVM_0, tx_hash: oldClaimTx0, orphaned_at: expect.any(Date) },
+      ]);
+      const audit = await pool.query<{ action: string; count: string }>(
+        `SELECT action, count(*)::text AS count
+         FROM claim_reorg_audit
+         GROUP BY action
+         ORDER BY action`,
+      );
+      expect(audit.rows).toEqual([
+        { action: 'orphaned', count: '2' },
+        { action: 'reinstated', count: '1' },
+      ]);
     });
 
     it('ignores logs that do not decode as current campaign events', async () => {

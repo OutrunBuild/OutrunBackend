@@ -82,6 +82,8 @@ function fakeReconcilePool(options: { insertError?: Error } = {}): Pool {
     }
     if (sql.includes('FROM claim_sync_state')) return { rows: [], rowCount: 0 };
     if (sql.includes('FROM claim_evm_allocation')) return { rows: [allocationRow], rowCount: 1 };
+    if (sql.includes('FROM claim_record')) return { rows: [], rowCount: 0 };
+    if (sql.includes('FROM voucher_record')) return { rows: [], rowCount: 0 };
     if (sql.includes('INSERT INTO claim_record')) {
       if (options.insertError !== undefined) throw options.insertError;
       return {
@@ -94,11 +96,17 @@ function fakeReconcilePool(options: { insertError?: Error } = {}): Pool {
             amount_wei: (10n * ETHER).toString(),
             tx_hash: `0x${'aa'.repeat(32)}`,
             block_number: '80',
+            block_hash: `0x${'bb'.repeat(32)}`,
+            log_index: 0,
             claimed_at: '2026-01-01T00:00:00.000Z',
+            orphaned_at: null,
           },
         ],
         rowCount: 1,
       };
+    }
+    if (sql.includes('INSERT INTO claim_finalized_checkpoint')) {
+      return { rows: [{ block_number: '100' }], rowCount: 1 };
     }
     if (sql.includes('INSERT INTO claim_sync_state')) return { rows: [], rowCount: 0 };
     if (

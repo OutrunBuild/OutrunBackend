@@ -69,6 +69,8 @@ export const CLAIM_TABLES = [
   'claim_evm_allocation',
   'claim_snapshot',
   'claim_sync_state',
+  'claim_finalized_checkpoint',
+  'claim_reorg_audit',
 ] as const;
 
 export function sha256(value: Buffer | string): string {

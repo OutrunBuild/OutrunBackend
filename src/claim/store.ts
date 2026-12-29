@@ -63,6 +63,27 @@ export interface SyncStateRecord {
   finalizedBlockHash: Hex | null;
 }
 
+export interface FinalizedCheckpointRecord {
+  finalizedBlock: bigint;
+  finalizedBlockHash: Hex;
+}
+
+export interface ActiveClaimAnchor {
+  campaignId: bigint;
+  account: EvmAddress;
+  txHash: Hex;
+  blockNumber: bigint;
+  blockHash: Hex | null;
+}
+
+export interface ActiveVoucherAnchor {
+  poolId: bigint;
+  voucherId: Hex;
+  txHash: Hex;
+  blockNumber: bigint;
+  blockHash: Hex | null;
+}
+
 export interface BindingRecord {
   environment: string;
   poolId: bigint;
@@ -86,7 +107,10 @@ export interface ClaimRecord {
   amountWei: bigint;
   txHash: Hex;
   blockNumber: bigint;
+  blockHash: Hex | null;
+  logIndex: number | null;
   claimedAt: string;
+  orphanedAt: string | null;
 }
 
 export interface VoucherRecord {
@@ -98,7 +122,10 @@ export interface VoucherRecord {
   amountWei: bigint;
   txHash: Hex;
   blockNumber: bigint;
+  blockHash: Hex | null;
+  logIndex: number | null;
   claimedAt: string;
+  orphanedAt: string | null;
 }
 
 export interface IntentRecord {
@@ -244,7 +271,14 @@ export function mapClaimRecord(row: Record<string, unknown>): ClaimRecord {
     amountWei: BigInt(String(row.amount_wei)),
     txHash: String(row.tx_hash).toLowerCase() as Hex,
     blockNumber: BigInt(String(row.block_number)),
+    blockHash:
+      row.block_hash === null || row.block_hash === undefined
+        ? null
+        : (String(row.block_hash).toLowerCase() as Hex),
+    logIndex: row.log_index === null || row.log_index === undefined ? null : Number(row.log_index),
     claimedAt: toIso(row.claimed_at),
+    orphanedAt:
+      row.orphaned_at === null || row.orphaned_at === undefined ? null : toIso(row.orphaned_at),
   };
 }
 
@@ -258,7 +292,14 @@ export function mapVoucherRecord(row: Record<string, unknown>): VoucherRecord {
     amountWei: BigInt(String(row.amount_wei)),
     txHash: String(row.tx_hash).toLowerCase() as Hex,
     blockNumber: BigInt(String(row.block_number)),
+    blockHash:
+      row.block_hash === null || row.block_hash === undefined
+        ? null
+        : (String(row.block_hash).toLowerCase() as Hex),
+    logIndex: row.log_index === null || row.log_index === undefined ? null : Number(row.log_index),
     claimedAt: toIso(row.claimed_at),
+    orphanedAt:
+      row.orphaned_at === null || row.orphaned_at === undefined ? null : toIso(row.orphaned_at),
   };
 }
 
@@ -269,6 +310,13 @@ export function mapSyncState(row: Record<string, unknown>): SyncStateRecord {
       row.finalized_block_hash === null
         ? null
         : (String(row.finalized_block_hash).toLowerCase() as Hex),
+  };
+}
+
+export function mapFinalizedCheckpoint(row: Record<string, unknown>): FinalizedCheckpointRecord {
+  return {
+    finalizedBlock: BigInt(String(row.block_number)),
+    finalizedBlockHash: String(row.block_hash).toLowerCase() as Hex,
   };
 }
 
@@ -942,6 +990,7 @@ export async function listSolanaVoucherRowsForEvm(
        ON v.environment = b.environment
       AND v.pool_id = b.pool_id
       AND v.voucher_id = a.voucher_id
+      AND v.orphaned_at IS NULL
      WHERE b.environment = $1 AND b.evm_address = $2
      ORDER BY b.created_at ASC, b.solana_pubkey ASC`,
     [environment, evmAddress.toLowerCase()],
@@ -977,7 +1026,8 @@ export async function findClaimRecord(
 ): Promise<ClaimRecord | null> {
   const { rows } = await db.query(
     `SELECT * FROM claim_record
-     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3`,
+     WHERE environment = $1 AND campaign_id = $2::numeric AND account = $3
+       AND orphaned_at IS NULL`,
     [environment, campaignId.toString(), account.toLowerCase()],
   );
   if (rows.length === 0) return null;
@@ -994,13 +1044,24 @@ async function insertClaimRecordWith(
     amountWei: bigint;
     txHash: Hex;
     blockNumber: bigint;
+    blockHash?: Hex | null;
+    logIndex?: number | null;
   },
 ): Promise<{ record: ClaimRecord; created: boolean }> {
   const inserted = await db.query(
     `INSERT INTO claim_record
-       (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number)
-     VALUES ($1, $2::numeric, $3, $4, $5::numeric, $6, $7)
-     ON CONFLICT (environment, campaign_id, account) DO NOTHING
+       (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number, block_hash, log_index)
+     VALUES ($1, $2::numeric, $3, $4, $5::numeric, $6, $7, $8, $9)
+     ON CONFLICT (environment, campaign_id, account) DO UPDATE SET
+       chain_id = EXCLUDED.chain_id,
+       amount_wei = EXCLUDED.amount_wei,
+       tx_hash = EXCLUDED.tx_hash,
+       block_number = EXCLUDED.block_number,
+       block_hash = EXCLUDED.block_hash,
+       log_index = EXCLUDED.log_index,
+       claimed_at = now(),
+       orphaned_at = NULL
+     WHERE claim_record.orphaned_at IS NOT NULL
      RETURNING *`,
     [
       input.environment,
@@ -1010,6 +1071,8 @@ async function insertClaimRecordWith(
       input.amountWei.toString(),
       input.txHash.toLowerCase(),
       input.blockNumber.toString(),
+      input.blockHash?.toLowerCase() ?? null,
+      input.logIndex ?? null,
     ],
   );
   if (inserted.rows.length > 0) {
@@ -1035,7 +1098,8 @@ export async function findVoucherRecord(
 ): Promise<VoucherRecord | null> {
   const { rows } = await db.query(
     `SELECT * FROM voucher_record
-     WHERE environment = $1 AND pool_id = $2::numeric AND voucher_id = $3`,
+     WHERE environment = $1 AND pool_id = $2::numeric AND voucher_id = $3
+       AND orphaned_at IS NULL`,
     [environment, poolId.toString(), voucherId.toLowerCase()],
   );
   if (rows.length === 0) return null;
@@ -1053,13 +1117,25 @@ async function insertVoucherRecordWith(
     amountWei: bigint;
     txHash: Hex;
     blockNumber: bigint;
+    blockHash?: Hex | null;
+    logIndex?: number | null;
   },
 ): Promise<{ record: VoucherRecord; created: boolean }> {
   const inserted = await db.query(
     `INSERT INTO voucher_record
-       (environment, pool_id, voucher_id, evm_address, solana_pubkey, amount_wei, tx_hash, block_number)
-     VALUES ($1, $2::numeric, $3, $4, $5, $6::numeric, $7, $8)
-     ON CONFLICT (environment, pool_id, voucher_id) DO NOTHING
+       (environment, pool_id, voucher_id, evm_address, solana_pubkey, amount_wei, tx_hash, block_number, block_hash, log_index)
+     VALUES ($1, $2::numeric, $3, $4, $5, $6::numeric, $7, $8, $9, $10)
+     ON CONFLICT (environment, pool_id, voucher_id) DO UPDATE SET
+       evm_address = EXCLUDED.evm_address,
+       solana_pubkey = EXCLUDED.solana_pubkey,
+       amount_wei = EXCLUDED.amount_wei,
+       tx_hash = EXCLUDED.tx_hash,
+       block_number = EXCLUDED.block_number,
+       block_hash = EXCLUDED.block_hash,
+       log_index = EXCLUDED.log_index,
+       claimed_at = now(),
+       orphaned_at = NULL
+     WHERE voucher_record.orphaned_at IS NOT NULL
      RETURNING *`,
     [
       input.environment,
@@ -1070,6 +1146,8 @@ async function insertVoucherRecordWith(
       input.amountWei.toString(),
       input.txHash.toLowerCase(),
       input.blockNumber.toString(),
+      input.blockHash?.toLowerCase() ?? null,
+      input.logIndex ?? null,
     ],
   );
   if (inserted.rows.length > 0) {
@@ -1323,6 +1401,25 @@ async function writeSyncStateWith(
   finalizedBlock: bigint,
   finalizedBlockHash: Hex | null = null,
 ): Promise<void> {
+  if (finalizedBlockHash !== null) {
+    const checkpoint = await db.query(
+      `INSERT INTO claim_finalized_checkpoint
+         (environment, chain_id, block_number, block_hash)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (environment, chain_id, block_number) DO UPDATE
+         SET block_hash = EXCLUDED.block_hash
+         WHERE claim_finalized_checkpoint.block_hash = EXCLUDED.block_hash
+       RETURNING block_number`,
+      [environment, chainId, finalizedBlock.toString(), finalizedBlockHash.toLowerCase()],
+    );
+    if (checkpoint.rows.length !== 1) {
+      throw new ClaimError(
+        'CONFIG_MISMATCH',
+        'finalized checkpoint hash changed without a rewind',
+        { chainId, blockNumber: finalizedBlock.toString() },
+      );
+    }
+  }
   await db.query(
     `INSERT INTO claim_sync_state (environment, chain_id, finalized_block, finalized_block_hash, updated_at)
      VALUES ($1, $2, $3, $4, now())
@@ -1348,6 +1445,303 @@ export async function writeSyncState(
   await writeSyncStateWith(pool, environment, chainId, finalizedBlock, finalizedBlockHash);
 }
 
+export async function listFinalizedCheckpoints(
+  db: Queryable,
+  environment: string,
+  chainId: number,
+  upToBlock: bigint,
+): Promise<FinalizedCheckpointRecord[]> {
+  const { rows } = await db.query(
+    `SELECT block_number, block_hash
+     FROM claim_finalized_checkpoint
+     WHERE environment = $1 AND chain_id = $2 AND block_number <= $3
+     ORDER BY block_number DESC`,
+    [environment, chainId, upToBlock.toString()],
+  );
+  return rows.map((row) => mapFinalizedCheckpoint(row as Record<string, unknown>));
+}
+
+export async function listUncheckpointedActiveAnchors(
+  db: Queryable,
+  environment: string,
+  chainId: number,
+  voucherPoolIds: readonly bigint[],
+  afterBlock: bigint | null,
+  upToBlock: bigint,
+): Promise<{ claims: ActiveClaimAnchor[]; vouchers: ActiveVoucherAnchor[] }> {
+  const claimsResult = await db.query(
+    `SELECT campaign_id, account, tx_hash, block_number, block_hash
+     FROM claim_record
+     WHERE environment = $1
+       AND chain_id = $2
+       AND orphaned_at IS NULL
+       AND block_number <= $4
+       AND ($3::bigint IS NULL OR block_number > $3::bigint)`,
+    [environment, chainId, afterBlock?.toString() ?? null, upToBlock.toString()],
+  );
+  const claims = claimsResult.rows.map((row) => {
+    const record = row as Record<string, unknown>;
+    return {
+      campaignId: BigInt(String(record.campaign_id)),
+      account: String(record.account).toLowerCase() as EvmAddress,
+      txHash: String(record.tx_hash).toLowerCase() as Hex,
+      blockNumber: BigInt(String(record.block_number)),
+      blockHash:
+        record.block_hash === null || record.block_hash === undefined
+          ? null
+          : (String(record.block_hash).toLowerCase() as Hex),
+    };
+  });
+  if (voucherPoolIds.length === 0) {
+    return { claims, vouchers: [] };
+  }
+  const vouchersResult = await db.query(
+    `SELECT pool_id, voucher_id, tx_hash, block_number, block_hash
+     FROM voucher_record
+     WHERE environment = $1
+       AND pool_id = ANY($2::numeric[])
+       AND orphaned_at IS NULL
+       AND block_number <= $4
+       AND ($3::bigint IS NULL OR block_number > $3::bigint)`,
+    [
+      environment,
+      voucherPoolIds.map((poolId) => poolId.toString()),
+      afterBlock?.toString() ?? null,
+      upToBlock.toString(),
+    ],
+  );
+  const vouchers = vouchersResult.rows.map((row) => {
+    const record = row as Record<string, unknown>;
+    return {
+      poolId: BigInt(String(record.pool_id)),
+      voucherId: String(record.voucher_id).toLowerCase() as Hex,
+      txHash: String(record.tx_hash).toLowerCase() as Hex,
+      blockNumber: BigInt(String(record.block_number)),
+      blockHash:
+        record.block_hash === null || record.block_hash === undefined
+          ? null
+          : (String(record.block_hash).toLowerCase() as Hex),
+    };
+  });
+  return { claims, vouchers };
+}
+
+export async function orphanStaleRecordAnchors(
+  pool: Pool,
+  environment: string,
+  chainId: number,
+  stale: {
+    claims: readonly ActiveClaimAnchor[];
+    vouchers: readonly ActiveVoucherAnchor[];
+  },
+): Promise<{ orphanedClaims: number; orphanedVouchers: number }> {
+  if (stale.claims.length === 0 && stale.vouchers.length === 0) {
+    return { orphanedClaims: 0, orphanedVouchers: 0 };
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2::integer)', [
+      `claim-sync:${environment}`,
+      chainId,
+    ]);
+    let orphanedClaims = 0;
+    for (const claim of stale.claims) {
+      const updated = await client.query(
+        `UPDATE claim_record
+         SET orphaned_at = now()
+         WHERE environment = $1
+           AND campaign_id = $2::numeric
+           AND account = $3
+           AND chain_id = $4
+           AND tx_hash = $5
+           AND block_number = $6
+           AND block_hash = $7
+           AND orphaned_at IS NULL`,
+        [
+          environment,
+          claim.campaignId.toString(),
+          claim.account,
+          chainId,
+          claim.txHash,
+          claim.blockNumber.toString(),
+          claim.blockHash,
+        ],
+      );
+      orphanedClaims += updated.rowCount ?? 0;
+    }
+    let orphanedVouchers = 0;
+    for (const voucher of stale.vouchers) {
+      const updated = await client.query(
+        `UPDATE voucher_record
+         SET orphaned_at = now()
+         WHERE environment = $1
+           AND pool_id = $2::numeric
+           AND voucher_id = $3
+           AND tx_hash = $4
+           AND block_number = $5
+           AND block_hash = $6
+           AND orphaned_at IS NULL`,
+        [
+          environment,
+          voucher.poolId.toString(),
+          voucher.voucherId,
+          voucher.txHash,
+          voucher.blockNumber.toString(),
+          voucher.blockHash,
+        ],
+      );
+      orphanedVouchers += updated.rowCount ?? 0;
+    }
+    await client.query('COMMIT');
+    return { orphanedClaims, orphanedVouchers };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export interface RecoverReconcileReorgInput {
+  environment: string;
+  chainId: number;
+  expectedFinalizedBlock: bigint;
+  expectedFinalizedBlockHash: Hex;
+  ancestorBlock: bigint | null;
+  ancestorBlockHash: Hex | null;
+  voucherPoolIds: readonly bigint[];
+}
+
+export interface RecoverReconcileReorgResult {
+  recovered: boolean;
+  orphanedClaims: number;
+  orphanedVouchers: number;
+}
+
+/**
+ * Rewinds a chain cursor to the last verified common ancestor and marks every
+ * later claim or voucher as orphaned. Rows and their reorg audit history stay
+ * in place; canonical replay reinstates a row only if the replacement chain
+ * contains the same account or voucher again.
+ */
+export async function recoverReconcileReorg(
+  pool: Pool,
+  input: RecoverReconcileReorgInput,
+): Promise<RecoverReconcileReorgResult> {
+  if ((input.ancestorBlock === null) !== (input.ancestorBlockHash === null)) {
+    throw new ClaimError('CONFIG_MISMATCH', 'reorg ancestor block and hash must be paired');
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2::integer)', [
+      `claim-sync:${input.environment}`,
+      input.chainId,
+    ]);
+    const stateResult = await client.query(
+      `SELECT finalized_block, finalized_block_hash
+       FROM claim_sync_state
+       WHERE environment = $1 AND chain_id = $2
+       FOR UPDATE`,
+      [input.environment, input.chainId],
+    );
+    if (stateResult.rows.length === 0) {
+      await client.query('COMMIT');
+      return { recovered: false, orphanedClaims: 0, orphanedVouchers: 0 };
+    }
+    const current = mapSyncState(stateResult.rows[0] as Record<string, unknown>);
+    if (
+      current.finalizedBlock !== input.expectedFinalizedBlock ||
+      current.finalizedBlockHash === null ||
+      current.finalizedBlockHash.toLowerCase() !== input.expectedFinalizedBlockHash.toLowerCase()
+    ) {
+      await client.query('COMMIT');
+      return { recovered: false, orphanedClaims: 0, orphanedVouchers: 0 };
+    }
+    if (input.ancestorBlock !== null) {
+      const checkpoint = await client.query(
+        `SELECT block_hash
+         FROM claim_finalized_checkpoint
+         WHERE environment = $1 AND chain_id = $2 AND block_number = $3`,
+        [input.environment, input.chainId, input.ancestorBlock.toString()],
+      );
+      if (
+        checkpoint.rows.length !== 1 ||
+        String((checkpoint.rows[0] as Record<string, unknown>).block_hash).toLowerCase() !==
+          input.ancestorBlockHash!.toLowerCase()
+      ) {
+        throw new ClaimError(
+          'CONFIG_MISMATCH',
+          'reorg common ancestor is not a verified checkpoint',
+          { chainId: input.chainId, blockNumber: input.ancestorBlock.toString() },
+        );
+      }
+    }
+    const orphanedClaims = await client.query(
+      `UPDATE claim_record
+       SET orphaned_at = now()
+       WHERE environment = $1
+         AND chain_id = $2
+         AND orphaned_at IS NULL
+         AND ($3::bigint IS NULL OR block_number > $3::bigint)`,
+      [input.environment, input.chainId, input.ancestorBlock?.toString() ?? null],
+    );
+    const orphanedVouchers =
+      input.voucherPoolIds.length === 0
+        ? { rowCount: 0 }
+        : await client.query(
+            `UPDATE voucher_record
+             SET orphaned_at = now()
+             WHERE environment = $1
+               AND pool_id = ANY($2::numeric[])
+               AND orphaned_at IS NULL
+               AND ($3::bigint IS NULL OR block_number > $3::bigint)`,
+            [
+              input.environment,
+              input.voucherPoolIds.map((poolId) => poolId.toString()),
+              input.ancestorBlock?.toString() ?? null,
+            ],
+          );
+    await client.query(
+      `DELETE FROM claim_finalized_checkpoint
+       WHERE environment = $1
+         AND chain_id = $2
+         AND ($3::bigint IS NULL OR block_number > $3::bigint)`,
+      [input.environment, input.chainId, input.ancestorBlock?.toString() ?? null],
+    );
+    if (input.ancestorBlock === null) {
+      await client.query('DELETE FROM claim_sync_state WHERE environment = $1 AND chain_id = $2', [
+        input.environment,
+        input.chainId,
+      ]);
+    } else {
+      await client.query(
+        `UPDATE claim_sync_state
+         SET finalized_block = $3, finalized_block_hash = $4, updated_at = now()
+         WHERE environment = $1 AND chain_id = $2`,
+        [
+          input.environment,
+          input.chainId,
+          input.ancestorBlock.toString(),
+          input.ancestorBlockHash!.toLowerCase(),
+        ],
+      );
+    }
+    await client.query('COMMIT');
+    return {
+      recovered: true,
+      orphanedClaims: orphanedClaims.rowCount ?? 0,
+      orphanedVouchers: orphanedVouchers.rowCount ?? 0,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export interface ReconcileChunkInput {
   environment: string;
   chainId: number;
@@ -1359,6 +1753,8 @@ export interface ReconcileChunkInput {
     amountWei: bigint;
     txHash: Hex;
     blockNumber: bigint;
+    blockHash: Hex | null;
+    logIndex: number;
   }>;
   vouchers: Array<{
     poolId: bigint;
@@ -1368,6 +1764,8 @@ export interface ReconcileChunkInput {
     amountWei: bigint;
     txHash: Hex;
     blockNumber: bigint;
+    blockHash: Hex | null;
+    logIndex: number;
   }>;
 }
 
@@ -1376,7 +1774,10 @@ export interface ReconcileChunkInput {
  * single transaction. A conflicting or incomplete record aborts the chunk
  * before the cursor can move past an event that would be unrecoverable.
  */
-export async function applyReconcileChunk(pool: Pool, input: ReconcileChunkInput): Promise<void> {
+export async function applyReconcileChunk(
+  pool: Pool,
+  input: ReconcileChunkInput,
+): Promise<'applied' | 'stale'> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -1395,18 +1796,16 @@ export async function applyReconcileChunk(pool: Pool, input: ReconcileChunkInput
       const current = mapSyncState(stateResult.rows[0] as Record<string, unknown>);
       if (current.finalizedBlock > input.finalizedBlock) {
         await client.query('COMMIT');
-        return;
+        return 'stale';
       }
       if (
         current.finalizedBlock === input.finalizedBlock &&
         current.finalizedBlockHash !== null &&
-        input.finalizedBlockHash !== null &&
-        current.finalizedBlockHash.toLowerCase() !== input.finalizedBlockHash.toLowerCase()
+        (input.finalizedBlockHash === null ||
+          current.finalizedBlockHash.toLowerCase() !== input.finalizedBlockHash.toLowerCase())
       ) {
-        throw new ClaimError(
-          'CONFIG_MISMATCH',
-          'claim sync finalized block hash changed during reconcile',
-        );
+        await client.query('COMMIT');
+        return 'stale';
       }
     }
     for (const claim of input.claims) {
@@ -1420,7 +1819,11 @@ export async function applyReconcileChunk(pool: Pool, input: ReconcileChunkInput
         (result.record.chainId !== input.chainId ||
           result.record.amountWei !== claim.amountWei ||
           result.record.txHash.toLowerCase() !== claim.txHash.toLowerCase() ||
-          result.record.blockNumber !== claim.blockNumber)
+          result.record.blockNumber !== claim.blockNumber ||
+          (claim.blockHash !== null &&
+            result.record.blockHash !== null &&
+            result.record.blockHash.toLowerCase() !== claim.blockHash.toLowerCase()) ||
+          (result.record.logIndex !== null && result.record.logIndex !== claim.logIndex))
       ) {
         throw new ClaimError(
           'CONFIG_MISMATCH',
@@ -1441,7 +1844,11 @@ export async function applyReconcileChunk(pool: Pool, input: ReconcileChunkInput
             `0x${Buffer.from(voucher.solanaPubkey).toString('hex')}` ||
           result.record.amountWei !== voucher.amountWei ||
           result.record.txHash.toLowerCase() !== voucher.txHash.toLowerCase() ||
-          result.record.blockNumber !== voucher.blockNumber)
+          result.record.blockNumber !== voucher.blockNumber ||
+          (voucher.blockHash !== null &&
+            result.record.blockHash !== null &&
+            result.record.blockHash.toLowerCase() !== voucher.blockHash.toLowerCase()) ||
+          (result.record.logIndex !== null && result.record.logIndex !== voucher.logIndex))
       ) {
         throw new ClaimError(
           'CONFIG_MISMATCH',
@@ -1458,6 +1865,7 @@ export async function applyReconcileChunk(pool: Pool, input: ReconcileChunkInput
       input.finalizedBlockHash,
     );
     await client.query('COMMIT');
+    return 'applied';
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     throw error;

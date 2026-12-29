@@ -542,7 +542,9 @@ allocations, `022_claim_query_indexes.sql` adds
 binding signatures, makes active snapshots and allocation rows immutable, and
 drops legacy null-hash reconcile cursors so replay starts from `startBlock`.
 `025_claim_authorization_reuse_indexes.sql` adds partial indexes for reusing
-unexpired authorization intents.
+unexpired authorization intents. `026_claim_reorg_checkpoints.sql` stores
+verified finalized checkpoints, claim/voucher block provenance, explicit
+`orphaned_at` state, and an append-only reorg audit log.
 They never share the metrics write locks. The process backfills missing
 `voucher_id` values before listening and
 refuses to start while any row remains NULL.
@@ -691,6 +693,15 @@ refuses to start while any row remains NULL.
   `pnpm claim-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
   tracked chains from the persisted cursor/finalized cursor and writes
   `claim_record`/`voucher_record` only from verified chain events and readbacks.
+  Each applied chunk records a finalized checkpoint. If a stored cursor or an
+  active record above the cursor no longer matches the canonical block hash,
+  reconciliation finds the newest verified checkpoint, rewinds the cursor,
+  marks later claim and voucher rows as `orphaned_at` with an audit entry, and
+  replays from the next canonical block. An orphaned row is reinstated only if
+  the replacement chain contains a valid event for the same account or voucher.
+  Its PostgreSQL role needs `SELECT`, `INSERT`, and `UPDATE` on the claim and
+  voucher tables plus `INSERT` on `claim_reorg_audit`. The audit table is
+  append-only and neither internal table is granted to the Signer Service.
   It uses policy configuration without Claim API credentials or signer access,
   holds a PostgreSQL advisory lock so replicas cannot overlap, and supports
   `--once` or `CLAIM_RECONCILE_INTERVAL_MS` (default 60 seconds; `0` runs one

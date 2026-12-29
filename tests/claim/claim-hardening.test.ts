@@ -457,9 +457,10 @@ describe('claim security hardening', () => {
 
     harness.chains.ethereum.finalizedBlock = 110n;
     harness.chains.ethereum.setBlockHash(100n, `0x${'ff'.repeat(32)}` as Hex);
-    await expect(harness.service.reconcile()).rejects.toMatchObject({ code: 'CONFIG_MISMATCH' });
+    const recovered = await harness.service.reconcile();
+    expect(recovered.chains.find((chain) => chain.chainId === 11155111)?.fromBlock).toBe('0');
     const afterMismatch = await readSyncStateRecord(pool, 'testnet', 11155111);
-    expect(afterMismatch?.finalizedBlock).toBe(100n);
+    expect(afterMismatch?.finalizedBlock).toBe(110n);
   });
 
   it('rejects reconcile logs that are not anchored to the canonical block hash', async () => {

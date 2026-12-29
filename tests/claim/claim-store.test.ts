@@ -391,6 +391,38 @@ describe.skipIf(!databaseUrl)('claim store', () => {
     ).rejects.toThrow(/active claim allocations are immutable/);
   });
 
+  it('keeps active claim rows immutable except for audited orphan and reinstate transitions', async () => {
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO claim_record
+         (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number, block_hash, log_index)
+       VALUES ('testnet', '1', $1, 11155111, '10', $2, 90, $3, 0)`,
+      [FIXTURE_EVM_0, `0x${'aa'.repeat(32)}`, `0x${'bb'.repeat(32)}`],
+    );
+    await expect(
+      pool.query(`UPDATE claim_record SET tx_hash = $1`, [`0x${'cc'.repeat(32)}`]),
+    ).rejects.toThrow(/active claim_record rows are immutable/);
+    await expect(pool.query('DELETE FROM claim_record')).rejects.toThrow(
+      /claim_record rows cannot be deleted/,
+    );
+    await pool.query('UPDATE claim_record SET orphaned_at = now()');
+    await expect(
+      pool.query(`UPDATE claim_record SET orphaned_at = NULL, tx_hash = $1`, [
+        `0x${'dd'.repeat(32)}`,
+      ]),
+    ).resolves.toMatchObject({ rowCount: 1 });
+    const audit = await pool.query<{ action: string }>(
+      'SELECT action FROM claim_reorg_audit ORDER BY id',
+    );
+    expect(audit.rows).toEqual([{ action: 'orphaned' }, { action: 'reinstated' }]);
+    await expect(pool.query(`UPDATE claim_reorg_audit SET action = 'orphaned'`)).rejects.toThrow(
+      /claim_reorg_audit rows are append-only/,
+    );
+    await expect(pool.query('DELETE FROM claim_reorg_audit')).rejects.toThrow(
+      /claim_reorg_audit rows are append-only/,
+    );
+  });
+
   it('backfills missing voucher ids idempotently and uses point lookups', async () => {
     const pool = getPool();
     const pubkeys: Buffer[] = [];

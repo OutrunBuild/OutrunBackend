@@ -62,8 +62,12 @@ import {
   insertClaimRecord,
   insertIntent,
   insertVoucherRecord,
+  listFinalizedCheckpoints,
+  listUncheckpointedActiveAnchors,
   listSolanaVoucherRowsForEvm,
+  orphanStaleRecordAnchors,
   readSyncStateRecord,
+  recoverReconcileReorg,
   recordSignedAuthorization,
   releaseChainLease,
   storeIntentResponse,
@@ -2014,6 +2018,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'transaction reverted');
       }
       let matched = false;
+      let matchedLogIndex: number | null = null;
       for (const chainLog of receipt.logs) {
         if (chainLog.address !== chain.distributor.toLowerCase()) continue;
         if (
@@ -2050,9 +2055,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           );
         }
         matched = true;
+        matchedLogIndex = chainLog.logIndex;
         break;
       }
-      if (!matched) {
+      if (!matched || matchedLogIndex === null) {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'MerkleClaimed event not verified');
       }
       let onChainClaimed: bigint;
@@ -2075,9 +2081,40 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         amountWei: allocation.amountWei,
         txHash,
         blockNumber: receipt.blockNumber,
+        blockHash: receipt.blockHash ?? null,
+        logIndex: matchedLogIndex,
       });
       if (!result.created && result.record.txHash.toLowerCase() !== txHash.toLowerCase()) {
         throw new ClaimError('ALREADY_CLAIMED', 'different txHash conflicts with recorded claim');
+      }
+      if (reader.getBlockHash !== undefined && receipt.blockHash !== undefined) {
+        let recheckedBlockHash: Hex | null;
+        try {
+          recheckedBlockHash = await reader.getBlockHash(receipt.blockNumber);
+        } catch {
+          throw new ClaimError('RPC_UNAVAILABLE', 'failed to recheck canonical block hash');
+        }
+        if (recheckedBlockHash === null) {
+          throw new ClaimError('RPC_UNAVAILABLE', 'canonical block hash is unavailable');
+        }
+        if (recheckedBlockHash.toLowerCase() !== receipt.blockHash.toLowerCase()) {
+          await orphanStaleRecordAnchors(pool, environment, chain.chainId, {
+            claims: [
+              {
+                campaignId,
+                account,
+                txHash: result.record.txHash,
+                blockNumber: result.record.blockNumber,
+                blockHash: result.record.blockHash ?? receipt.blockHash,
+              },
+            ],
+            vouchers: [],
+          });
+          throw new ClaimError(
+            'TX_PENDING',
+            'transaction block was reorged before recording completed',
+          );
+        }
       }
       return {
         campaignId: campaignId.toString(),
@@ -2768,6 +2805,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'transaction reverted');
       }
       let matched = false;
+      let matchedLogIndex: number | null = null;
       for (const chainLog of receipt.logs) {
         if (chainLog.address !== voucherChain.distributor.toLowerCase()) continue;
         if (
@@ -2805,9 +2843,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           );
         }
         matched = true;
+        matchedLogIndex = chainLog.logIndex;
         break;
       }
-      if (!matched) {
+      if (!matched || matchedLogIndex === null) {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'VoucherClaimed event not verified');
       }
       let used: boolean;
@@ -2826,12 +2865,43 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         amountWei: allocation.amountWei,
         txHash,
         blockNumber: receipt.blockNumber,
+        blockHash: receipt.blockHash ?? null,
+        logIndex: matchedLogIndex,
       });
       if (!result.created && result.record.txHash.toLowerCase() !== txHash.toLowerCase()) {
         throw new ClaimError(
           'VOUCHER_ALREADY_USED',
           'different txHash conflicts with voucher record',
         );
+      }
+      if (reader.getBlockHash !== undefined && receipt.blockHash !== undefined) {
+        let recheckedBlockHash: Hex | null;
+        try {
+          recheckedBlockHash = await reader.getBlockHash(receipt.blockNumber);
+        } catch {
+          throw new ClaimError('RPC_UNAVAILABLE', 'failed to recheck canonical block hash');
+        }
+        if (recheckedBlockHash === null) {
+          throw new ClaimError('RPC_UNAVAILABLE', 'canonical block hash is unavailable');
+        }
+        if (recheckedBlockHash.toLowerCase() !== receipt.blockHash.toLowerCase()) {
+          await orphanStaleRecordAnchors(pool, environment, voucherChain.chainId, {
+            claims: [],
+            vouchers: [
+              {
+                poolId,
+                voucherId,
+                txHash: result.record.txHash,
+                blockNumber: result.record.blockNumber,
+                blockHash: result.record.blockHash ?? receipt.blockHash,
+              },
+            ],
+          });
+          throw new ClaimError(
+            'TX_PENDING',
+            'voucher transaction block was reorged before recording completed',
+          );
+        }
       }
       return {
         poolId: poolId.toString(),
@@ -2928,260 +2998,389 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           continue;
         }
         try {
-          const finalized = await callRpc(chain.chainId, () => reader.getFinalizedBlock());
-          const storedState = await readSyncStateRecord(pool, environment, chain.chainId);
-          if (
-            storedState !== null &&
-            storedState.finalizedBlockHash === null &&
-            reader.getBlockHash !== undefined
-          ) {
-            throw new ClaimError(
-              'CONFIG_MISMATCH',
-              'stored reconcile cursor has no block hash; reset the cursor to replay safely',
-              { chainId: chain.chainId },
-            );
-          }
-          if (
-            storedState !== null &&
-            storedState.finalizedBlockHash !== null &&
-            reader.getBlockHash !== undefined
-          ) {
-            const canonicalStoredHash = await callRpc(chain.chainId, () =>
-              reader.getBlockHash!(storedState.finalizedBlock),
-            );
-            if (
-              canonicalStoredHash === null ||
-              canonicalStoredHash.toLowerCase() !== storedState.finalizedBlockHash.toLowerCase()
-            ) {
-              throw new ClaimError(
-                'CONFIG_MISMATCH',
-                'stored finalized block hash does not match canonical chain',
-                {
-                  chainId: chain.chainId,
-                  blockNumber: storedState.finalizedBlock.toString(),
-                },
-              );
-            }
-          }
-          const blockHashCache = new Map<bigint, Hex | null>();
-          const canonicalBlockHash = async (blockNumber: bigint): Promise<Hex | null> => {
-            if (blockHashCache.has(blockNumber)) return blockHashCache.get(blockNumber) ?? null;
-            const hash = await callRpc(chain.chainId, () => reader.getBlockHash!(blockNumber));
-            blockHashCache.set(blockNumber, hash);
-            return hash;
-          };
-          const verifyLogAnchor = async (
-            logEntry: ChainLog,
-            fromBlock: bigint,
-            toBlock: bigint,
-          ): Promise<void> => {
-            if (logEntry.blockNumber < fromBlock || logEntry.blockNumber > toBlock) {
-              throw new ClaimError(
-                'CONFIG_MISMATCH',
-                'reconciled log block is outside the requested range',
-                { chainId: chain.chainId, txHash: logEntry.transactionHash },
-              );
-            }
-            if (reader.getBlockHash === undefined) return;
-            if (logEntry.blockHash === undefined) {
-              throw new ClaimError(
-                'RPC_UNAVAILABLE',
-                'RPC log response did not include a block hash',
-                { chainId: chain.chainId, txHash: logEntry.transactionHash },
-              );
-            }
-            const canonical = await canonicalBlockHash(logEntry.blockNumber);
-            if (
-              canonical === null ||
-              canonical.toLowerCase() !== logEntry.blockHash.toLowerCase()
-            ) {
-              throw new ClaimError(
-                'CONFIG_MISMATCH',
-                'reconciled log block hash does not match the canonical chain',
-                { chainId: chain.chainId, txHash: logEntry.transactionHash },
-              );
-            }
-          };
-          const stored = storedState === null ? null : storedState.finalizedBlock;
-          const start = chain.startBlock;
-          if (start === undefined) {
-            throw new ClaimError('CONFIG_MISMATCH', 'tracked chain startBlock is required', {
-              chainId: chain.chainId,
-            });
-          }
-          const fromBlock = stored === null ? start : stored + 1n;
-          let merkleCount = 0;
-          let voucherCount = 0;
           const voucherPoolId =
             voucherChain?.tracked === true &&
             voucherChain.voucherPool !== undefined &&
             voucherChain.chainId === chain.chainId
               ? voucherChain.voucherPool.poolId
               : undefined;
-          let cursor = fromBlock;
-          let processedTo = finalized;
-          let chunks = 0;
-          let span = config.logBlockRange ?? 2000n;
-          let previousChunkEnd: bigint | null = null;
-          let previousChunkHash: Hex | null = null;
-          while (cursor <= finalized && chunks < MAX_LOG_CHUNKS_PER_ROUND) {
-            if (
-              previousChunkEnd !== null &&
-              previousChunkHash !== null &&
-              reader.getBlockHash !== undefined
-            ) {
-              const currentPreviousHash = await canonicalBlockHash(previousChunkEnd);
-              if (
-                currentPreviousHash === null ||
-                currentPreviousHash.toLowerCase() !== previousChunkHash.toLowerCase()
-              ) {
+          const voucherPoolIds = voucherPoolId === undefined ? [] : [voucherPoolId];
+          const recoverStoredCursor = async () => {
+            for (let recoveryAttempt = 0; recoveryAttempt < 4; recoveryAttempt += 1) {
+              const stored = await readSyncStateRecord(pool, environment, chain.chainId);
+              if (stored === null) return null;
+              if (stored.finalizedBlockHash === null) {
+                if (reader.getBlockHash === undefined) return stored;
                 throw new ClaimError(
                   'CONFIG_MISMATCH',
-                  'finalized chain changed between reconcile chunks',
-                  { chainId: chain.chainId, blockNumber: previousChunkEnd.toString() },
+                  'stored reconcile cursor has no block hash; reset the cursor to replay safely',
+                  { chainId: chain.chainId },
                 );
               }
-            }
-            const {
-              merkleLogs,
-              voucherLogs,
-              chunkEnd,
-              span: usedSpan,
-            } = await readChunkLogs(chain, reader, cursor, finalized, voucherPoolId, span);
-            span = usedSpan;
-            const claimEvents: Array<{
-              campaignId: bigint;
-              account: EvmAddress;
-              amountWei: bigint;
-              txHash: Hex;
-              blockNumber: bigint;
-            }> = [];
-            const voucherEvents: Array<{
-              poolId: bigint;
-              voucherId: Hex;
-              evmAddress: EvmAddress;
-              solanaPubkey: Uint8Array;
-              amountWei: bigint;
-              txHash: Hex;
-              blockNumber: bigint;
-            }> = [];
-            for (const logEntry of merkleLogs) {
-              await verifyLogAnchor(logEntry, cursor, chunkEnd);
-              const decoded = decodeMerkleLog(logEntry, chain, config.campaignId);
-              if (decoded === null) continue;
-              const allocation = await findEligibleAllocation(
+              if (reader.getBlockHash === undefined) return stored;
+              const canonicalStoredHash = await callRpc(chain.chainId, () =>
+                reader.getBlockHash!(stored.finalizedBlock),
+              );
+              if (canonicalStoredHash === null) {
+                throw new ClaimError(
+                  'RPC_UNAVAILABLE',
+                  'failed to read stored finalized block hash',
+                  { chainId: chain.chainId },
+                );
+              }
+              if (canonicalStoredHash.toLowerCase() === stored.finalizedBlockHash.toLowerCase()) {
+                return stored;
+              }
+              const checkpoints = await listFinalizedCheckpoints(
                 pool,
                 environment,
-                config.campaignId,
-                decoded.account,
+                chain.chainId,
+                stored.finalizedBlock,
               );
+              let ancestor: (typeof checkpoints)[number] | null = null;
+              for (const checkpoint of checkpoints) {
+                if (checkpoint.finalizedBlock === stored.finalizedBlock) continue;
+                const canonicalCheckpointHash = await callRpc(chain.chainId, () =>
+                  reader.getBlockHash!(checkpoint.finalizedBlock),
+                );
+                if (
+                  canonicalCheckpointHash !== null &&
+                  canonicalCheckpointHash.toLowerCase() ===
+                    checkpoint.finalizedBlockHash.toLowerCase()
+                ) {
+                  ancestor = checkpoint;
+                  break;
+                }
+              }
+              const recovered = await recoverReconcileReorg(pool, {
+                environment,
+                chainId: chain.chainId,
+                expectedFinalizedBlock: stored.finalizedBlock,
+                expectedFinalizedBlockHash: stored.finalizedBlockHash,
+                ancestorBlock: ancestor?.finalizedBlock ?? null,
+                ancestorBlockHash: ancestor?.finalizedBlockHash ?? null,
+                voucherPoolIds,
+              });
+              if (!recovered.recovered) continue;
+              log?.warn(
+                {
+                  chainId: chain.chainId,
+                  ancestorBlock: ancestor?.finalizedBlock.toString() ?? null,
+                  orphanedClaims: recovered.orphanedClaims,
+                  orphanedVouchers: recovered.orphanedVouchers,
+                },
+                'claim reconcile rewound a reorged cursor',
+              );
+            }
+            throw new ClaimError(
+              'CONFIG_MISMATCH',
+              'claim reconcile could not stabilize reorg recovery',
+              { chainId: chain.chainId },
+            );
+          };
+          let completed = false;
+          for (let attempt = 0; attempt < 4 && !completed; attempt += 1) {
+            const finalized = await callRpc(chain.chainId, () => reader.getFinalizedBlock());
+            const storedState = await recoverStoredCursor();
+            const blockHashCache = new Map<bigint, Hex | null>();
+            const canonicalBlockHash = async (blockNumber: bigint): Promise<Hex | null> => {
+              if (blockHashCache.has(blockNumber)) return blockHashCache.get(blockNumber) ?? null;
+              const hash = await callRpc(chain.chainId, () => reader.getBlockHash!(blockNumber));
+              blockHashCache.set(blockNumber, hash);
+              return hash;
+            };
+            const verifyLogAnchor = async (
+              logEntry: ChainLog,
+              fromBlock: bigint,
+              toBlock: bigint,
+            ): Promise<void> => {
+              if (logEntry.blockNumber < fromBlock || logEntry.blockNumber > toBlock) {
+                throw new ClaimError(
+                  'CONFIG_MISMATCH',
+                  'reconciled log block is outside the requested range',
+                  { chainId: chain.chainId, txHash: logEntry.transactionHash },
+                );
+              }
+              if (reader.getBlockHash === undefined) return;
+              if (logEntry.blockHash === undefined) {
+                throw new ClaimError(
+                  'RPC_UNAVAILABLE',
+                  'RPC log response did not include a block hash',
+                  { chainId: chain.chainId, txHash: logEntry.transactionHash },
+                );
+              }
+              const canonical = await canonicalBlockHash(logEntry.blockNumber);
               if (
-                allocation === null ||
-                allocation.amountWei !== decoded.amountWei ||
-                decoded.to !== decoded.account
+                canonical === null ||
+                canonical.toLowerCase() !== logEntry.blockHash.toLowerCase()
               ) {
                 throw new ClaimError(
                   'CONFIG_MISMATCH',
-                  'reconciled Merkle event disagrees with the active snapshot',
-                  { chainId: chain.chainId, txHash: decoded.txHash },
+                  'reconciled log block hash does not match the canonical chain',
+                  { chainId: chain.chainId, txHash: logEntry.transactionHash },
                 );
               }
-              const onChain = await callRpc(chain.chainId, () =>
-                reader.readClaimed(config.campaignId, decoded.account),
-              );
-              if (onChain !== decoded.amountWei) {
-                throw new ClaimError(
-                  'CONFIG_MISMATCH',
-                  'reconciled Merkle event disagrees with on-chain claimed state',
-                  { chainId: chain.chainId, txHash: decoded.txHash },
-                );
-              }
-              claimEvents.push({
-                campaignId: config.campaignId,
-                account: decoded.account,
-                amountWei: decoded.amountWei,
-                txHash: decoded.txHash,
-                blockNumber: decoded.blockNumber,
+            };
+            const stored = storedState === null ? null : storedState.finalizedBlock;
+            const start = chain.startBlock;
+            if (start === undefined) {
+              throw new ClaimError('CONFIG_MISMATCH', 'tracked chain startBlock is required', {
+                chainId: chain.chainId,
               });
-              merkleCount += 1;
             }
-            if (voucherPoolId !== undefined) {
-              for (const logEntry of voucherLogs) {
-                await verifyLogAnchor(logEntry, cursor, chunkEnd);
-                const decoded = decodeVoucherLog(logEntry, chain, voucherPoolId);
-                if (decoded === null) continue;
-                if (decoded.account !== decoded.to) {
+            const fromBlock = stored === null ? start : stored + 1n;
+            if (reader.getBlockHash !== undefined) {
+              const anchors = await listUncheckpointedActiveAnchors(
+                pool,
+                environment,
+                chain.chainId,
+                voucherPoolIds,
+                stored,
+                finalized,
+              );
+              const staleClaims = [];
+              const staleVouchers = [];
+              for (const anchor of anchors.claims) {
+                if (anchor.blockHash === null) {
                   throw new ClaimError(
                     'CONFIG_MISMATCH',
-                    'reconciled voucher event has a recipient mismatch',
-                    { chainId: chain.chainId, txHash: decoded.txHash },
+                    'active claim record has no canonical block hash',
+                    { chainId: chain.chainId, txHash: anchor.txHash },
                   );
                 }
-                const allocation = await findSolanaAllocationByVoucherId(
+                const canonical = await canonicalBlockHash(anchor.blockNumber);
+                if (canonical === null) {
+                  throw new ClaimError(
+                    'RPC_UNAVAILABLE',
+                    'failed to verify active claim block hash',
+                    { chainId: chain.chainId, txHash: anchor.txHash },
+                  );
+                }
+                if (canonical.toLowerCase() !== anchor.blockHash.toLowerCase()) {
+                  staleClaims.push(anchor);
+                }
+              }
+              for (const anchor of anchors.vouchers) {
+                if (anchor.blockHash === null) {
+                  throw new ClaimError(
+                    'CONFIG_MISMATCH',
+                    'active voucher record has no canonical block hash',
+                    { chainId: chain.chainId, txHash: anchor.txHash },
+                  );
+                }
+                const canonical = await canonicalBlockHash(anchor.blockNumber);
+                if (canonical === null) {
+                  throw new ClaimError(
+                    'RPC_UNAVAILABLE',
+                    'failed to verify active voucher block hash',
+                    { chainId: chain.chainId, txHash: anchor.txHash },
+                  );
+                }
+                if (canonical.toLowerCase() !== anchor.blockHash.toLowerCase()) {
+                  staleVouchers.push(anchor);
+                }
+              }
+              const orphaned = await orphanStaleRecordAnchors(pool, environment, chain.chainId, {
+                claims: staleClaims,
+                vouchers: staleVouchers,
+              });
+              if (orphaned.orphanedClaims > 0 || orphaned.orphanedVouchers > 0) {
+                log?.warn(
+                  {
+                    chainId: chain.chainId,
+                    orphanedClaims: orphaned.orphanedClaims,
+                    orphanedVouchers: orphaned.orphanedVouchers,
+                  },
+                  'claim reconcile orphaned stale records above the verified cursor',
+                );
+              }
+            }
+            let merkleCount = 0;
+            let voucherCount = 0;
+            let cursor = fromBlock;
+            let processedTo = finalized;
+            let chunks = 0;
+            let span = config.logBlockRange ?? 2000n;
+            let previousChunkEnd: bigint | null = null;
+            let previousChunkHash: Hex | null = null;
+            let retry = false;
+            while (cursor <= finalized && chunks < MAX_LOG_CHUNKS_PER_ROUND) {
+              if (
+                previousChunkEnd !== null &&
+                previousChunkHash !== null &&
+                reader.getBlockHash !== undefined
+              ) {
+                const currentPreviousHash = await canonicalBlockHash(previousChunkEnd);
+                if (
+                  currentPreviousHash === null ||
+                  currentPreviousHash.toLowerCase() !== previousChunkHash.toLowerCase()
+                ) {
+                  retry = true;
+                  break;
+                }
+              }
+              const {
+                merkleLogs,
+                voucherLogs,
+                chunkEnd,
+                span: usedSpan,
+              } = await readChunkLogs(chain, reader, cursor, finalized, voucherPoolId, span);
+              span = usedSpan;
+              const claimEvents: Array<{
+                campaignId: bigint;
+                account: EvmAddress;
+                amountWei: bigint;
+                txHash: Hex;
+                blockNumber: bigint;
+                blockHash: Hex | null;
+                logIndex: number;
+              }> = [];
+              const voucherEvents: Array<{
+                poolId: bigint;
+                voucherId: Hex;
+                evmAddress: EvmAddress;
+                solanaPubkey: Uint8Array;
+                amountWei: bigint;
+                txHash: Hex;
+                blockNumber: bigint;
+                blockHash: Hex | null;
+                logIndex: number;
+              }> = [];
+              for (const logEntry of merkleLogs) {
+                await verifyLogAnchor(logEntry, cursor, chunkEnd);
+                const decoded = decodeMerkleLog(logEntry, chain, config.campaignId);
+                if (decoded === null) continue;
+                const allocation = await findEligibleAllocation(
                   pool,
                   environment,
-                  voucherPoolId,
-                  decoded.voucherId,
+                  config.campaignId,
+                  decoded.account,
                 );
-                if (allocation === null || decoded.amountWei !== allocation.amountWei) {
+                if (
+                  allocation === null ||
+                  allocation.amountWei !== decoded.amountWei ||
+                  decoded.to !== decoded.account
+                ) {
                   throw new ClaimError(
                     'CONFIG_MISMATCH',
-                    'reconciled voucher event disagrees with the active snapshot',
+                    'reconciled Merkle event disagrees with the active snapshot',
                     { chainId: chain.chainId, txHash: decoded.txHash },
                   );
                 }
-                const used = await callRpc(chain.chainId, () =>
-                  reader.readUsedVoucher(voucherPoolId, decoded.voucherId),
+                const onChain = await callRpc(chain.chainId, () =>
+                  reader.readClaimed(config.campaignId, decoded.account),
                 );
-                if (!used) {
+                if (onChain !== decoded.amountWei) {
                   throw new ClaimError(
                     'CONFIG_MISMATCH',
-                    'reconciled voucher event disagrees with on-chain usedVoucher state',
+                    'reconciled Merkle event disagrees with on-chain claimed state',
                     { chainId: chain.chainId, txHash: decoded.txHash },
                   );
                 }
-                voucherEvents.push({
-                  poolId: voucherPoolId,
-                  voucherId: decoded.voucherId,
-                  evmAddress: decoded.account,
-                  solanaPubkey: allocation.solanaPubkey,
-                  amountWei: allocation.amountWei,
+                claimEvents.push({
+                  campaignId: config.campaignId,
+                  account: decoded.account,
+                  amountWei: decoded.amountWei,
                   txHash: decoded.txHash,
                   blockNumber: decoded.blockNumber,
+                  blockHash: logEntry.blockHash ?? null,
+                  logIndex: logEntry.logIndex,
                 });
-                voucherCount += 1;
+                merkleCount += 1;
               }
-            }
-            let chunkEndHash: Hex | null = null;
-            if (reader.getBlockHash !== undefined) {
-              chunkEndHash = await callRpc(chain.chainId, () => reader.getBlockHash!(chunkEnd));
-              if (chunkEndHash === null) {
-                throw new ClaimError('RPC_UNAVAILABLE', 'failed to read finalized block hash', {
-                  chainId: chain.chainId,
-                });
+              if (voucherPoolId !== undefined) {
+                for (const logEntry of voucherLogs) {
+                  await verifyLogAnchor(logEntry, cursor, chunkEnd);
+                  const decoded = decodeVoucherLog(logEntry, chain, voucherPoolId);
+                  if (decoded === null) continue;
+                  if (decoded.account !== decoded.to) {
+                    throw new ClaimError(
+                      'CONFIG_MISMATCH',
+                      'reconciled voucher event has a recipient mismatch',
+                      { chainId: chain.chainId, txHash: decoded.txHash },
+                    );
+                  }
+                  const allocation = await findSolanaAllocationByVoucherId(
+                    pool,
+                    environment,
+                    voucherPoolId,
+                    decoded.voucherId,
+                  );
+                  if (allocation === null || decoded.amountWei !== allocation.amountWei) {
+                    throw new ClaimError(
+                      'CONFIG_MISMATCH',
+                      'reconciled voucher event disagrees with the active snapshot',
+                      { chainId: chain.chainId, txHash: decoded.txHash },
+                    );
+                  }
+                  const used = await callRpc(chain.chainId, () =>
+                    reader.readUsedVoucher(voucherPoolId, decoded.voucherId),
+                  );
+                  if (!used) {
+                    throw new ClaimError(
+                      'CONFIG_MISMATCH',
+                      'reconciled voucher event disagrees with on-chain usedVoucher state',
+                      { chainId: chain.chainId, txHash: decoded.txHash },
+                    );
+                  }
+                  voucherEvents.push({
+                    poolId: voucherPoolId,
+                    voucherId: decoded.voucherId,
+                    evmAddress: decoded.account,
+                    solanaPubkey: allocation.solanaPubkey,
+                    amountWei: allocation.amountWei,
+                    txHash: decoded.txHash,
+                    blockNumber: decoded.blockNumber,
+                    blockHash: logEntry.blockHash ?? null,
+                    logIndex: logEntry.logIndex,
+                  });
+                  voucherCount += 1;
+                }
               }
+              let chunkEndHash: Hex | null = null;
+              if (reader.getBlockHash !== undefined) {
+                chunkEndHash = await callRpc(chain.chainId, () => reader.getBlockHash!(chunkEnd));
+                if (chunkEndHash === null) {
+                  throw new ClaimError('RPC_UNAVAILABLE', 'failed to read finalized block hash', {
+                    chainId: chain.chainId,
+                  });
+                }
+              }
+              const applied = await applyReconcileChunk(pool, {
+                environment,
+                chainId: chain.chainId,
+                finalizedBlock: chunkEnd,
+                finalizedBlockHash: chunkEndHash,
+                claims: claimEvents,
+                vouchers: voucherEvents,
+              });
+              if (applied === 'stale') {
+                retry = true;
+                break;
+              }
+              previousChunkEnd = chunkEnd;
+              previousChunkHash = chunkEndHash;
+              processedTo = chunkEnd;
+              cursor = chunkEnd + 1n;
+              chunks += 1;
             }
-            await applyReconcileChunk(pool, {
-              environment,
+            if (retry) continue;
+            chainsResult.push({
               chainId: chain.chainId,
-              finalizedBlock: chunkEnd,
-              finalizedBlockHash: chunkEndHash,
-              claims: claimEvents,
-              vouchers: voucherEvents,
+              fromBlock: fromBlock.toString(),
+              toBlock: processedTo.toString(),
+              merkleEvents: merkleCount,
+              voucherEvents: voucherCount,
             });
-            previousChunkEnd = chunkEnd;
-            previousChunkHash = chunkEndHash;
-            processedTo = chunkEnd;
-            cursor = chunkEnd + 1n;
-            chunks += 1;
+            completed = true;
           }
-          chainsResult.push({
-            chainId: chain.chainId,
-            fromBlock: fromBlock.toString(),
-            toBlock: processedTo.toString(),
-            merkleEvents: merkleCount,
-            voucherEvents: voucherCount,
-          });
+          if (!completed) {
+            throw new ClaimError(
+              'CONFIG_MISMATCH',
+              'claim reconcile could not stabilize against chain changes',
+              { chainId: chain.chainId },
+            );
+          }
         } catch (error) {
           log?.warn(
             {
