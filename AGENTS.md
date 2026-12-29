@@ -1,12 +1,12 @@
 # AGENTS.md — OutrunBackend
 
-本仓是 Outrun verse 指标的后端：读链上/subgraph，把前端要展示的指标物化成共享 Postgres 里的派生索引，并提供前端「写后立即可见」所需的 loopback recompute 端点。它与 `../OutrunDapp` 是独立的兄弟仓：运行时不 import 前端代码，链上事实保存在 `config/chains.json`。当前系统模型（数据模型、进程与 lane、读写路径、配置、部署、可观测性、运维）只写在 `docs/spec.md`；本文件只放跨仓 ABI、命令、配置不变量和改动静止线，不重复系统叙述。
+本仓包含 verse 指标 worker 与 Season 1 空投运行时（Claim API、Signer Service、reconcile）。它与 `../OutrunDapp` 是独立兄弟仓，运行时不 import 前端；指标链事实在 `config/chains.json`，Claim 链配置来自 `CLAIM_*`。系统模型只写在 `docs/spec.md`，本文件只放跨仓 ABI、命令、配置不变量和改动静止线。
 
-**写作规则：本文件与代码注释只描述当前状态，不引用任何文档，不写历史、历史决策或遗留语义。代码、测试、文档三者必须对齐；测试是可执行的契约。唯一例外是 `docs/adr/`：它记录决策的理由与历史，`docs/spec.md` 与代码注释仍只描述当前状态。**
+**写作规则：本文件与代码注释只描述当前状态，不写历史、历史决策或遗留语义。代码、测试、文档三者必须对齐；测试是可执行的契约。唯一例外是 `docs/adr/`：它记录决策的理由与历史。**
 
 ## 1. 跨仓契约
 
-前端通过两个面消费本仓，没有其他 HTTP API。跨仓核对需要两个 checkout 并排；本仓运行时不依赖前端仓库。细节见 `docs/spec.md` §1–§2、§8–§9。
+Dapp 通过三个面消费本仓：共享 Postgres（指标只读）、`POST /recompute`、仅服务端调用的 Claim API `/v1/airdrop/*`；浏览器不得直接访问后者或持有 `CLAIM_API_TOKEN`。跨仓核对需要两个 checkout 并排。细节见 `docs/spec.md` §1–§2、§8–§9、§12。
 
 **1）共享 Postgres（只读）。** 前端读取点：`../OutrunDapp/lib/data/metrics-repository.ts`，降级阶梯 `db → graph(search) → live(第一页) → none`。
 
@@ -16,6 +16,8 @@
 - `service_heartbeat`：`id='worker'` 的 `beat_at` + `note` 是前端判断 worker 是否仍在维护派生数据的主要信号（回填闸门另看 `sync_state`）。`note` 形如 `{ ok, reason, lanes }`，`lanes` 是 lane 名到 `lastError | null` 的映射。改了 note 结构等于改前端行为。
 
 **2）`POST http://127.0.0.1:4176/recompute`。** 默认只监听回环地址（容器内 `RECOMPUTE_HOST=0.0.0.0`，宿主仍只发布 `127.0.0.1:4176`）；token 恒时比较且不写日志。线协议定义在 `src/recompute.ts`，并由 `contracts/recompute.json` + `tests/contracts/` 固定：header `x-recompute-token`，body `{ chainId: number, verseId: string }`（`verseId` 必须是十进制字符串），成功 `200 { ok: true }`。后端端口固定 4176；`../OutrunDapp/lib/data/recompute.ts` 硬编码同一端口、客户端超时 2.5s、失败不抛；后端 `RECOMPUTE_TIMEOUT_MS` 默认 10s。
+
+**3）Claim API。** 测试网监听 `127.0.0.1:4177`，生产私有网络供 Dapp 服务端调用，入口 `/v1/airdrop/*`。它不持有签名私钥；签名走独立 Signer Service，链上回执由独立 `claim-reconcile` 补齐。路径、字段、错误码和状态枚举是跨仓 ABI，改动须同步 Dapp 与 Operation 契约。完整边界见 `docs/spec.md` §12。
 
 规则：
 
@@ -41,7 +43,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 本地闸门 | `pnpm check`（typecheck + lint + invariants + test） |
 | 交付闸门 | `pnpm verify`（typecheck + lint + invariants + coverage） |
 | 红线检查 | `pnpm invariants`（金额/verse_id 转换、迁移哈希、lane import 边界、跨仓 chain/address） |
-| 追加迁移哈希 | `pnpm invariants:update`（只追加新文件；已应用迁移改哈希即失败） |
+| 追加迁移哈希 | `pnpm invariants:update`（只追加新文件；不会改写已登记哈希） |
 | 依赖审计 | `pnpm audit:deps`（生产依赖 advisory + `docs/security/accepted-advisories.json`） |
 | 跑全部测试 | `pnpm test` |
 | 跑单个测试文件 | `pnpm exec vitest run tests/price/market.test.ts` |
@@ -52,6 +54,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`；阈值 lines 88.44 / functions 88.65 / branches 78.27 / statements 86.11，`src/metrics/derive.ts` lines/functions 95；低于阈值即失败） |
 | 安装 git hooks | `pnpm hooks`（`lefthook install --force`，尊重 `core.hooksPath`；pre-commit Biome + pre-push verify） |
 | 应用迁移 | `pnpm migrate` |
+| Claim 进程 | `pnpm claim-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
 | 健康告警 | `pnpm health:alert`（healthchecks.io ping；可选 webhook/Telegram；`--dry-run`） |
@@ -60,9 +63,9 @@ pnpm dev                      # node --watch src/worker.ts
 - 本仓没有 `pnpm gates`、skill 路由。内环是 `pnpm check`（typecheck + lint + invariants + test）；交付前 `pnpm verify`（同一组检查 + coverage）。CI（`.github/workflows/ci.yml`）跑 `pnpm audit:deps`、`pnpm verify`、gitleaks security job、Docker 镜像构建与 `docker compose ... config` 校验，并上传覆盖率产物。
 - 跨仓契约 fixture 在 `contracts/`，由 `tests/contracts/` 守护；前端 vendored 副本在 `../OutrunDapp/contracts/outrun-backend/`，`pnpm invariants` 在两个 checkout 都存在时逐文件对比。
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
-- 测试按域放在 `tests/`（`tests/price/`、`tests/structure/`、`tests/worker/`、`tests/reconcile/`、`tests/treasury/`、`tests/rollup/`、`tests/properties/`、`tests/contracts/`），跨域套件在顶层（如 `tests/derive.test.ts`、`tests/recompute.test.ts`、`tests/migrations.test.ts`、`tests/docs.test.ts`）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
+- 测试按域放在 `tests/`（`tests/price/`、`tests/structure/`、`tests/worker/`、`tests/reconcile/`、`tests/treasury/`、`tests/rollup/`、`tests/properties/`、`tests/contracts/`、`tests/claim/`），跨域套件在顶层（如 `tests/derive.test.ts`、`tests/recompute.test.ts`、`tests/migrations.test.ts`、`tests/docs.test.ts`）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
 - 所有 runtime 脚本按顺序读 `.env` 和 `.env.local`（后者覆盖前者；`.env.local` 是本地私有、已被 gitignore），没有 dotenv 依赖。
-- 必需的 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。全部可选变量的默认值与单位见 `docs/spec.md#7-configuration`。
+- 指标 worker 必需 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。Claim 运行时配置与生产强制项见 `docs/spec.md` §12；Signer 只读 `.env.signer` 与 `.env.signer.local`。
 - 生产部署用 `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait`：`compose.prod.yml` 是 bench 验证过的 4C/8G Postgres 参数并带 worker 服务，stock `docker-compose.yml` 只作本地默认。worker 只把 `127.0.0.1:4176:4176` 发布到宿主，容器内 `RECOMPUTE_HOST=0.0.0.0`，`stop_grace_period: 40s`；镜像 entrypoint `deploy/entrypoint.ts` 把 worker 的退出码 78 映射为 0 并打日志。部署必须单实例、先停旧再起新，supervisor 不要自动重启 78（见 `docs/spec.md` §8–§9）。
 
 ## 3. 进程边界与 lane 归属
@@ -74,6 +77,7 @@ pnpm dev                      # node --watch src/worker.ts
 | `src/backfill.ts` | 独立 CLI，走自己的可恢复 cursor `sync_state.backfill_cursor`，与实时 watermark 解耦。 |
 | `src/health.ts` + `src/health/` | 只读快照：`snapshot.ts` 生成报告，`parse.ts` 解析心跳 note，`records.ts` 写状态记录。 |
 | `src/recompute.ts` | 单 verse 的写后刷新端点，内部跑真实 lane，不做指标数学。 |
+| `src/claim-api.ts`、`src/signer-service.ts`、`src/claim-reconcile.ts` | 独立 Claim API（4177）、Signer Service（4180）和 finalized 扫链进程；边界见 `docs/spec.md` §12。 |
 | `src/seed.ts` | 合成种子；默认拒绝非本地库。 |
 | `src/config.ts` | 启动时用 zod 校验 ENV 与 `chains.json`，失败抛 `ConfigError`。 |
 
@@ -101,7 +105,8 @@ Lane 实现位于 `src/lanes/<name>/`，`src/lanes/<name>.ts` 只做公开面 re
 ## 5. 迁移与运维红线
 
 - 迁移是 `migrations/*.sql`，由打过补丁的 `node-pg-migrate` 应用：ledger 按插入顺序而不是 `run_on` 排序（`run_on` 是 wall-clock，时钟回拨会乱序）。补丁必须与依赖版本同步更新，并由 `tests/migrations.test.ts` 验证；没有重新证明补丁前不要升级/替换该依赖。
-- 不要删除、重排或改写已应用的迁移；新变化追加新的编号迁移，然后运行 `pnpm invariants:update` 更新 `migrations/.manifest.json`。已应用迁移的 SHA-256 变化会让 `pnpm invariants` 失败。
+- 首次共享部署前只维护完整基线 `migrations/001_init.sql`；重塑基线须在同一变更更新 `migrations/.manifest.json` 并重建旧本地库。`pnpm invariants:update` 只追加新文件，不改已有哈希。
+- 首次共享部署后进入 append-only：不得删除、重排或改写已应用迁移；新变化追加编号文件并运行 `pnpm invariants:update`。已记录哈希变化会使 `pnpm invariants` 失败。
 - 迁移不是热升级：先停 worker，再无 lane 写入地跑 `pnpm migrate`。当前 subgraph 必须暴露 `totalLeveragedDebt` 与 `totalCreditInterest`，否则 worker 的 readiness probe 拒绝启动；迁移后跑一次 `pnpm backfill`，核对 `pnpm health` 与 gate。
 - 重建派生表：只清 `sync_state.backfill_cursor` 不够——gate 只开不关，前端会继续读半空表；完整重建 = `pnpm backfill` 加一个 worker/reconcile 周期。truncate/clear 清单见 `docs/spec.md` §10。
 - `pnpm backfill --limit` 的最小值是 1000（一页 Graph）；它是页粒度的软上限，可能越过一页后停止。
@@ -112,7 +117,7 @@ Lane 实现位于 `src/lanes/<name>/`，`src/lanes/<name>.ts` 只做公开面 re
 ## 6. 改动纪律
 
 - 新指标先决定归属：逐链值进 `verse_metrics`，verse 级聚合进 `verse_totals`。不要在两处同时维护同一数值。
-- 新指标的落地清单：`metrics/derive.ts` 纯函数（BigInt）→ 所属 lane → 迁移 → 若进入排序键则登记 `src/health.ts` 的 `SORT_KEY_COLUMNS` / `VERSE_SORT_KEY_COLUMNS` 与 `docs/spec.md` 口径 → 前端读取点与测试。
+- 新指标的落地清单：`metrics/derive.ts` 纯函数（BigInt）→ 所属 lane → 迁移（首次共享部署前更新基线，之后追加迁移）→ 若进入排序键则登记 `src/health.ts` 的 `SORT_KEY_COLUMNS` / `VERSE_SORT_KEY_COLUMNS` 与 `docs/spec.md` 口径 → 前端读取点与测试。
 - 指标列的修复路径是 `dirty` + 所属 lane 的重算；手工只用于清理 parked `dirty` 行，不要手工改指标列：会绕过版本守卫并使派生表与链上脱节。
 - DB 套件用 `describe.skipIf` / `it.skipIf` 跟随 `DATABASE_URL_TEST`。
 - 代码注释只写当前行为、不变量和当前原因；不得引用文档，不得写历史、历史决策或遗留语义。改行为时同步改代码、注释、测试与 `docs/spec.md`；本文件只放规则，不复制系统模型。

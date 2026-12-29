@@ -1,11 +1,17 @@
 # Operations runbook
 
-Production runs one worker container and the Postgres 16 container on the same
-host. Host-run commands (`pnpm migrate`, `pnpm backfill`, `pnpm health`) read
+This runbook covers the verse-metrics worker and Postgres deployment. Production
+for that stack runs one worker container and the Postgres 16 container on the
+same host. Host-run commands (`pnpm migrate`, `pnpm backfill`, `pnpm health`) read
 `DATABASE_URL` from `.env` and connect to Postgres on `localhost:5433`; the
 worker container overrides `DATABASE_URL` to the `postgres` service. The worker
 holds the advisory lock, and lanes run only inside the worker; `pnpm backfill`
 is the separate manual batch writer.
+
+The Season 1 Claim API, Signer Service, and claim reconciliation run in
+separate processes with separate deployment and production requirements. See
+`docs/spec.md` §12 and
+`../Operation/sop/2026-12-28-season1-claim-deployment-and-resources.md`.
 
 The compose commands below use both files:
 
@@ -80,9 +86,10 @@ is idempotent; an existing role keeps its password. Rotate with `ALTER ROLE`.
    `OUTRUN_TAG=<previous-tag> docker compose -f docker-compose.yml -f compose.prod.yml up -d worker`.
    The tag must still exist locally; otherwise check out the previous commit
    and rebuild with that tag.
-2. Do not roll a migration back; migrations are append-only. If the old code
-   cannot run against the current schema, stop the worker and restore the last
-   pre-migration dump (see Backup and restore).
+2. Do not roll a migration back. Once a shared database retains data,
+   migrations are append-only. If the old code cannot run against the current
+   schema, stop the worker and restore the last pre-migration dump (see Backup
+   and restore).
 3. Verify `pnpm health` after the worker starts.
 
 ## Exit 78 (worker busy)

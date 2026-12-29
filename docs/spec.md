@@ -7,9 +7,13 @@ README is onboarding, AGENTS is the rules sheet.
 
 ## 1. Role and consumers
 
-OutrunBackend materializes the verse metrics the site displays into a shared
-Postgres database and exposes a loopback refresh endpoint. It does not import
-the frontend at runtime; chain facts live in `config/chains.json`.
+OutrunBackend contains the verse-metrics runtime and the Season 1 claim
+runtime. The metrics runtime materializes the verse metrics the site displays
+into a shared Postgres database and exposes a loopback refresh endpoint. The
+claim runtime exposes `/v1/airdrop/*` through a separate Claim API, signer, and
+reconciliation process boundary documented in §12. Neither runtime imports the
+frontend; metric chain facts live in `config/chains.json`, and claim chain
+configuration comes from `CLAIM_*` environment variables.
 
 Consumers:
 
@@ -18,6 +22,8 @@ Consumers:
 - The site's write path calls `POST http://127.0.0.1:4176/recompute` with the
   `x-recompute-token` header and `{ chainId: number, verseId: decimal string }`.
   Success is `200 { ok: true }`. The client waits 2.5 s and ignores failures.
+- The Dapp server calls the loopback Claim API `/v1/airdrop/*`; browsers never
+  call it directly and never receive `CLAIM_API_TOKEN`. See §12.
 
 The derived tables are not the source of truth. They are rebuildable from
 onchain/subgraph reads by `pnpm backfill` plus one worker/reconcile cycle.
@@ -323,7 +329,7 @@ price.
 
 ## 8. Deployment
 
-Production runs two containers on one host:
+The verse-metrics deployment runs two containers on one host:
 
 | Service | Image / build | Notes |
 | --- | --- | --- |

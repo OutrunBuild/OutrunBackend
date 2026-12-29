@@ -1,11 +1,13 @@
 # outrun-backend
 
-Standalone backend service for Outrun verse metrics. It is a **sibling of, and
-fully independent from, the OutrunDapp frontend repo** — nothing here imports
-from OutrunDapp at runtime; chain facts live in `config/chains.json`.
+Standalone backend for Outrun verse metrics and the Season 1 airdrop claim
+flow. It is a **sibling of, and fully independent from, the OutrunDapp frontend
+repo** — nothing here imports from OutrunDapp at runtime; metric chain facts
+live in `config/chains.json`, while claim chain configuration comes from
+`CLAIM_*` environment variables.
 
-It materializes the metrics the site displays into a shared Postgres database
-and exposes a loopback refresh endpoint:
+The metrics runtime materializes the values the site displays into a shared
+Postgres database and exposes a loopback refresh endpoint:
 
 - **Derived tables (read-only for the site):** `verse_metrics` (one row per
   chain), `verse_totals` (one row per verse), plus the `sync_state` and
@@ -13,6 +15,10 @@ and exposes a loopback refresh endpoint:
   gate.
 - **`POST http://127.0.0.1:4176/recompute`:** token-guarded endpoint that
   refreshes one `(chainId, verseId)` immediately after a write.
+- **Season 1 Claim API:** a separate loopback process at `127.0.0.1:4177`
+  serving `/v1/airdrop/*` to the Dapp server. It has no browser CORS and does
+  not hold signing keys; the independent Signer Service signs and the separate
+  reconcile process fills finalized on-chain records. See `docs/spec.md` §12.
 
 The tables are derived indexes of onchain/subgraph reads; `docs/spec.md` is the
 authoritative current-state description, including the rebuild procedure.
@@ -71,7 +77,7 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm check`     | `pnpm typecheck && pnpm lint && pnpm invariants && pnpm test`   | Local gate. |
 | `pnpm verify`    | `pnpm typecheck && pnpm lint && pnpm invariants && pnpm coverage` | Delivery gate; same checks as CI. |
 | `pnpm invariants`| `node scripts/check-invariants.ts`                              | Money/verse-id conversions, migration hashes, lane imports, cross-repo chain/address. |
-| `pnpm invariants:update` | `node scripts/check-invariants.ts --update-migrations`   | Append new migration hashes. |
+| `pnpm invariants:update` | `node scripts/check-invariants.ts --update-migrations`   | Append new migration hashes; never rewrite an existing hash. |
 | `pnpm audit:deps` | `node scripts/check-dependency-audit.mjs`                       | Production dependency advisories vs the accepted-advisories registry. |
 | `pnpm test`      | `vitest run`                                                    | Unit and DB tests. |
 | `pnpm test:watch`| `vitest`                                                        | Watch mode. |
@@ -82,6 +88,9 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm format`    | `biome format --write .`                                        | Format only. |
 | `pnpm hooks`     | `lefthook install --force`                                      | Install git hooks into `core.hooksPath` (pre-commit Biome, pre-push verify). |
 | `pnpm migrate`   | `node --env-file-if-exists=.env --env-file-if-exists=.env.local ./node_modules/node-pg-migrate/bin/node-pg-migrate.js up` | Apply SQL migrations. |
+| `pnpm claim-api` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-api.ts` | Run Claim API, or `import`, `seed-fixture`, `activate` snapshots. |
+| `pnpm signer-service` | `node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts` | Run the independent signing service. |
+| `pnpm claim-reconcile` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-reconcile.ts` | Run finalized-only claim reconciliation (`--once` for one pass). |
 | `pnpm backfill`  | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/backfill.ts`                | Backfill from onchain reads. |
 | `pnpm health`    | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/health.ts`                  | Health snapshot (JSON; exit 0/2/1). |
 | `pnpm health:alert` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/health-alert.ts`     | Health probe + healthchecks.io ping / webhook / Telegram; `--dry-run`. |
@@ -93,7 +102,7 @@ empty value skips them. They share one database and run sequentially.
 
 ## Configuration
 
-Required environment variables:
+Required environment variables for the metrics worker:
 
 - `DATABASE_URL` — Postgres connection string.
 - `RECOMPUTE_TOKEN` — shared secret for the recompute endpoint.
@@ -101,11 +110,13 @@ Required environment variables:
   subgraph query endpoints, required at runtime.
 
 All optional variables, their defaults, units, and the `config/chains.json`
-manifest rules are in `docs/spec.md#7-configuration`.
+manifest rules are in `docs/spec.md#7-configuration`. Claim API, Signer Service
+and reconciliation variables, production enforcement, and the separate
+`.env.signer` boundary are in `docs/spec.md` §12.
 
 ## Production
 
-The target box (4 vCPU / 8 GB) uses the override validated by `bench/`:
+The metrics target box (4 vCPU / 8 GB) uses the override validated by `bench/`:
 
 ```bash
 # existing install (Postgres and worker already running): recreate the stack
@@ -119,3 +130,9 @@ stays the local default. The worker publishes recompute on host loopback only
 (`127.0.0.1:4176:4176`) and holds the Postgres advisory lock, so exactly one
 instance may run. Follow `docs/runbook.md` for first deploy, upgrades, rollback,
 token rotation, backup and restore, and the exit-78 duplicate-worker procedure.
+
+The Claim API, Signer Service, and claim reconciliation deploy separately from
+the metrics compose stack. Production requires the split topology, AWS KMS for
+signing, managed Postgres, shared rate limiting, and private service-to-service
+networking. See `docs/spec.md` §12 and
+`../Operation/sop/2026-12-28-season1-claim-deployment-and-resources.md`.
