@@ -15,8 +15,8 @@ after a fix is available.
 
 ## Recompute token
 
-`RECOMPUTE_TOKEN` is a shared secret between the worker and the frontend
-server.
+`RECOMPUTE_TOKEN` is a shared secret between the worker and the OutrunDapp
+server runtime. In production the caller is a Vercel server function.
 
 - The worker compares it in constant time; a missing or different token
   returns `401`.
@@ -24,7 +24,7 @@ server.
   notes, health output, or crash reports.
 - Keep it server-side. Never expose it to the client bundle, a browser-visible
   variable (for example a `NEXT_PUBLIC_` value), or any static asset. Only the
-  frontend's server-side recompute caller may read it.
+  Dapp server's recompute caller may read it.
 - Rotate the worker and the frontend together. Set the new value in the worker
   environment and recreate the worker, then set the same value in the frontend
   server environment and restart the frontend. While the values differ,
@@ -44,11 +44,16 @@ server.
   publishes `127.0.0.1:4176:4176`, so the port is reachable from the host
   loopback only, not from other hosts.
 - Do not change the publish to `0.0.0.0:4176`, add a host-network deployment,
-  or expose the worker's port through a proxy. The endpoint is plain HTTP,
-  token-guarded, and sized for a same-host caller; it is not designed for
-  public or cross-host exposure.
-- Recompute is the only HTTP API. The rest of the cross-repo surface is the
-  shared Postgres database, which the site reads.
+  or open an inbound firewall port. Local/self-hosted callers use the loopback
+  contract directly. Production Vercel callers use `OUTRUN_RECOMPUTE_URL`
+  through Cloudflare Tunnel + Access; the local listener remains plain HTTP
+  behind loopback and `cloudflared` terminates the public path at the
+  authenticated Cloudflare edge.
+- Production accepts recompute only when both Cloudflare Access service-token
+  authentication and `x-recompute-token` succeed. The endpoint is not exposed
+  as an unauthenticated public API.
+- The cross-repo read surface is the authenticated, read-only Metrics API plus
+  the separate Claim API. The site never receives direct Postgres credentials.
 
 ## Secrets and `.env`
 
@@ -71,11 +76,12 @@ server.
   network-reachable deployment, set a unique password, update both the Postgres
   service and the worker's `DATABASE_URL`, and store the value as a secret
   rather than in a committed compose file.
-- Give the site a dedicated read-only role: `SELECT` only on the tables it
-  reads (`verse_metrics`, `verse_totals`, `sync_state`, `service_heartbeat`).
-  `deploy/readonly-role.sql` provisions it; run the script as a role with
-  `CREATEROLE`. Do not give the site the worker's credentials; the derived
-  tables are read-only from its side by contract.
+- Give the production Metrics API a dedicated read-only role: `SELECT` only on
+  the tables it reads (`verse_metrics`, `verse_totals`, `sync_state`,
+  `service_heartbeat`). `deploy/readonly-role.sql` provisions it; run the
+  script as a role with `CREATEROLE`. The Vercel process and browser never
+  receive this role's URL. Do not give the Metrics API the worker's
+  write-role credentials.
 - The worker, `pnpm backfill`, and `pnpm migrate` need write access to the
   schema they maintain. Do not run them as a Postgres superuser when a
   schema-scoped role is sufficient. `pnpm health` and `pnpm seed` are separate

@@ -1,12 +1,22 @@
 # Operations runbook
 
-This runbook covers the verse-metrics worker and Postgres deployment. Production
-for that stack runs one worker container and the Postgres 16 container on the
-same host. Host-run commands (`pnpm migrate`, `pnpm backfill`, `pnpm health`) read
-`DATABASE_URL` from `.env` and connect to Postgres on `localhost:5433`; the
+This runbook covers the verse-metrics worker and the local/self-hosted Postgres
+deployment. The compose stack below is the local and self-hosted-Postgres
+exception: it runs one worker container and the Postgres 16 container on the
+same host. Host-run commands (`pnpm migrate`, `pnpm backfill`, `pnpm health`)
+read `DATABASE_URL` from `.env` and connect to Postgres on `localhost:5433`; the
 worker container overrides `DATABASE_URL` to the `postgres` service. The worker
 holds the advisory lock, and lanes run only inside the worker; `pnpm backfill`
 is the separate manual batch writer.
+
+Production target with the OutrunDapp frontend on Vercel uses managed Postgres
+instead of this compose Postgres container. The metrics VPS runs the worker,
+the read-only Metrics API and the recompute endpoint behind Cloudflare Tunnel +
+Access. The Claim API and Signer Service run on separate VPS boundaries. The
+Vercel frontend receives no `DATABASE_URL` and calls only the authenticated
+backend API hostnames. The read-only Metrics API and remote recompute client
+are implementation targets; until they land, the direct read-only Postgres
+adapter remains local/self-hosted only.
 
 The Season 1 Claim API, Signer Service, and claim reconciliation run in
 separate processes with separate deployment and production requirements. See
@@ -51,18 +61,20 @@ Repository branch protection must require the CI `check` and `security` jobs bef
    configured chain. Allow one lane cycle before expecting `ok: true` on a
    fresh start.
 
-## Read-only site role
+## Read-only metrics role
 
-The site reads only `verse_metrics`, `verse_totals`, `sync_state`, and
-`service_heartbeat`. After migrations, provision the role as a database role
-with `CREATEROLE`:
+The production Metrics API reads only `verse_metrics`, `verse_totals`,
+`sync_state`, and `service_heartbeat` with this role. After migrations,
+provision the role as a database role with `CREATEROLE`:
 
 ```bash
 psql "$DATABASE_URL" -v ro_password='<secret>' -f deploy/readonly-role.sql
 ```
 
-Set the site's server-side `DATABASE_URL` to the `outrun_ro` role. The script
-is idempotent; an existing role keeps its password. Rotate with `ALTER ROLE`.
+Set the Metrics API process's server-side `DATABASE_URL` to the `outrun_ro`
+role. Do not copy this URL into Vercel or any browser-visible environment. The
+script is idempotent; an existing role keeps its password. Rotate with
+`ALTER ROLE`.
 
 ## Upgrade
 
@@ -199,11 +211,12 @@ or add it as a sidecar.
 
 ## Recompute unreachable
 
-The site calls `POST http://127.0.0.1:4176/recompute` on the host with the
-`x-recompute-token` header and a JSON body
-`{ "chainId": <number>, "verseId": "<decimal string>" }`. Compose publishes the
-container port only on host loopback; inside the container the listener binds
-`0.0.0.0` (`RECOMPUTE_HOST=0.0.0.0`).
+Local/self-hosted deployments call `POST http://127.0.0.1:4176/recompute` on
+the host with the `x-recompute-token` header and a JSON body
+`{ "chainId": <number>, "verseId": "<decimal string>" }`. Production Vercel
+calls `OUTRUN_RECOMPUTE_URL` through Cloudflare Tunnel + Access with the same
+header and body. Compose publishes the container port only on host loopback;
+inside the container the listener binds `0.0.0.0` (`RECOMPUTE_HOST=0.0.0.0`).
 
 With `RECOMPUTE_TOKEN` exported, check the endpoint:
 

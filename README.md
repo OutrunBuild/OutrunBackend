@@ -6,22 +6,29 @@ repo** — nothing here imports from OutrunDapp at runtime; metric chain facts
 live in `config/chains.json`, while claim chain configuration comes from
 `CLAIM_*` environment variables.
 
-The metrics runtime materializes the values the site displays into a shared
-Postgres database and exposes a loopback refresh endpoint:
+The metrics runtime materializes the values the site displays into Postgres.
+Production target with the OutrunDapp frontend on Vercel keeps the database
+private and exposes only server-to-server HTTP services through Cloudflare
+Tunnel + Access:
 
-- **Derived tables (read-only for the site):** `verse_metrics` (one row per
-  chain), `verse_totals` (one row per verse), plus the `sync_state` and
-  `service_heartbeat` state the site reads for freshness and the auto-mode
-  gate.
+- **Read-only Metrics API:** the production data path for OutrunDapp's
+  discovery and home metrics. It owns the read-only Postgres role and the
+  opaque pagination cursor. The Vercel frontend never receives
+  `DATABASE_URL`.
 - **`POST http://127.0.0.1:4176/recompute`:** token-guarded endpoint that
-  refreshes one `(chainId, verseId)` immediately after a write.
+  refreshes one `(chainId, verseId)` immediately after a write. Vercel reaches
+  it through a configurable authenticated Tunnel URL, not loopback.
 - **Season 1 Claim API:** a separate loopback process at `127.0.0.1:4177`
-  serving `/v1/airdrop/*` to the Dapp server. It has no browser CORS and does
-  not hold signing keys; the independent Signer Service signs and the separate
-  reconcile process fills finalized on-chain records. See `docs/spec.md` §12.
+  serving `/v1/airdrop/*` to the Dapp server through Cloudflare Tunnel +
+  Access. It has no browser CORS and does not hold signing keys; the
+  independent Signer Service signs and the separate reconcile process fills
+  finalized on-chain records. See `docs/spec.md` §12.
 
-The tables are derived indexes of onchain/subgraph reads; `docs/spec.md` is the
-authoritative current-state description, including the rebuild procedure.
+`verse_metrics`, `verse_totals`, `sync_state`, and `service_heartbeat` are
+derived indexes of onchain/subgraph reads. `docs/spec.md` is the authoritative
+description, including the rebuild procedure. The current Dapp repository still
+contains its local/test direct-Postgres adapter; the read-only Metrics API is
+the production target that must replace it before Vercel production cutover.
 
 ## Documentation
 
@@ -116,23 +123,34 @@ and reconciliation variables, production enforcement, and the separate
 
 ## Production
 
-The metrics target box (4 vCPU / 8 GB) uses the override validated by `bench/`:
+Production uses managed Postgres, a metrics VPS running the metrics worker and
+read-only Metrics API, a separate Claim API VPS with reconciliation, and a
+private Signer Service VPS with AWS KMS. Backend HTTP services bind loopback
+and are exposed only through Cloudflare Tunnel + Cloudflare Access service
+tokens for the Vercel frontend. The Vercel frontend never connects to
+Postgres.
+
+The existing compose stack remains the local and self-hosted-Postgres
+exception. The metrics target box (4 vCPU / 8 GB) uses the override validated
+by `bench/`:
 
 ```bash
 # existing install (Postgres and worker already running): recreate the stack
 docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait
 ```
 
-A fresh host must start Postgres and apply migrations before the worker; follow
-the first-deploy steps in `docs/runbook.md`. `compose.prod.yml` carries the
-validated Postgres settings and the worker service; stock `docker-compose.yml`
-stays the local default. The worker publishes recompute on host loopback only
-(`127.0.0.1:4176:4176`) and holds the Postgres advisory lock, so exactly one
-instance may run. Follow `docs/runbook.md` for first deploy, upgrades, rollback,
-token rotation, backup and restore, and the exit-78 duplicate-worker procedure.
+A fresh self-hosted host must start Postgres and apply migrations before the
+worker; follow the first-deploy steps in `docs/runbook.md`.
+`compose.prod.yml` carries the validated Postgres settings and the worker
+service; stock `docker-compose.yml` stays the local default. The worker
+publishes recompute on host loopback only (`127.0.0.1:4176:4176`) and holds the
+Postgres advisory lock, so exactly one instance may run. Follow
+`docs/runbook.md` for first deploy, upgrades, rollback, token rotation, backup
+and restore, and the exit-78 duplicate-worker procedure.
 
 The Claim API, Signer Service, and claim reconciliation deploy separately from
 the metrics compose stack. Production requires the split topology, AWS KMS for
-signing, managed Postgres, shared rate limiting, and private service-to-service
-networking. See `docs/spec.md` §12 and
+signing, managed Postgres, shared rate limiting, Cloudflare Tunnel + Access for
+the Vercel server-to-server calls, and private service-to-service networking.
+See `docs/spec.md` §12 and
 `../Operation/sop/2026-12-28-season1-claim-deployment-and-resources.md`.

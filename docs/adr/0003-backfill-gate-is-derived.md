@@ -2,6 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-11
+- Production reader note (2026-12-29): the derived table is read by the
+  OutrunBackend Metrics API, which enforces this gate before serving JSON to
+  OutrunDapp. The Vercel frontend does not connect to Postgres directly.
 
 ## Context
 

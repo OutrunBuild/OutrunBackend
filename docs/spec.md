@@ -1,29 +1,40 @@
 # OutrunBackend — system specification
 
-This document describes the system as it currently is. It is not a plan and not
-a history. Code and tests are the executable contract; `AGENTS.md` states the
-rules for changing them. This is the single current-state system document:
-README is onboarding, AGENTS is the rules sheet.
+This document describes the system as it currently is and calls out the
+production deployment target wherever it differs from the current
+implementation. It is not a history. Code and tests are the executable
+contract; `AGENTS.md` states the rules for changing them. This is the single
+system document: README is onboarding, AGENTS is the rules sheet.
 
 ## 1. Role and consumers
 
 OutrunBackend contains the verse-metrics runtime and the Season 1 claim
 runtime. The metrics runtime materializes the verse metrics the site displays
-into a shared Postgres database and exposes a loopback refresh endpoint. The
-claim runtime exposes `/v1/airdrop/*` through a separate Claim API, signer, and
-reconciliation process boundary documented in §12. Neither runtime imports the
-frontend; metric chain facts live in `config/chains.json`, and claim chain
-configuration comes from `CLAIM_*` environment variables.
+into Postgres and exposes a loopback refresh endpoint. The production target
+adds a loopback read-only Metrics API behind Cloudflare Tunnel + Access, while
+the direct Postgres read adapter remains local/self-hosted until that API is
+implemented. The claim runtime exposes `/v1/airdrop/*` through a separate Claim
+API, signer, and reconciliation process boundary documented in §12. Neither
+runtime imports the frontend; metric chain facts live in `config/chains.json`,
+and claim chain configuration comes from `CLAIM_*` environment variables.
 
 Consumers:
 
-- The site reads `verse_metrics`, `verse_totals`, `sync_state`, and
-  `service_heartbeat` read-only (`OutrunDapp/lib/data/metrics-repository.ts`).
-- The site's write path calls `POST http://127.0.0.1:4176/recompute` with the
-  `x-recompute-token` header and `{ chainId: number, verseId: decimal string }`.
+- Production Dapp (Vercel) calls the read-only Metrics API over HTTPS through
+  Cloudflare Tunnel + Access. The API reads `verse_metrics`, `verse_totals`,
+  `sync_state`, and `service_heartbeat` with a read-only Postgres role and
+  returns bounded JSON plus opaque cursors. The Vercel process receives no
+  `DATABASE_URL`; the direct read-only Postgres adapter in
+  `OutrunDapp/lib/data/metrics-repository.ts` remains only for local/test and
+  self-hosted fallback until the Metrics API is implemented.
+- The site's write path calls a configurable recompute URL
+  (`OUTRUN_RECOMPUTE_URL`; default `POST http://127.0.0.1:4176/recompute`) with
+  `x-recompute-token` and `{ chainId: number, verseId: decimal string }`.
   Success is `200 { ok: true }`. The client waits 2.5 s and ignores failures.
-- The Dapp server calls the loopback Claim API `/v1/airdrop/*`; browsers never
-  call it directly and never receive `CLAIM_API_TOKEN`. See §12.
+  Production Vercel reaches the endpoint through Cloudflare Tunnel + Access.
+- The Dapp server calls the loopback-bound Claim API `/v1/airdrop/*` through
+  Cloudflare Tunnel + Access. Browsers never call it directly and never receive
+  `CLAIM_API_TOKEN` or the Cloudflare Access service token. See §12.
 
 The derived tables are not the source of truth. They are rebuildable from
 onchain/subgraph reads by `pnpm backfill` plus one worker/reconcile cycle.
@@ -60,13 +71,14 @@ Units and null semantics:
   sum); zero-balance assets are omitted from `treasury_assets`.
 - `dirty` retries with backoff up to 5 attempts; after that lanes stop taking
   the row and `pnpm health` reports it.
-- `sync_state.backfill_done` is per chain and opens only. The site requires
-  every configured chain true, a fresh worker heartbeat, and a worker note that
-  is null or has `ok !== false`.
+- `sync_state.backfill_done` is per chain and opens only. The Metrics API
+  requires every configured chain true, a fresh worker heartbeat, and a worker
+  note that is null or has `ok !== false`.
 - `verse_id` crosses SQL/JSON as a decimal string and stays `bigint` in code.
 
-Cross-repo ABI (tables, columns, types, units, recompute protocol) changes must
-update the frontend code and tests in the same change.
+Cross-repo ABI (tables, columns, types, units, Metrics API response and cursor
+contract, recompute protocol) changes must update the frontend code and tests
+in the same change.
 
 ## 3. Processes and lanes
 
@@ -329,7 +341,7 @@ price.
 
 ## 8. Deployment
 
-The verse-metrics deployment runs two containers on one host:
+Local and self-hosted deployment runs two containers on one host:
 
 | Service | Image / build | Notes |
 | --- | --- | --- |
@@ -345,12 +357,48 @@ Ports and bind:
 
 - `127.0.0.1:4176:4176` publishes the recompute server on host loopback only.
 - Inside the container the listener binds `0.0.0.0` (`RECOMPUTE_HOST=0.0.0.0`).
-  The site's contract remains `http://127.0.0.1:4176/recompute`.
+  The local/self-hosted contract remains `http://127.0.0.1:4176/recompute`;
+  Vercel production uses `OUTRUN_RECOMPUTE_URL` through Cloudflare Tunnel +
+  Access.
 - `stop_grace_period: 40s` exceeds the worker's 30 s `SHUTDOWN_GRACE_MS` hard
   exit.
 - The worker healthcheck runs `node src/health.ts --live` every 60 s; exit 2 marks the
   container unhealthy. Docker's restart policy reacts to exits, not the
   unhealthy status; the external health-alert timer reports the failure.
+
+### 8.1 Production target (Vercel frontend)
+
+Production uses managed Postgres and separate service boundaries:
+
+| Component | Placement | Boundary |
+| --- | --- | --- |
+| OutrunDapp | Vercel | Public HTTPS frontend, Preview/Staging/Production; no `DATABASE_URL` |
+| Metrics VPS | 4 vCPU / 8 GB VPS | Metrics worker, read-only Metrics API and recompute server; HTTP listeners on loopback behind `cloudflared` |
+| Claim API VPS | separate small VPS | Claim API on loopback behind `cloudflared`; outbound-only `claim-reconcile` |
+| Signer Service VPS | separate private VPS | no public ingress; Claim API reaches it through private network + mTLS |
+| Postgres | managed Postgres | TLS, backups, PITR; separate worker, Metrics API read-only, Claim API and Signer roles |
+| Redis | Upstash Redis | shared rate-limit and short-lived state |
+| KMS | AWS KMS | two asymmetric signing keys, Signer Service role only |
+
+Cloudflare Tunnel + Access exposes only the server-to-server Metrics API,
+recompute endpoint and Claim API hostnames. Vercel functions present the
+Cloudflare Access service token headers `CF-Access-Client-Id` /
+`CF-Access-Client-Secret` and each service's application token
+(`Authorization: Bearer` for Metrics and Claim, `x-recompute-token` for
+recompute). Backend VPSs accept no public inbound traffic. The Vercel frontend
+never connects directly to Postgres.
+
+Metrics API signs and verifies its own opaque cursors; the Dapp fallback uses
+its separate `CURSOR_SECRET`. The existing compose override remains a
+local/self-hosted-Postgres deployment and cannot be used unchanged with managed
+Postgres because it starts a local Postgres service and overrides the worker's
+`DATABASE_URL`. Production requires a separate service definition that does
+not start compose Postgres.
+
+The read-only Metrics API and remote recompute call in OutrunDapp are the
+production implementation targets. They are not yet implemented in this
+repository; the current loopback `/recompute` server and shared-Postgres read
+role remain the local/self-hosted implementation until that work lands.
 
 The worker image entrypoint is `deploy/entrypoint.ts`. It spawns
 `src/worker.ts`, forwards SIGINT/SIGTERM, and maps exit 78 (`EX_CONFIG`,
@@ -401,7 +449,7 @@ field). The worker writes `service_heartbeat` row `id='worker'` every 30 s with 
 `null`. `ok` is false when any lane carries a last error, is stuck in a round
 past 2× its cadence, never completed a first round past that grace, or has not
 completed a round past 2× its cadence; `reason` names the first failing lane.
-The site reads this note's `ok` and the beat age to decide whether to keep
+The Metrics API reads this note's `ok` and the beat age to decide whether to keep
 serving derived data; changing the note shape changes frontend behavior.
 
 The generic lanes (structure, price, rollup) also write per-round notes
@@ -550,6 +598,14 @@ explicit `orphaned_at` state, and the append-only reorg audit log. Claim tables
 never share the metrics write locks. The process backfills missing `voucher_id`
 values before listening and refuses to start while any row remains NULL.
 
+Production keeps the Claim API bound to loopback. A co-located `cloudflared`
+process exposes only `/v1/airdrop/*` through Cloudflare Tunnel, and Cloudflare
+Access requires the Vercel server's service token before traffic reaches the
+local listener. The Vercel function also sends `Authorization: Bearer
+<CLAIM_API_TOKEN>` and forwards the resolved client IP in `x-forwarded-for`.
+The Signer Service remains private and is never exposed through the Tunnel.
+The browser never receives the Claim API URL, service token, or bearer token.
+
 - Testnet runtime exposes only the enabled Season 1 claim chains `11155111`
   (`ethereum`) and `84532` (`base`), with `VoucherPool(1)` only on `11155111`.
   Mainnet chain definitions are parseable for tests but the runtime refuses
@@ -640,7 +696,8 @@ values before listening and refuses to start while any row remains NULL.
   The `*_ALLOW_HTTP_SIDECAR` switches are local-test-only, loopback-restricted,
   and rejected in production. Plaintext HTTP is only accepted on loopback;
   non-loopback Signer Service and Claim API signer URLs must use HTTPS, and
-  production Claim API must bind loopback behind a TLS reverse proxy. The
+  production Claim API must bind loopback behind local `cloudflared` with
+  Cloudflare Tunnel + Access and no public inbound port. The
   service also verifies the domain, environment,
   deadline, and user EIP-712
   signature, then independently re-reads the active snapshot, eligibility,

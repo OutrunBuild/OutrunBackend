@@ -2,6 +2,10 @@
 
 - Status: accepted
 - Date: 2026-12-11
+- Scope note (2026-12-29): this decision still governs local and self-hosted
+  Compose deployments. Production Vercel callers use configurable
+  `OUTRUN_RECOMPUTE_URL` through Cloudflare Tunnel + Access; the backend host
+  still has no public inbound port and the listener remains behind loopback.
 
 ## Context
 
