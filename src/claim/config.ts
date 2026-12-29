@@ -584,7 +584,6 @@ export function loadSignerServicePolicyConfig(
   if (env.NODE_ENV === 'production' && policy.signerProvider !== 'aws-kms') {
     throw new ClaimConfigError('production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms');
   }
-  validateChainRpcUrls(env, policy.chains);
   return policy;
 }
 
@@ -686,7 +685,6 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
       throw new ClaimConfigError('production CLAIM_RATE_LIMIT_REDIS_REST_URL must use https');
     }
   }
-  validateChainRpcUrls(env, policy.chains);
   return {
     ...policy,
     apiHost,

@@ -968,7 +968,7 @@ export async function listSolanaVoucherRowsForEvm(
   db: Queryable,
   environment: string,
   evmAddress: EvmAddress,
-  poolId?: bigint,
+  poolId: bigint,
 ): Promise<SolanaVoucherRow[]> {
   const { rows } = await db.query(
     `SELECT
@@ -992,10 +992,9 @@ export async function listSolanaVoucherRowsForEvm(
       AND v.pool_id = b.pool_id
       AND v.voucher_id = a.voucher_id
       AND v.orphaned_at IS NULL
-     WHERE b.environment = $1 AND b.evm_address = $2
-       AND ($3::numeric IS NULL OR b.pool_id = $3::numeric)
+     WHERE b.environment = $1 AND b.evm_address = $2 AND b.pool_id = $3::numeric
      ORDER BY b.created_at ASC, b.solana_pubkey ASC`,
-    [environment, evmAddress.toLowerCase(), poolId?.toString() ?? null],
+    [environment, evmAddress.toLowerCase(), poolId.toString()],
   );
   return rows.map((row) => {
     const record = row as Record<string, unknown>;

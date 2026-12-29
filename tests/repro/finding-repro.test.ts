@@ -1,7 +1,5 @@
-import { readFileSync } from 'node:fs';
-
 import type { Pool } from 'pg';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createViemChainReader } from '../../src/claim/chain.ts';
 import {
@@ -9,13 +7,18 @@ import {
   loadClaimConfig,
   loadClaimPolicyConfig,
 } from '../../src/claim/config.ts';
+import { loadConfig } from '../../src/config.ts';
+import type { DirtyRow, DirtyStore } from '../../src/ingest/dirty.ts';
 import { fillHourGap } from '../../src/lanes/rollup/fill.ts';
 import type { RollupRoundContext } from '../../src/lanes/rollup/types.ts';
 import { syncBalancesBatch } from '../../src/lanes/treasury/sync.ts';
 import type { TreasuryLaneConfig, TreasuryLaneDeps } from '../../src/lanes/treasury/types.ts';
 import { writeTreasuryBatch, type TreasuryWriteItem } from '../../src/lanes/treasury/valuation.ts';
+import type { UsdSnapshotReader } from '../../src/prices/usd-snapshot.ts';
 import { createGraphGovernorReader } from '../../src/runtime.ts';
 import { seed } from '../../src/seed.ts';
+import { startWorker } from '../../src/worker.ts';
+import { drainTreasuryDirty } from '../../src/worker/runtime.ts';
 import {
   API_TOKEN,
   BASE_CREDIT,
@@ -24,12 +27,9 @@ import {
   ETH_DISTRIBUTOR,
 } from '../helpers/claim-fixtures.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
+import { FakeIndexer, createGate, makeBaseDeps, silentLogger } from '../helpers/worker-fixtures.ts';
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
-const workerRuntimeSource = readFileSync(
-  new URL('../../src/worker/runtime.ts', import.meta.url),
-  'utf8',
-);
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -149,10 +149,10 @@ describe('finding repro: D39 writeTreasuryBatch swallows a connection error in p
 
 describe('finding repro: D02 solana voucher rows are not filtered by poolId', () => {
   it('filters the binding query by the configured pool id', async () => {
-    const sql: string[] = [];
+    const queries: { text: string; params: unknown[] }[] = [];
     const db = {
-      query: async (text: string) => {
-        sql.push(text);
+      query: async (text: string, params: unknown[]) => {
+        queries.push({ text, params });
         return { rows: [] };
       },
     };
@@ -161,44 +161,62 @@ describe('finding repro: D02 solana voucher rows are not filtered by poolId', ()
       db as never,
       'testnet',
       '0x0000000000000000000000000000000000000001' as never,
+      7n,
     );
-    const where = (sql[0] ?? '').split('WHERE')[1] ?? '';
-    expect(where).toMatch(/pool_id\s*=/);
+    const query = queries[0]!;
+    const where = query.text.split('WHERE')[1] ?? '';
+    expect(where).toMatch(/pool_id\s*=\s*\$3/);
+    expect(query.params[2]).toBe('7');
   });
 });
 
 describe('finding repro: D24 malformed governor Graph response is treated as null', () => {
-  it('rejects a governor response without data instead of silently resolving null', async () => {
+  function stubGovernorResponse(payload: unknown): void {
     vi.stubGlobal(
       'fetch',
       async () =>
-        new Response(JSON.stringify({ data: {} }), {
+        new Response(JSON.stringify(payload), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         }),
     );
-    const reader = createGraphGovernorReader({
+  }
+  function reader() {
+    return createGraphGovernorReader({
       subgraphUrls: { 421614: 'https://graph.example' },
       graphRequestTimeoutMs: 1000,
     });
-    await expect(reader.resolveGovernor(421614, 7n)).rejects.toThrow();
+  }
+
+  it('rejects missing data and missing governor keys but keeps an absent verse as null', async () => {
+    stubGovernorResponse({ data: {} });
+    await expect(reader().resolveGovernor(421614, 7n)).rejects.toThrow();
+
+    stubGovernorResponse({ data: { verse: {} } });
+    await expect(reader().resolveGovernor(421614, 7n)).rejects.toThrow();
+
+    stubGovernorResponse({ data: { verse: { governor: 7 } } });
+    await expect(reader().resolveGovernor(421614, 7n)).rejects.toThrow();
+
+    stubGovernorResponse({ data: { verse: null } });
+    await expect(reader().resolveGovernor(421614, 7n)).resolves.toBeNull();
   });
 
-  it('counts a page without verses as failed', async () => {
-    vi.stubGlobal(
-      'fetch',
-      async () =>
-        new Response(JSON.stringify({ data: {} }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        }),
-    );
-    const reader = createGraphGovernorReader({
-      subgraphUrls: { 421614: 'https://graph.example' },
-      graphRequestTimeoutMs: 1000,
-    });
-    const result = await reader.resolveGovernors(421614, [7n]);
-    expect(result.failed).toBe(1);
+  it('counts malformed batch shapes and rows as failed', async () => {
+    stubGovernorResponse({ data: {} });
+    expect((await reader().resolveGovernors(421614, [7n])).failed).toBe(1);
+
+    stubGovernorResponse({ data: null });
+    expect((await reader().resolveGovernors(421614, [7n])).failed).toBe(1);
+
+    stubGovernorResponse({ data: { verses: 'nope' } });
+    expect((await reader().resolveGovernors(421614, [7n])).failed).toBe(1);
+
+    stubGovernorResponse({ data: { verses: [{ verseId: '7' }] } });
+    expect((await reader().resolveGovernors(421614, [7n])).failed).toBe(1);
+
+    stubGovernorResponse({ data: { verses: [{ verseId: 7, governor: null }] } });
+    expect((await reader().resolveGovernors(421614, [7n])).failed).toBe(1);
   });
 });
 
@@ -245,32 +263,158 @@ describe('finding repro: D38 syncBalancesBatch does not pass the shutdown signal
 
 describe('finding repro: D44 seed totals scans real verses', () => {
   const getPool = useDbSuite(['verse_metrics', 'verse_totals']);
-  it('does not write synthetic verse_totals for an existing verse outside the seeded set', async () => {
+
+  it('does not write synthetic totals for an existing real verse inside the seed range', async () => {
     if (!databaseUrl) return;
     const pool = getPool();
     await pool.query(
-      `INSERT INTO verse_metrics (verse_id, chain_id, stage) VALUES ('999999', 421614, 'genesis')`,
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage) VALUES ('1', 421614, 'genesis')`,
     );
-    await seed(pool, { synthetic: 1, chains: [421614] });
-    const rows = await pool.query(`SELECT 1 FROM verse_totals WHERE verse_id = '999999'`);
-    expect(rows.rowCount).toBe(0);
+    const result = await seed(pool, { synthetic: 1, chains: [421614] });
+    expect(result.inserted).toBe(0);
+    expect(result.totalsInserted).toBe(0);
+    const totals = await pool.query(`SELECT 1 FROM verse_totals WHERE verse_id = '1'`);
+    expect(totals.rowCount).toBe(0);
+  });
+
+  it('does not inject synthetic rows for other chains of an existing real verse', async () => {
+    if (!databaseUrl) return;
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage) VALUES ('1', 421614, 'genesis')`,
+    );
+    await seed(pool, { synthetic: 3, chains: [421614, 84532, 11155111] });
+    const rows = await pool.query<{ chain_id: number }>(
+      `SELECT chain_id FROM verse_metrics WHERE verse_id = '1' ORDER BY chain_id`,
+    );
+    expect(rows.rows.map((row) => row.chain_id)).toEqual([421614]);
+    const totals = await pool.query(`SELECT 1 FROM verse_totals WHERE verse_id = '1'`);
+    expect(totals.rowCount).toBe(0);
   });
 });
 
 describe('finding repro: D25 drainTreasuryDirty treats an abort as a batch failure', () => {
-  it('checks signal.aborted before marking rows failed in the drain catch', () => {
-    const start = workerRuntimeSource.indexOf('async function drainTreasuryDirty');
-    const end = workerRuntimeSource.indexOf('\n}', start);
-    const drain = workerRuntimeSource.slice(start, end);
-    expect(drain).toMatch(/catch \(error\) \{\s*if \(signal\?\.aborted\) throw error;/);
+  function dirtyStore(row: DirtyRow) {
+    return {
+      takeDirty: vi.fn(async (_lane: string, _limit: number) => [row]),
+      markDirtyFailed: vi.fn(async () => {}),
+      clearDirty: vi.fn(async () => {}),
+    };
+  }
+  const row: DirtyRow = {
+    chainId: 421614,
+    verseId: 1n,
+    lane: 'treasury',
+    attempts: 0,
+    nextAttemptAt: new Date(0),
+    lastError: null,
+  };
+  const pool = {
+    query: vi.fn(async () => ({ rows: [{ now: '2026-01-01T00:00:00.000000Z' }] })),
+  } as unknown as Pool;
+
+  it('leaves the rows untouched when the shutdown aborts a rejecting sync', async () => {
+    const controller = new AbortController();
+    const dirty = dirtyStore(row);
+    const lane = {
+      syncBalancesBatch: vi.fn(async () => {
+        controller.abort();
+        throw controller.signal.reason;
+      }),
+    };
+    await expect(
+      drainTreasuryDirty(
+        pool,
+        lane,
+        dirty as unknown as DirtyStore,
+        silentLogger,
+        1000,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(dirty.markDirtyFailed).not.toHaveBeenCalled();
+  });
+
+  it('leaves the rows untouched when the shutdown aborts a resolving sync', async () => {
+    const controller = new AbortController();
+    const dirty = dirtyStore(row);
+    const lane = {
+      syncBalancesBatch: vi.fn(async () => {
+        controller.abort();
+        return new Map();
+      }),
+    };
+    await expect(
+      drainTreasuryDirty(
+        pool,
+        lane,
+        dirty as unknown as DirtyStore,
+        silentLogger,
+        1000,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(dirty.markDirtyFailed).not.toHaveBeenCalled();
   });
 });
 
-describe('finding repro: D27 startReadyLanes has no post-await started check', () => {
-  it('re-checks runtime.started after await server.start before mounting the server', () => {
-    const start = workerRuntimeSource.indexOf('async function startReadyLanes');
-    const end = workerRuntimeSource.indexOf('function scheduleReadinessRetry', start);
-    const block = workerRuntimeSource.slice(start, end);
-    expect(block).toMatch(/await server\.start\([\s\S]{0,600}runtime\.started/);
-  });
-});
+describe.skipIf(!databaseUrl)(
+  'finding repro: D27 stop during startReadyLanes does not start lanes',
+  () => {
+    const getPool = useDbSuite([
+      'verse_metrics',
+      'verse_totals',
+      'verse_volume_hour',
+      'hour_bucket_state',
+      'sync_state',
+      'threshold_state',
+      'dirty',
+      'service_heartbeat',
+      'rollup_apr_state',
+    ]);
+    let pool: Pool;
+    let indexer: FakeIndexer;
+    let config: ReturnType<typeof loadConfig>;
+
+    beforeAll(async () => {
+      pool = getPool();
+      indexer = await FakeIndexer.start();
+      config = loadConfig({
+        DATABASE_URL: databaseUrl,
+        RECOMPUTE_TOKEN: 'worker-test-token',
+        SUBGRAPH_URL_421614: indexer.url,
+        SUBGRAPH_URL_84532: indexer.url,
+        SUBGRAPH_URL_11155111: indexer.url,
+      });
+    });
+
+    it('starts no lanes when stop lands while the USD snapshot is priming', async () => {
+      const gate = createGate();
+      let entered: () => void = () => {};
+      const enteredPromise = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const snapshot = {
+        async read() {
+          entered();
+          await gate.promise;
+        },
+        ageSeconds: () => null,
+      } as unknown as UsdSnapshotReader;
+      const worker = startWorker(makeBaseDeps({ config, pool }, { usdSnapshot: snapshot }));
+      try {
+        const starting = worker.start();
+        await enteredPromise;
+        await worker.stop();
+        gate.release();
+        const status = await starting;
+        expect(status.started).toBe(false);
+        expect(Object.values(status.lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
+      } finally {
+        gate.release();
+        await worker.stop();
+        await indexer.close();
+      }
+    }, 15_000);
+  },
+);

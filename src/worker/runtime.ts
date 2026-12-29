@@ -95,7 +95,7 @@ function dirtyDrainBudgetMs(periodMs: number): number {
  * backoff can elapse mid-drain and re-taking them would spend a second
  * attempt on the same evidence.
  */
-async function drainTreasuryDirty(
+export async function drainTreasuryDirty(
   pool: Pool,
   lane: Pick<TreasuryLane, 'syncBalancesBatch'>,
   dirty: DirtyStore,
@@ -127,6 +127,7 @@ async function drainTreasuryDirty(
         results = await lane.syncBalancesBatch(unique, {
           retrySealedWithoutGovernor: true,
         });
+        signal?.throwIfAborted();
       } catch (error) {
         if (signal?.aborted) throw error;
         const reason = errorMessage(error);
@@ -419,6 +420,7 @@ export function startWorker(deps: WorkerDeps): Worker {
   }
 
   async function startReadyLanes(): Promise<void> {
+    if (!runtime.started) return;
     if (runtime.lanesRunning) return;
     if (runtime.recomputeServer === null && runtime.deps.recomputePort !== false) {
       const server = createRecomputeServer({
@@ -487,6 +489,7 @@ export function startWorker(deps: WorkerDeps): Worker {
           ? null
           : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };
         await persistReadiness(runtime, state);
+        if (!runtime.started) return;
         if (state.ready) {
           runtime.readinessAttempt = 0;
           await startReadyLanes();
@@ -596,6 +599,10 @@ export function startWorker(deps: WorkerDeps): Worker {
     );
 
     const state = await checkReadiness(runtime);
+    if (!runtime.started) {
+      await releaseLock(runtime);
+      return status(runtime);
+    }
     runtime.indexerNotReady = state.ready
       ? null
       : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };

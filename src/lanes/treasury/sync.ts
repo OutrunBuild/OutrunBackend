@@ -265,6 +265,7 @@ export async function syncBalancesBatch(
     }
     governed.set(chainId, batch.resolved);
   }
+  deps.signal?.throwIfAborted();
 
   const out = new Map<string, TreasurySyncResult>();
   type PendingGovernorRead = {

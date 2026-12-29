@@ -157,13 +157,8 @@ const GOVERNOR_BATCH_QUERY = `query VerseGovernors($ids: [ID!]!, $first: Int!) {
   }
 }`;
 
-type GovernorBody = {
-  data?: { verse?: { governor?: string | null } | null };
-  errors?: { message: string }[];
-};
-
 type GovernorBatchBody = {
-  data?: { verses?: { verseId?: string; governor?: string | null }[] | null };
+  data?: { verses?: unknown } | null;
   errors?: { message: string }[];
 };
 
@@ -226,6 +221,8 @@ function governorFailure(failure: SubgraphFailure): Error {
 export function createGraphGovernorReader(
   config: Pick<Config, 'subgraphUrls' | 'graphRequestTimeoutMs'>,
 ): TreasuryGovernorReader {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
   return {
     async resolveGovernor(chainId, verseId, signal) {
       const data = (await executeRaw(
@@ -235,15 +232,21 @@ export function createGraphGovernorReader(
         { id: `${chainId}-${verseId.toString()}` },
         governorFailure,
         signal,
-      )) as GovernorBody['data'];
-      const verse = data?.verse;
-      if (verse === undefined) {
+      )) as unknown;
+      if (!isRecord(data) || !Object.hasOwn(data, 'verse')) {
         throw new Error(`governor query on chain ${chainId} returned malformed data`);
       }
-      const governor = verse?.governor ?? null;
+      const verse = data.verse;
+      if (verse === null) return null;
+      if (!isRecord(verse) || !Object.hasOwn(verse, 'governor')) {
+        throw new Error(`governor query on chain ${chainId} returned malformed verse`);
+      }
+      const governor = verse.governor;
       if (governor === null) return null;
-      if (!isAddress(governor)) {
-        throw new Error(`governor query on chain ${chainId} returned a non-address: ${governor}`);
+      if (typeof governor !== 'string' || !isAddress(governor)) {
+        throw new Error(
+          `governor query on chain ${chainId} returned a non-address: ${String(governor)}`,
+        );
       }
       return governor.toLowerCase() === ZERO_ADDRESS ? null : (governor.toLowerCase() as Address);
     },
@@ -281,23 +284,28 @@ export function createGraphGovernorReader(
           if (error instanceof GovernorQueryError && error.transport) break;
           continue;
         }
-        if (data === undefined || data.verses === undefined || data.verses === null) {
+        if (!isRecord(data) || !Array.isArray(data.verses)) {
           failed += 1;
           failure ??= `governor batch on chain ${chainId} returned malformed data`;
           continue;
         }
         for (const row of data.verses) {
-          if (row.verseId === undefined) {
+          if (!isRecord(row) || typeof row.verseId !== 'string' || !/^[0-9]+$/.test(row.verseId)) {
             failed += 1;
             failure ??= `governor row on chain ${chainId} is missing a verseId`;
             continue;
           }
-          const governor = row.governor ?? null;
-          if (governor !== null && !isAddress(governor)) {
+          if (!Object.hasOwn(row, 'governor')) {
+            failed += 1;
+            failure ??= `governor row on chain ${chainId} is missing a governor`;
+            continue;
+          }
+          const governor = row.governor;
+          if (governor !== null && (typeof governor !== 'string' || !isAddress(governor))) {
             // A malformed row is a failed entry, not a silent null: the count
             // makes the caller's round partial while the rest of the page lands.
             failed += 1;
-            failure ??= `non-address governor on chain ${chainId}: ${governor}`;
+            failure ??= `non-address governor on chain ${chainId}: ${String(governor)}`;
             continue;
           }
           resolved.set(
