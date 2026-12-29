@@ -9,7 +9,8 @@
       "scripts/**",
       "package.json",
       "tsconfig.json",
-      "vitest.config.ts"
+      "vitest.config.ts",
+      "!!.worktrees/**"
     ]
   },
   "formatter": {
