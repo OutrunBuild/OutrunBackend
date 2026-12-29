@@ -487,6 +487,7 @@ def self_test() -> int:
         ("allow read .env", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env"}}}, "allow"),
         ("allow read .env.local", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.local"}}}, "allow"),
         ("allow read .env.example", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.example"}}}, "allow"),
+        ("allow read .env.signer.example", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.signer.example"}}}, "allow"),
     ]
     failed = 0
     for label, payload, expected in cases:
