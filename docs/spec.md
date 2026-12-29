@@ -541,6 +541,8 @@ allocations, `022_claim_query_indexes.sql` adds
 `024_claim_binding_proof_and_snapshot_guards.sql` persists the Solana
 binding signatures, makes active snapshots and allocation rows immutable, and
 drops legacy null-hash reconcile cursors so replay starts from `startBlock`.
+`025_claim_authorization_reuse_indexes.sql` adds partial indexes for reusing
+unexpired authorization intents.
 They never share the metrics write locks. The process backfills missing
 `voucher_id` values before listening and
 refuses to start while any row remains NULL.
@@ -603,7 +605,12 @@ refuses to start while any row remains NULL.
   preflight reads and RPC validation first, then use a short transaction for
   lease and intent writes. Activation is idempotent for an active snapshot and
   refuses while any lock, active lease, binding, intent, authorization, or
-  claim record exists.
+  claim record exists. Before issuing a fresh signature, Merkle and Voucher
+  authorization return the newest still-valid authorization for the same
+  snapshot, account, chain and voucher when at least 120 seconds remain. The
+  cached response is validated against the expected signer and current
+  allocation before reuse, bounding KMS issuance to at most one authorization
+  per account/chain or voucher during each roughly 13-minute reuse window.
 - Public `GET /v1/airdrop/accounts/:evm` and `GET /v1/airdrop/solana/:solana`
   return only public eligibility/allocation and claim state. They never return
   `bound`, binding addresses, vouchers, or voucher/address mappings. All Solana

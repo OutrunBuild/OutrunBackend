@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 import type { Pool, PoolClient } from 'pg';
 import type { Logger } from 'pino';
-import { decodeAbiParameters, keccak256, stringToHex, type Hex } from 'viem';
+import { decodeAbiParameters, keccak256, recoverAddress, stringToHex, type Hex } from 'viem';
 
 import {
   buildSolanaLookupMessage,
@@ -10,12 +10,14 @@ import {
   isValidEvmAddress,
   isValidSignature65,
   isValidSolanaSignature,
+  merkleClaimDigest,
   normalizeEvmAddress,
   verifyAirdropAccountLookup,
   verifyBindingProof,
   verifyClaimChainIntent,
   verifyEd25519Signature,
   verifyVoucherAuthorizationIntent,
+  voucherClaimDigest,
 } from './auth.ts';
 import {
   isBlockRangeLimitError,
@@ -50,6 +52,7 @@ import {
   findClaimRecord,
   findEligibleAllocation,
   findIntent,
+  findLatestAuthorizationIntent,
   findLock,
   findSolanaAllocation,
   findSolanaAllocationByVoucherId,
@@ -285,6 +288,7 @@ const VOUCHER_CLAIMED_TOPIC = keccak256(
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const MAX_DEADLINE_SECONDS = 900;
 const MAX_LOOKUP_DEADLINE_SECONDS = 600;
+const AUTH_REUSE_MARGIN_SECONDS = 120;
 const MIN_LOG_BLOCK_RANGE = 100n;
 const MAX_LOG_CHUNKS_PER_ROUND = 50;
 const DEFAULT_CONFIG_STATUS_TIMEOUT_MS = 4000;
@@ -483,6 +487,133 @@ async function verifyStoredBinding(
     },
     allocation.solanaPubkey,
   );
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function sameLowerString(value: unknown, expected: string): boolean {
+  return typeof value === 'string' && value.toLowerCase() === expected.toLowerCase();
+}
+
+interface ReusableAuthorization {
+  deadline: number;
+  signature: Hex;
+}
+
+async function reusableMerkleAuthorization(input: {
+  responseJson: unknown;
+  campaignId: bigint;
+  chain: ClaimChainConfig;
+  account: EvmAddress;
+  amountWei: bigint;
+  minDeadline: number;
+  expectedSigner: EvmAddress;
+}): Promise<ReusableAuthorization | null> {
+  const authorization = asRecord(asRecord(input.responseJson)?.authorization);
+  if (authorization === null) return null;
+  const deadline = authorization.deadline;
+  const signatureValue = authorization.signature;
+  if (
+    typeof deadline !== 'number' ||
+    !Number.isSafeInteger(deadline) ||
+    deadline <= input.minDeadline ||
+    typeof signatureValue !== 'string' ||
+    !isValidSignature65(signatureValue)
+  ) {
+    return null;
+  }
+  if (
+    authorization.mode !== 'merkle_signer' ||
+    authorization.chainId !== input.chain.chainId ||
+    String(authorization.campaignId) !== input.campaignId.toString() ||
+    !sameLowerString(authorization.verifyingContract, input.chain.distributor) ||
+    !sameLowerString(authorization.credit, input.chain.credit) ||
+    !sameLowerString(authorization.account, input.account) ||
+    String(authorization.amountWei) !== input.amountWei.toString()
+  ) {
+    return null;
+  }
+  const signature = signatureValue.toLowerCase() as Hex;
+  let recovered: string;
+  try {
+    recovered = await recoverAddress({
+      hash: merkleClaimDigest({
+        chainId: input.chain.chainId,
+        verifyingContract: input.chain.distributor,
+        campaignId: input.campaignId,
+        credit: input.chain.credit,
+        account: input.account,
+        deadline,
+      }),
+      signature,
+    });
+  } catch {
+    return null;
+  }
+  if (recovered.toLowerCase() !== input.expectedSigner.toLowerCase()) return null;
+  return { deadline, signature };
+}
+
+async function reusableVoucherAuthorization(input: {
+  responseJson: unknown;
+  chain: ClaimChainConfig;
+  poolId: bigint;
+  voucherId: Hex;
+  account: EvmAddress;
+  amountWei: bigint;
+  minDeadline: number;
+  expectedSigner: EvmAddress;
+}): Promise<ReusableAuthorization | null> {
+  const authorization = asRecord(asRecord(input.responseJson)?.authorization);
+  if (authorization === null) return null;
+  const deadline = authorization.deadline;
+  const signatureValue = authorization.signature;
+  if (
+    typeof deadline !== 'number' ||
+    !Number.isSafeInteger(deadline) ||
+    deadline <= input.minDeadline ||
+    typeof signatureValue !== 'string' ||
+    !isValidSignature65(signatureValue)
+  ) {
+    return null;
+  }
+  if (
+    authorization.mode !== 'voucher' ||
+    authorization.chainId !== input.chain.chainId ||
+    String(authorization.poolId) !== input.poolId.toString() ||
+    !sameLowerString(authorization.voucherId, input.voucherId) ||
+    !sameLowerString(authorization.verifyingContract, input.chain.distributor) ||
+    !sameLowerString(authorization.credit, input.chain.credit) ||
+    !sameLowerString(authorization.account, input.account) ||
+    String(authorization.amountWei) !== input.amountWei.toString()
+  ) {
+    return null;
+  }
+  const signature = signatureValue.toLowerCase() as Hex;
+  let recovered: string;
+  try {
+    recovered = await recoverAddress({
+      hash: voucherClaimDigest({
+        chainId: input.chain.chainId,
+        verifyingContract: input.chain.distributor,
+        poolId: input.poolId,
+        voucherId: input.voucherId,
+        credit: input.chain.credit,
+        account: input.account,
+        amount: input.amountWei,
+        deadline,
+      }),
+      signature,
+    });
+  } catch {
+    return null;
+  }
+  if (recovered.toLowerCase() !== input.expectedSigner.toLowerCase()) return null;
+  return { deadline, signature };
 }
 
 export interface VerifiedRateLimitSubject {
@@ -1572,6 +1703,51 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           }
         }),
       );
+      if (existingLock !== null) {
+        const cachedIntent = await findLatestAuthorizationIntent(pool, {
+          environment,
+          action: 'merkle_authorize',
+          actor: account,
+          snapshotId: snapshot.id,
+          chainId: targetChainId,
+          voucherId: null,
+          minDeadline: now + AUTH_REUSE_MARGIN_SECONDS,
+        });
+        if (cachedIntent !== null) {
+          const reusable = await reusableMerkleAuthorization({
+            responseJson: cachedIntent.responseJson,
+            campaignId,
+            chain,
+            account,
+            amountWei: allocation.amountWei,
+            minDeadline: now + AUTH_REUSE_MARGIN_SECONDS,
+            expectedSigner: addresses.evmAddress,
+          });
+          if (reusable !== null) {
+            return {
+              lock: {
+                campaignId: campaignId.toString(),
+                account,
+                targetChainId,
+                lockedAt: existingLock.lockedAt,
+              },
+              authorization: {
+                mode: 'merkle_signer',
+                chainId: chain.chainId,
+                campaignId: campaignId.toString(),
+                verifyingContract: chain.distributor,
+                credit: chain.credit,
+                account,
+                amountUsd: allocation.amountUsd,
+                amountWei: allocation.amountWei.toString(),
+                merkleProof: allocation.proof,
+                deadline: reusable.deadline,
+                signature: reusable.signature,
+              },
+            };
+          }
+        }
+      }
       let client: PoolClient | null = null;
       let prepared: MerklePrepared | null = null;
       let stored: MerkleAuthorizationResponse | null = null;
@@ -2296,6 +2472,44 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         throw new ClaimError('VOUCHER_ALREADY_USED', 'voucher is already used on chain', {
           usedOnChain: true,
         });
+      const cachedIntent = await findLatestAuthorizationIntent(pool, {
+        environment,
+        action: 'voucher_authorize',
+        actor: account,
+        snapshotId: snapshot.id,
+        chainId: targetChainId,
+        voucherId,
+        minDeadline: now + AUTH_REUSE_MARGIN_SECONDS,
+      });
+      if (cachedIntent !== null) {
+        const reusable = await reusableVoucherAuthorization({
+          responseJson: cachedIntent.responseJson,
+          chain: voucherChain,
+          poolId,
+          voucherId,
+          account,
+          amountWei: allocation.amountWei,
+          minDeadline: now + AUTH_REUSE_MARGIN_SECONDS,
+          expectedSigner: addresses.voucherAddress,
+        });
+        if (reusable !== null) {
+          return {
+            authorization: {
+              mode: 'voucher',
+              chainId: voucherChain.chainId,
+              poolId: poolId.toString(),
+              voucherId,
+              verifyingContract: voucherChain.distributor,
+              credit: voucherChain.credit,
+              account,
+              amountUsd: allocation.amountUsd,
+              amountWei: allocation.amountWei.toString(),
+              deadline: reusable.deadline,
+              signature: reusable.signature,
+            },
+          };
+        }
+      }
       let client: PoolClient | null = null;
       let prepared: {
         allocation: SolanaAllocationRecord;

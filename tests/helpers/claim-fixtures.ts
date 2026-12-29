@@ -219,6 +219,7 @@ export interface HarnessOptions {
   log?: Parameters<typeof createClaimService>[0]['logger'];
   configStatusTimeoutMs?: number;
   startupCacheMs?: number;
+  nowSeconds?: () => number;
 }
 
 export async function createHarness(pool: Pool, options: HarnessOptions = {}): Promise<Harness> {
@@ -254,7 +255,7 @@ export async function createHarness(pool: Pool, options: HarnessOptions = {}): P
       [11155111, chains.ethereum],
       [84532, chains.base],
     ]),
-    nowSeconds: () => NOW,
+    nowSeconds: options.nowSeconds ?? (() => NOW),
     logger: options.log,
     configStatusTimeoutMs: options.configStatusTimeoutMs,
     startupCacheMs: options.startupCacheMs,

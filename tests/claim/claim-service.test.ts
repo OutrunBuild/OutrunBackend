@@ -858,7 +858,7 @@ describe.skipIf(!databaseUrl)('claim service', () => {
   });
 
   describe('merkle authorization and claims', () => {
-    it('authorizes, replays, rejects nonce reuse and allows same-chain re-signing', async () => {
+    it('authorizes, replays, reuses same-chain authorization, and rejects nonce reuse', async () => {
       const pool = getPool();
       const harness = await createHarness(pool);
       const body = await merkleRequestBody(harness);
@@ -898,12 +898,13 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         nonce: nextNonce,
         deadline: NOW + 400,
       });
-      expect(second.authorization.deadline).toBe(NOW + 400);
+      expect(second.authorization.signature).toBe(first.authorization.signature);
+      expect(second.authorization.deadline).toBe(NOW + 300);
       expect(second.lock.targetChainId).toBe(11155111);
       const authorizations = await pool.query<{ count: string }>(
         'SELECT count(*)::text AS count FROM claim_authorization',
       );
-      expect(authorizations.rows[0]?.count).toBe('2');
+      expect(authorizations.rows[0]?.count).toBe('1');
 
       const crossChainBody = await merkleRequestBody(harness, { targetChainId: 84532 });
       await expect(harness.service.authorizeMerkle(crossChainBody)).rejects.toMatchObject({
@@ -911,6 +912,25 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         status: 409,
         details: { lockedChainId: 11155111 },
       });
+    });
+
+    it('reuses a valid authorization until near expiry, then signs a fresh one', async () => {
+      const pool = getPool();
+      let clock = NOW;
+      const harness = await createHarness(pool, { nowSeconds: () => clock });
+      const first = await authorizeMerkleFor(harness, { deadline: NOW + 300 });
+      const reused = await authorizeMerkleFor(harness, { deadline: NOW + 400 });
+      expect(reused.authorization.signature).toBe(first.authorization.signature);
+      expect(reused.authorization.deadline).toBe(NOW + 300);
+
+      clock = NOW + 200;
+      const fresh = await authorizeMerkleFor(harness, { deadline: clock + 300 });
+      expect(fresh.authorization.deadline).toBe(clock + 300);
+      expect(fresh.authorization.signature).not.toBe(first.authorization.signature);
+      const authorizations = await pool.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM claim_authorization',
+      );
+      expect(authorizations.rows[0]?.count).toBe('2');
     });
 
     it('rejects invalid requests, signatures, unsupported chains and campaign states', async () => {
@@ -1630,6 +1650,14 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         code: 'INTENT_REPLAY',
         status: 409,
       });
+      const reused = await harness.service.authorizeVoucher(
+        await voucherRequestBody(harness, voucherId, { nonce: randomNonce() }),
+      );
+      expect(reused).toEqual(authorized);
+      const voucherAuthorizations = await pool.query<{ count: string }>(
+        'SELECT count(*)::text AS count FROM claim_authorization',
+      );
+      expect(voucherAuthorizations.rows[0]?.count).toBe('1');
 
       for (const invalid of [null, []]) {
         await expect(harness.service.authorizeVoucher(invalid)).rejects.toMatchObject({

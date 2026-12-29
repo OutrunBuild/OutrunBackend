@@ -1103,6 +1103,44 @@ export async function findIntent(
   return mapIntent(rows[0] as Record<string, unknown>);
 }
 
+export async function findLatestAuthorizationIntent(
+  db: Queryable,
+  input: {
+    environment: string;
+    action: 'merkle_authorize' | 'voucher_authorize';
+    actor: EvmAddress;
+    snapshotId: number;
+    chainId: number;
+    voucherId: Hex | null;
+    minDeadline: number;
+  },
+): Promise<IntentRecord | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM claim_intent
+     WHERE environment = $1
+       AND action = $2
+       AND actor = $3
+       AND snapshot_id = $4
+       AND chain_id = $5
+       AND voucher_id IS NOT DISTINCT FROM $6
+       AND response_json IS NOT NULL
+       AND deadline > $7
+     ORDER BY deadline DESC, id DESC
+     LIMIT 1`,
+    [
+      input.environment,
+      input.action,
+      input.actor.toLowerCase(),
+      input.snapshotId,
+      input.chainId,
+      input.voucherId === null ? null : input.voucherId.toLowerCase(),
+      input.minDeadline,
+    ],
+  );
+  if (rows.length === 0) return null;
+  return mapIntent(rows[0] as Record<string, unknown>);
+}
+
 export async function insertIntent(
   client: PoolClient,
   input: {

@@ -333,6 +333,26 @@ function loadOptionalTlsClientConfig(
   }
 }
 
+function validateChainRpcUrls(
+  env: Record<string, string | undefined>,
+  chains: readonly ClaimChainConfig[],
+): void {
+  for (const chain of chains) {
+    let parsedRpc: URL;
+    try {
+      parsedRpc = new URL(chain.rpcUrl);
+    } catch {
+      throw new ClaimConfigError(`chain ${chain.chainId} rpcUrl must be a valid URL`);
+    }
+    if (parsedRpc.protocol !== 'http:' && parsedRpc.protocol !== 'https:') {
+      throw new ClaimConfigError(`chain ${chain.chainId} rpcUrl must use http or https`);
+    }
+    if (env.NODE_ENV === 'production' && parsedRpc.protocol !== 'https:') {
+      throw new ClaimConfigError(`production chain ${chain.chainId} rpcUrl must use https`);
+    }
+  }
+}
+
 const RPC_BY_CHAIN: Readonly<Record<number, readonly string[]>> = {
   11155111: ['https://ethereum-sepolia-rpc.publicnode.com'],
   84532: ['https://base-sepolia-rpc.publicnode.com'],
@@ -563,6 +583,7 @@ export function loadSignerServicePolicyConfig(
   if (env.NODE_ENV === 'production' && policy.signerProvider !== 'aws-kms') {
     throw new ClaimConfigError('production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms');
   }
+  validateChainRpcUrls(env, policy.chains);
   return policy;
 }
 
@@ -583,10 +604,8 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
     throw new ClaimConfigError('CLAIM_API_PORT must be a valid port');
   }
   const apiHost = env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST;
-  if (env.NODE_ENV === 'production' && !isLoopbackHostname(apiHost)) {
-    throw new ClaimConfigError(
-      'production Claim API must bind loopback behind a TLS reverse proxy',
-    );
+  if (!isLoopbackHostname(apiHost)) {
+    throw new ClaimConfigError('Claim API must bind loopback behind a TLS reverse proxy');
   }
   const signerServiceUrlRaw = env.CLAIM_SIGNER_SERVICE_URL?.trim();
   const signerServiceUrl =
@@ -666,20 +685,7 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
       throw new ClaimConfigError('production CLAIM_RATE_LIMIT_REDIS_REST_URL must use https');
     }
   }
-  for (const chain of policy.chains) {
-    let parsedRpc: URL;
-    try {
-      parsedRpc = new URL(chain.rpcUrl);
-    } catch {
-      throw new ClaimConfigError(`chain ${chain.chainId} rpcUrl must be a valid URL`);
-    }
-    if (parsedRpc.protocol !== 'http:' && parsedRpc.protocol !== 'https:') {
-      throw new ClaimConfigError(`chain ${chain.chainId} rpcUrl must use http or https`);
-    }
-    if (env.NODE_ENV === 'production' && parsedRpc.protocol !== 'https:') {
-      throw new ClaimConfigError(`production chain ${chain.chainId} rpcUrl must use https`);
-    }
-  }
+  validateChainRpcUrls(env, policy.chains);
   return {
     ...policy,
     apiHost,

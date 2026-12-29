@@ -303,7 +303,7 @@ describe('loadClaimConfig', () => {
 
     const overridden = loadClaimConfig({
       ...baseEnv(),
-      CLAIM_API_HOST: '0.0.0.0',
+      CLAIM_API_HOST: '127.0.0.1',
       CLAIM_API_PORT: '5000',
       CLAIM_CAMPAIGN_ID: '9',
       CLAIM_POOL_ID: '1',
@@ -328,7 +328,7 @@ describe('loadClaimConfig', () => {
       CLAIM_EVM_KMS_KEY_ARN: 'arn:aws:kms:evm',
       CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:aws:kms:voucher',
     });
-    expect(overridden.apiHost).toBe('0.0.0.0');
+    expect(overridden.apiHost).toBe('127.0.0.1');
     expect(overridden.apiPort).toBe(5000);
     expect(overridden.campaignId).toBe(9n);
     expect(overridden.signingEnabled).toBe(true);
@@ -338,6 +338,9 @@ describe('loadClaimConfig', () => {
     expect(overridden.voucherKmsKeyArn).toBe('arn:aws:kms:voucher');
     expect(overridden.finalityConfirmations).toBe(0);
     expect(overridden.logBlockRange).toBe(500n);
+    expect(() => loadClaimConfig({ ...baseEnv(), CLAIM_API_HOST: '0.0.0.0' })).toThrow(
+      /must bind loopback/,
+    );
     expect(overridden.rateLimit).toEqual({
       windowMs: 1000,
       globalMax: 10,
@@ -739,6 +742,16 @@ describe('loadClaimConfig', () => {
         CLAIM_SIGNER_PROVIDER: 'local',
       }),
     ).toThrow(/production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms/);
+    expect(() =>
+      loadSignerServicePolicyConfig({
+        ...env,
+        NODE_ENV: 'production',
+        CLAIM_SIGNER_PROVIDER: 'aws-kms',
+        CLAIM_EVM_KMS_KEY_ARN: 'arn:evm',
+        CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
+        CLAIM_ETHEREUM_RPC: 'http://ethereum.internal',
+      }),
+    ).toThrow(/production chain 11155111 rpcUrl must use https/);
 
     const production = loadSignerServicePolicyConfig({
       ...env,
