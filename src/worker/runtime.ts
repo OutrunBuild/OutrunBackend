@@ -600,7 +600,7 @@ export function startWorker(deps: WorkerDeps): Worker {
 
     const state = await checkReadiness(runtime);
     if (!runtime.started) {
-      await releaseLock(runtime);
+      // stop() owns the lock release; returning here must not unlock early.
       return status(runtime);
     }
     runtime.indexerNotReady = state.ready
@@ -608,8 +608,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };
     await persistReadiness(runtime, state);
     if (!runtime.started) {
-      // stop() raced the self-check; release the lock without starting lanes.
-      await releaseLock(runtime);
+      // stop() raced the self-check; its releaseLock closes the session.
       return status(runtime);
     }
     if (!state.ready) {
