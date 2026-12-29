@@ -227,15 +227,20 @@ export function createGraphGovernorReader(
   config: Pick<Config, 'subgraphUrls' | 'graphRequestTimeoutMs'>,
 ): TreasuryGovernorReader {
   return {
-    async resolveGovernor(chainId, verseId) {
+    async resolveGovernor(chainId, verseId, signal) {
       const data = (await executeRaw(
         config,
         chainId,
         GOVERNOR_QUERY,
         { id: `${chainId}-${verseId.toString()}` },
         governorFailure,
+        signal,
       )) as GovernorBody['data'];
-      const governor = data?.verse?.governor ?? null;
+      const verse = data?.verse;
+      if (verse === undefined) {
+        throw new Error(`governor query on chain ${chainId} returned malformed data`);
+      }
+      const governor = verse?.governor ?? null;
       if (governor === null) return null;
       if (!isAddress(governor)) {
         throw new Error(`governor query on chain ${chainId} returned a non-address: ${governor}`);
@@ -276,8 +281,17 @@ export function createGraphGovernorReader(
           if (error instanceof GovernorQueryError && error.transport) break;
           continue;
         }
-        for (const row of data?.verses ?? []) {
-          if (row.verseId === undefined) continue;
+        if (data === undefined || data.verses === undefined || data.verses === null) {
+          failed += 1;
+          failure ??= `governor batch on chain ${chainId} returned malformed data`;
+          continue;
+        }
+        for (const row of data.verses) {
+          if (row.verseId === undefined) {
+            failed += 1;
+            failure ??= `governor row on chain ${chainId} is missing a verseId`;
+            continue;
+          }
           const governor = row.governor ?? null;
           if (governor !== null && !isAddress(governor)) {
             // A malformed row is a failed entry, not a silent null: the count

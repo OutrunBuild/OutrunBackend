@@ -146,7 +146,8 @@ export async function writeTreasuryBatch(
             item.verseId.toString(),
             await writeTreasury(pool, item.verseId, item.assets, item.usd, item.readAt),
           );
-        } catch {
+        } catch (error) {
+          if (!canRetryPerRow(error)) throw error;
           outcomes.set(item.verseId.toString(), { written: false, superseded: false });
         }
       }

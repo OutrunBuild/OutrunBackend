@@ -1120,7 +1120,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     ) {
       return [];
     }
-    const rows = await listSolanaVoucherRowsForEvm(pool, environment, evmAddress);
+    const rows = await listSolanaVoucherRowsForEvm(pool, environment, evmAddress, config.poolId);
     return rows.map((row) => ({
       solanaAddress: row.solanaAddress,
       voucherId: row.voucherId,

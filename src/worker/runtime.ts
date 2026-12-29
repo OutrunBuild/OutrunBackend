@@ -128,6 +128,7 @@ async function drainTreasuryDirty(
           retrySealedWithoutGovernor: true,
         });
       } catch (error) {
+        if (signal?.aborted) throw error;
         const reason = errorMessage(error);
         await dirty.markDirtyFailed(rows, reason);
         for (const row of rows) attempted.add(dirtyRefKey(row));
@@ -427,10 +428,15 @@ export function startWorker(deps: WorkerDeps): Worker {
         priceReader: runtime.deps.priceReader,
         logger: runtime.log,
       });
-      runtime.recomputePort = await server.start(
+      const port = await server.start(
         runtime.deps.recomputePort ?? RECOMPUTE_PORT,
         runtime.deps.config.recomputeHost,
       );
+      if (!runtime.started) {
+        await server.close().catch(() => {});
+        return;
+      }
+      runtime.recomputePort = port;
       runtime.recomputeServer = server;
       runtime.log.info({ port: runtime.recomputePort }, 'recompute endpoint listening');
     }
@@ -451,6 +457,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       }
     }
 
+    if (!runtime.started) return;
     const specs = buildLaneSpecs(treasuryWhitelist(runtime.deps.config));
     runtime.laneSpecs = specs;
     runtime.lanesRunning = true;
@@ -578,6 +585,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     await beatHeartbeat(runtime.deps.pool, { id: WORKER_START_ID }).catch((error: unknown) => {
       runtime.log.warn({ error: errorMessage(error) }, 'worker start marker write failed');
     });
+    if (!runtime.started) return status(runtime);
     // Probed from the moment the lock is held, not from the first lane tick:
     // a worker that never becomes ready still must notice losing the lock.
     runtime.timers.add(

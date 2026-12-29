@@ -508,6 +508,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
       throw new ClaimConfigError(`tracked chain ${chain.chainId} requires startBlock`);
     }
   }
+  validateChainRpcUrls(env, chains);
   const voucherChains = chains.filter((chain) => chain.voucherPool !== undefined);
   if (voucherChains.length > 1) {
     throw new ClaimConfigError('only one VoucherPool chain is supported');
@@ -543,10 +544,10 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
       throw new ClaimConfigError('EVM and voucher KMS key ARNs must be distinct');
     }
   }
-  const expectedEvmSignerAddress = env.CLAIM_SIGNER_EVM_ADDRESS
+  const expectedEvmSignerAddress = env.CLAIM_SIGNER_EVM_ADDRESS?.trim()
     ? parseAddressEnv(env, 'CLAIM_SIGNER_EVM_ADDRESS', '0x' as EvmAddress)
     : undefined;
-  const expectedVoucherSignerAddress = env.CLAIM_SIGNER_VOUCHER_ADDRESS
+  const expectedVoucherSignerAddress = env.CLAIM_SIGNER_VOUCHER_ADDRESS?.trim()
     ? parseAddressEnv(env, 'CLAIM_SIGNER_VOUCHER_ADDRESS', '0x' as EvmAddress)
     : undefined;
   if (

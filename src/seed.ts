@@ -29,7 +29,7 @@ export type SeedOptions = {
   chains?: readonly number[];
 };
 
-export type SeedResult = { inserted: number };
+export type SeedResult = { inserted: number; totalsInserted: number };
 
 /** Per-verse values are derived from this index inside the single statement. */
 const SEED_SQL = `
@@ -88,6 +88,7 @@ ON CONFLICT (verse_id, chain_id) DO NOTHING`;
 const SEED_TOTALS_SQL = `
 WITH verses AS (
   SELECT DISTINCT verse_id, stage, created_at FROM verse_metrics
+  WHERE verse_id <= $2::numeric
 ), calc AS (
   SELECT v.*,
          (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 AS raised,
@@ -134,8 +135,9 @@ export async function seed(pool: Pool, options: SeedOptions): Promise<SeedResult
     throw new Error('seed needs a positive integer row count');
   }
   const result = await pool.query(SEED_SQL, [chains, options.synthetic]);
-  await pool.query(SEED_TOTALS_SQL, [chains]);
-  return { inserted: result.rowCount ?? 0 };
+  const maxSeedVerse = Math.ceil(options.synthetic / chains.length);
+  const totals = await pool.query(SEED_TOTALS_SQL, [chains, maxSeedVerse]);
+  return { inserted: result.rowCount ?? 0, totalsInserted: totals.rowCount ?? 0 };
 }
 
 /** `--synthetic=<rows>` plus the explicit remote override; anything else is a typo. */

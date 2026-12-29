@@ -54,7 +54,7 @@ export type TreasuryGovernorResolution = {
  * an RPC call.
  */
 export type TreasuryGovernorReader = {
-  resolveGovernor(chainId: number, verseId: bigint): Promise<Address | null>;
+  resolveGovernor(chainId: number, verseId: bigint, signal?: AbortSignal): Promise<Address | null>;
   /**
    * Batch form of `resolveGovernor`: one subgraph request per page of verse ids
    * (the implementation chunks at the Graph page cap). Every requested id is

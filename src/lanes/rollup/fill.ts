@@ -42,9 +42,9 @@ export async function fillHourGap(
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       log.error(
         { chainId, error: errorMessage(error) },
-        'rollup lane hour-bucket cursor read failed; chain is not filled this round',
+        'rollup lane hour-bucket cursor read failed; aborting the round',
       );
-      continue;
+      throw error;
     }
     if (through !== null && through >= lastCompletedHour) continue;
     // A null cursor is a fresh database: read the whole retention window. A
