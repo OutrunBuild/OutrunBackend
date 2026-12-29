@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import type { Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,7 +11,11 @@ import {
 } from '../../src/claim/config.ts';
 import { fillHourGap } from '../../src/lanes/rollup/fill.ts';
 import type { RollupRoundContext } from '../../src/lanes/rollup/types.ts';
+import { syncBalancesBatch } from '../../src/lanes/treasury/sync.ts';
+import type { TreasuryLaneConfig, TreasuryLaneDeps } from '../../src/lanes/treasury/types.ts';
 import { writeTreasuryBatch, type TreasuryWriteItem } from '../../src/lanes/treasury/valuation.ts';
+import { createGraphGovernorReader } from '../../src/runtime.ts';
+import { seed } from '../../src/seed.ts';
 import {
   API_TOKEN,
   BASE_CREDIT,
@@ -17,6 +23,13 @@ import {
   ETH_CREDIT,
   ETH_DISTRIBUTOR,
 } from '../helpers/claim-fixtures.ts';
+import { useDbSuite } from '../helpers/db-suite.ts';
+
+const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
+const workerRuntimeSource = readFileSync(
+  new URL('../../src/worker/runtime.ts', import.meta.url),
+  'utf8',
+);
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -131,5 +144,133 @@ describe('finding repro: D39 writeTreasuryBatch swallows a connection error in p
     } as unknown as Pool;
 
     await expect(writeTreasuryBatch(pool, items)).rejects.toThrow('connection terminated');
+  });
+});
+
+describe('finding repro: D02 solana voucher rows are not filtered by poolId', () => {
+  it('filters the binding query by the configured pool id', async () => {
+    const sql: string[] = [];
+    const db = {
+      query: async (text: string) => {
+        sql.push(text);
+        return { rows: [] };
+      },
+    };
+    const store = await import('../../src/claim/store.ts');
+    await store.listSolanaVoucherRowsForEvm(
+      db as never,
+      'testnet',
+      '0x0000000000000000000000000000000000000001' as never,
+    );
+    const where = (sql[0] ?? '').split('WHERE')[1] ?? '';
+    expect(where).toMatch(/pool_id\s*=/);
+  });
+});
+
+describe('finding repro: D24 malformed governor Graph response is treated as null', () => {
+  it('rejects a governor response without data instead of silently resolving null', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    const reader = createGraphGovernorReader({
+      subgraphUrls: { 421614: 'https://graph.example' },
+      graphRequestTimeoutMs: 1000,
+    });
+    await expect(reader.resolveGovernor(421614, 7n)).rejects.toThrow();
+  });
+
+  it('counts a page without verses as failed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    const reader = createGraphGovernorReader({
+      subgraphUrls: { 421614: 'https://graph.example' },
+      graphRequestTimeoutMs: 1000,
+    });
+    const result = await reader.resolveGovernors(421614, [7n]);
+    expect(result.failed).toBe(1);
+  });
+});
+
+describe('finding repro: D38 syncBalancesBatch does not pass the shutdown signal to resolveGovernors', () => {
+  it('passes deps.signal to governors.resolveGovernors', async () => {
+    const controller = new AbortController();
+    let seen: AbortSignal | undefined;
+    const deps = {
+      pool: {
+        query: async () => ({
+          rows: [
+            {
+              verse_id: '7',
+              chain_id: 421614,
+              stage: 'locked',
+              landed_chain_ids: [421614],
+              treasury_assets: null,
+            },
+          ],
+        }),
+      },
+      whitelist: { 421614: [{ address: '0x0000000000000000000000000000000000000001' }] },
+      balances: { readBalances: async () => new Map() },
+      governors: {
+        resolveGovernor: async () => null,
+        resolveGovernors: async (
+          _chainId: number,
+          _ids: readonly bigint[],
+          signal?: AbortSignal,
+        ) => {
+          seen = signal;
+          return { resolved: new Map(), failed: 1, failure: 'test' };
+        },
+      },
+      prices: () => ({}),
+      signal: controller.signal,
+    } as unknown as TreasuryLaneDeps;
+    const config = { log: { warn: () => {}, error: () => {} } } as unknown as TreasuryLaneConfig;
+
+    await expect(syncBalancesBatch(deps, config, [7n])).rejects.toThrow();
+    expect(seen).toBe(controller.signal);
+  });
+});
+
+describe('finding repro: D44 seed totals scans real verses', () => {
+  const getPool = useDbSuite(['verse_metrics', 'verse_totals']);
+  it('does not write synthetic verse_totals for an existing verse outside the seeded set', async () => {
+    if (!databaseUrl) return;
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage) VALUES ('999999', 421614, 'genesis')`,
+    );
+    await seed(pool, { synthetic: 1, chains: [421614] });
+    const rows = await pool.query(`SELECT 1 FROM verse_totals WHERE verse_id = '999999'`);
+    expect(rows.rowCount).toBe(0);
+  });
+});
+
+describe('finding repro: D25 drainTreasuryDirty treats an abort as a batch failure', () => {
+  it('checks signal.aborted before marking rows failed in the drain catch', () => {
+    const start = workerRuntimeSource.indexOf('async function drainTreasuryDirty');
+    const end = workerRuntimeSource.indexOf('\n}', start);
+    const drain = workerRuntimeSource.slice(start, end);
+    expect(drain).toMatch(/catch \(error\) \{\s*if \(signal\?\.aborted\) throw error;/);
+  });
+});
+
+describe('finding repro: D27 startReadyLanes has no post-await started check', () => {
+  it('re-checks runtime.started after await server.start before mounting the server', () => {
+    const start = workerRuntimeSource.indexOf('async function startReadyLanes');
+    const end = workerRuntimeSource.indexOf('function scheduleReadinessRetry', start);
+    const block = workerRuntimeSource.slice(start, end);
+    expect(block).toMatch(/await server\.start\([\s\S]{0,600}runtime\.started/);
   });
 });
