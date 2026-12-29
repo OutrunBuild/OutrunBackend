@@ -2,8 +2,11 @@ import { createHash } from 'node:crypto';
 
 import type { Pool } from 'pg';
 
-import { queryWithRetry as query } from '../../db.ts';
+import { chunked } from '../../chunk.ts';
+import { canRetryPerRow, queryWithRetry as query } from '../../db.ts';
 import type { TreasuryPriceSnapshot } from '../../metrics/treasury-assets.ts';
+
+export const TREASURY_WRITE_BATCH_ROWS = 100;
 
 import { MIN_BUDGET_PER_SECOND } from './constants.ts';
 
@@ -53,6 +56,103 @@ export async function writeTreasury(
   // probe reads the same statement snapshot, so the two outcomes are exact —
   // no window for a concurrent identity insert to be misread as superseded.
   return present ? { written: true, superseded: true } : { written: false, superseded: false };
+}
+
+export type TreasuryWriteItem = {
+  verseId: bigint;
+  assets: Record<string, string>;
+  usd: string | null;
+  readAt: string;
+};
+
+export type TreasuryWriteOutcome = { written: boolean; superseded: boolean };
+
+export type TreasuryWriteOutcomeMap = Map<string, TreasuryWriteOutcome>;
+
+export async function writeTreasuryBatch(
+  pool: Pool,
+  items: readonly TreasuryWriteItem[],
+): Promise<TreasuryWriteOutcomeMap> {
+  const outcomes: TreasuryWriteOutcomeMap = new Map();
+  if (items.length === 0) return outcomes;
+
+  for (const rawChunk of chunked(items, TREASURY_WRITE_BATCH_ROWS)) {
+    const chunk = [...rawChunk].sort((a, b) =>
+      a.verseId < b.verseId ? -1 : a.verseId > b.verseId ? 1 : 0,
+    );
+    if (chunk.length === 1) {
+      const item = chunk[0]!;
+      outcomes.set(
+        item.verseId.toString(),
+        await writeTreasury(pool, item.verseId, item.assets, item.usd, item.readAt),
+      );
+      continue;
+    }
+    try {
+      const result = await query<{ verse_id: string; written: boolean; present: boolean }>(
+        pool,
+        `WITH input AS (
+           SELECT verse_id, assets, usd, read_at
+           FROM unnest($1::numeric[], $2::jsonb[], $3::numeric[], $4::timestamptz[])
+             AS v(verse_id, assets, usd, read_at)
+         ),
+         locked AS (
+           SELECT t.verse_id
+           FROM verse_totals t
+           WHERE t.verse_id = ANY($1::numeric[])
+           ORDER BY t.verse_id ASC
+           FOR NO KEY UPDATE
+         ),
+         settled AS (
+           UPDATE verse_totals t
+           SET treasury_assets = i.assets,
+               treasury_usd = i.usd,
+               treasury_as_of = i.read_at,
+               updated_at = now()
+           FROM input i
+           JOIN locked l ON l.verse_id = i.verse_id
+           WHERE t.verse_id = i.verse_id
+             AND (t.treasury_as_of IS NULL OR t.treasury_as_of < i.read_at)
+           RETURNING t.verse_id::text AS verse_id
+         )
+         SELECT i.verse_id::text AS verse_id,
+                EXISTS (SELECT 1 FROM settled s WHERE s.verse_id = i.verse_id::text) AS written,
+                EXISTS (SELECT 1 FROM verse_totals t WHERE t.verse_id = i.verse_id) AS present
+         FROM input i`,
+        [
+          chunk.map((item) => item.verseId.toString()),
+          chunk.map((item) => JSON.stringify(item.assets)),
+          chunk.map((item) => item.usd),
+          chunk.map((item) => item.readAt),
+        ],
+      );
+      for (const row of result.rows) {
+        if (row.written) {
+          outcomes.set(row.verse_id, { written: true, superseded: false });
+        } else {
+          outcomes.set(
+            row.verse_id,
+            row.present
+              ? { written: true, superseded: true }
+              : { written: false, superseded: false },
+          );
+        }
+      }
+    } catch (error) {
+      if (!canRetryPerRow(error)) throw error;
+      for (const item of chunk) {
+        try {
+          outcomes.set(
+            item.verseId.toString(),
+            await writeTreasury(pool, item.verseId, item.assets, item.usd, item.readAt),
+          );
+        } catch {
+          outcomes.set(item.verseId.toString(), { written: false, superseded: false });
+        }
+      }
+    }
+  }
+  return outcomes;
 }
 
 /**

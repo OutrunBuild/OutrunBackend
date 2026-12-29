@@ -15,7 +15,17 @@ import type {
 // Ports: the only RPC read (balances) + governor resolution (subgraph)
 // ---------------------------------------------------------------------------
 
+export type BalanceReadMap = Map<string, bigint | null>;
+
 export type TreasuryBalanceReader = {
+  /**
+   * Optional cross-verse batch form: reads multiple holders' token balances in
+   * chunked multicalls on one chain, returning one map per request in order.
+   */
+  readBalancesBatch?(
+    chainId: number,
+    requests: readonly { holder: Address; tokens: readonly TreasuryAsset[] }[],
+  ): Promise<BalanceReadMap[]>;
   /**
    * One multicall for the whole whitelist subset: address (lowercase) ->
    * base-unit balance, or null when that token's read failed this call.

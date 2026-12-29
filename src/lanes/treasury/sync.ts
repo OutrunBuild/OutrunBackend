@@ -3,6 +3,7 @@
 // dirty drain uses (one governor query per chain for the whole set).
 import type { Address } from 'viem';
 
+import { chunked } from '../../chunk.ts';
 import { queryWithRetry as query, readDatabaseNowPrecise as readDatabaseNow } from '../../db.ts';
 import {
   createTreasuryPriceResolver,
@@ -15,13 +16,21 @@ import {
 import { landedChains } from './notes.ts';
 import type {
   BalanceRow,
+  BalanceReadMap,
   BatchBalanceRow,
   TreasuryLaneConfig,
   TreasuryLaneDeps,
   TreasurySyncOptions,
   TreasurySyncResult,
 } from './types.ts';
-import { writeTreasury } from './valuation.ts';
+import {
+  TREASURY_WRITE_BATCH_ROWS,
+  writeTreasury,
+  writeTreasuryBatch,
+  type TreasuryWriteItem,
+} from './valuation.ts';
+
+const FALLBACK_RPC_CONCURRENCY = 8;
 
 export async function syncWithoutGovernor(
   deps: TreasuryLaneDeps,
@@ -256,6 +265,16 @@ export async function syncBalancesBatch(
   }
 
   const out = new Map<string, TreasurySyncResult>();
+  type PendingGovernorRead = {
+    verseId: bigint;
+    key: string;
+    treasuryChainId: number;
+    governor: Address;
+    previousAssets: unknown;
+  };
+  const pendingGovernorByChain = new Map<number, PendingGovernorRead[]>();
+  const pendingPlaceholderIds: bigint[] = [];
+
   for (const verseId of unique) {
     const key = verseId.toString();
     const rows = byVerse.get(key);
@@ -283,20 +302,180 @@ export async function syncBalancesBatch(
       }
     }
     if (governor === null || treasuryChainId === null) {
-      out.set(key, await syncWithoutGovernor(deps, config, verseId, rows, options));
-    } else {
-      out.set(
-        key,
-        await syncWithGovernor(
-          deps,
-          config,
-          verseId,
-          treasuryChainId,
-          governor,
-          rows[0]?.treasury_assets,
-        ),
+      const stored = parseTreasuryAssets(rows[0]!.treasury_assets);
+      const hasSnapshot = stored !== null && stored.size > 0;
+      if (hasSnapshot) {
+        config.log.warn(
+          { verseId: key },
+          'no governor resolved but a treasury snapshot exists; preserving it',
+        );
+        out.set(key, {
+          verseId: key,
+          treasuryChainId: null,
+          written: false,
+          superseded: false,
+          failedTokens: [],
+        });
+        continue;
+      }
+      const sealed = rows.some((row) => row.stage === 'locked' || row.stage === 'unlocked');
+      const hasWhitelistedChain = landedChains(rows).some(
+        (chainId) => (deps.whitelist[chainId]?.length ?? 0) > 0,
       );
+      if (sealed && hasWhitelistedChain && options?.retrySealedWithoutGovernor === true) {
+        config.log.warn(
+          { verseId: key },
+          'sealed verse has no resolver governor yet; keeping the dirty retry',
+        );
+        out.set(key, {
+          verseId: key,
+          treasuryChainId: null,
+          written: false,
+          superseded: false,
+          failedTokens: [],
+        });
+        continue;
+      }
+      pendingPlaceholderIds.push(verseId);
+    } else {
+      const list = pendingGovernorByChain.get(treasuryChainId) ?? [];
+      list.push({
+        verseId,
+        key,
+        treasuryChainId,
+        governor,
+        previousAssets: rows[0]?.treasury_assets,
+      });
+      pendingGovernorByChain.set(treasuryChainId, list);
     }
   }
+
+  if (pendingPlaceholderIds.length === 0 && pendingGovernorByChain.size === 0) {
+    return out;
+  }
+
+  const pendingWrites: { item: TreasuryWriteItem; treasuryChainId: number | null }[] = [];
+
+  if (pendingPlaceholderIds.length > 0) {
+    const placeholderReadAt = await readDatabaseNow(deps.pool);
+    for (const verseId of pendingPlaceholderIds) {
+      pendingWrites.push({
+        item: { verseId, assets: {}, usd: null, readAt: placeholderReadAt },
+        treasuryChainId: null,
+      });
+    }
+  }
+
+  const pricesSnapshot = deps.prices();
+  for (const [treasuryChainId, entries] of [...pendingGovernorByChain.entries()].sort(
+    (a, b) => a[0] - b[0],
+  )) {
+    deps.signal?.throwIfAborted();
+    const tokens = deps.whitelist[treasuryChainId] ?? [];
+    const chainReadAt = await readDatabaseNow(deps.pool);
+    let readMaps: BalanceReadMap[];
+    if (deps.balances.readBalancesBatch !== undefined) {
+      readMaps = await deps.balances.readBalancesBatch(
+        treasuryChainId,
+        entries.map((entry) => ({ holder: entry.governor, tokens })),
+      );
+    } else {
+      readMaps = new Array<BalanceReadMap>(entries.length);
+      let cursor = 0;
+      const workerCount = Math.min(FALLBACK_RPC_CONCURRENCY, entries.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < entries.length) {
+            const index = cursor;
+            cursor += 1;
+            deps.signal?.throwIfAborted();
+            const entry = entries[index]!;
+            try {
+              readMaps[index] = await deps.balances.readBalances(
+                treasuryChainId,
+                entry.governor,
+                tokens,
+              );
+            } catch (error) {
+              if (deps.signal?.aborted) throw error;
+              const failed: BalanceReadMap = new Map();
+              for (const token of tokens) failed.set(token.address.toLowerCase(), null);
+              readMaps[index] = failed;
+            }
+          }
+        }),
+      );
+    }
+
+    const priceOf = createTreasuryPriceResolver([treasuryChainId], deps.whitelist, pricesSnapshot);
+    entries.forEach((entry, index) => {
+      const reads: BalanceReadMap = readMaps[index] ?? new Map();
+      const assets: Record<string, string> = {};
+      const stored = parseTreasuryAssets(entry.previousAssets);
+      if (stored !== null) {
+        for (const [symbol, amount] of stored) assets[symbol] = amount.toString();
+      }
+      const balances = new Map<string, bigint>();
+      const failedTokens: TreasurySymbol[] = [];
+      for (const token of tokens) {
+        const amount = reads.get(token.address.toLowerCase());
+        if (amount === undefined || amount === null) {
+          failedTokens.push(token.symbol);
+          continue;
+        }
+        if (amount > 0n) {
+          assets[token.symbol] = amount.toString();
+          balances.set(token.symbol, amount);
+        } else {
+          delete assets[token.symbol];
+        }
+      }
+
+      if (failedTokens.length > 0) {
+        config.log.warn(
+          { verseId: entry.key, chainId: treasuryChainId, failedTokens },
+          'treasury balance read incomplete; stored snapshot preserved',
+        );
+        out.set(entry.key, {
+          verseId: entry.key,
+          treasuryChainId,
+          written: false,
+          superseded: false,
+          failedTokens,
+        });
+        return;
+      }
+
+      const valuation = treasuryUsdMicros(tokens, balances, priceOf);
+      const usd = valuation.unpriced.length > 0 ? null : formatUsdMicros(valuation.usdMicros);
+      pendingWrites.push({
+        item: { verseId: entry.verseId, assets, usd, readAt: chainReadAt },
+        treasuryChainId,
+      });
+    });
+  }
+
+  for (const writeChunk of chunked(pendingWrites, TREASURY_WRITE_BATCH_ROWS)) {
+    deps.signal?.throwIfAborted();
+    const writeOutcomes = await writeTreasuryBatch(
+      deps.pool,
+      writeChunk.map((entry) => entry.item),
+    );
+    let billed = 0;
+    for (const entry of writeChunk) {
+      const key = entry.item.verseId.toString();
+      const outcome = writeOutcomes.get(key) ?? { written: false, superseded: false };
+      if (outcome.written && !outcome.superseded) billed += 1;
+      out.set(key, {
+        verseId: key,
+        treasuryChainId: entry.treasuryChainId,
+        written: outcome.written,
+        superseded: outcome.superseded,
+        failedTokens: [],
+      });
+    }
+    if (billed > 0) await deps.pacer?.pace(billed, deps.signal);
+  }
+
   return out;
 }

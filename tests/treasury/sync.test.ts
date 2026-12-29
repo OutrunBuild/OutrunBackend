@@ -2,8 +2,10 @@ import { Pool } from 'pg';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { ConfigError, parseChainsConfig } from '../../src/config.ts';
+import { readDatabaseNowPrecise } from '../../src/db.ts';
 import { USD_SCALE, type TreasuryPriceSnapshot } from '../../src/metrics/treasury-assets.ts';
 import { createTreasuryLane } from '../../src/lanes/treasury.ts';
+import { writeTreasuryBatch } from '../../src/lanes/treasury/valuation.ts';
 import {
   CHAIN_A,
   CHAIN_B,
@@ -291,6 +293,35 @@ describe.skipIf(!databaseUrl)('treasury lane: balance sync', () => {
     } finally {
       await world.pool.end();
     }
+  });
+
+  it('isolates a poison row in writeTreasuryBatch without aborting valid siblings', async () => {
+    await seedRow(pool, { verseId: 41n, chainId: CHAIN_A, landed: [CHAIN_A] });
+    await seedRow(pool, { verseId: 42n, chainId: CHAIN_A, landed: [CHAIN_A] });
+    await seedRow(pool, { verseId: 43n, chainId: CHAIN_A, landed: [CHAIN_A] });
+    const readAt = await readDatabaseNowPrecise(pool);
+
+    const outcomes = await writeTreasuryBatch(pool, [
+      { verseId: 41n, assets: { UUSD: '100' }, usd: '100', readAt },
+      { verseId: 42n, assets: { UUSD: '200' }, usd: 'not-a-number', readAt },
+      { verseId: 43n, assets: { UUSD: '300' }, usd: '300', readAt },
+    ]);
+
+    expect(outcomes.get('41')).toEqual({ written: true, superseded: false });
+    expect(outcomes.get('42')).toEqual({ written: false, superseded: false });
+    expect(outcomes.get('43')).toEqual({ written: true, superseded: false });
+    expect(await treasuryRow(pool, 41n)).toEqual({
+      treasury_assets: { UUSD: '100' },
+      treasury_usd: '100.000000',
+    });
+    expect(await treasuryRow(pool, 42n)).toEqual({
+      treasury_assets: {},
+      treasury_usd: null,
+    });
+    expect(await treasuryRow(pool, 43n)).toEqual({
+      treasury_assets: { UUSD: '300' },
+      treasury_usd: '300.000000',
+    });
   });
 });
 

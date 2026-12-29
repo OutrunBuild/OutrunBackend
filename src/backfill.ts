@@ -22,7 +22,7 @@ import type { Address } from 'viem';
 import type { Config } from './config.ts';
 import { chunked } from './chunk.ts';
 import { queryWithRetry as query, readDatabaseNowPrecise } from './db.ts';
-import { requeueDirty, type DirtyStore } from './ingest/dirty.ts';
+import { requeueDirtyBatch, type DirtyRef, type DirtyStore } from './ingest/dirty.ts';
 import { countPendingTreasuryRetries, openBackfillGateIfReady } from './ingest/gate.ts';
 import { GRAPH_PAGE_MAX, type GraphReader, type VerseRow } from './ingest/graph.ts';
 import type { StructureLanePorts } from './lanes/structure.ts';
@@ -269,6 +269,86 @@ const UPSERT_TOTALS_SQL = `
     updated_at = EXCLUDED.updated_at
   WHERE verse_totals.updated_at < EXCLUDED.updated_at`;
 
+const BACKFILL_WRITE_BATCH_ROWS = 100;
+const BACKFILL_TREASURY_BATCH_ROWS = 100;
+
+const UPSERT_GUARDED_BATCH_SQL = `
+  INSERT INTO verse_metrics (
+    verse_id, chain_id, stage, created_at,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+    progress_sort, ends_at, unlocks_at, updated_at)
+  SELECT
+    v.verse_id, $2::int, v.stage, to_timestamp(v.created_at),
+    v.genesis_raised, v.leverage_interest, v.credit_interest, v.leverage_debt, v.preorder_raised,
+    v.local_holders, v.local_supply, v.progress_sort,
+    to_timestamp(v.ends_at), to_timestamp(v.unlocks_at), $13::timestamptz
+  FROM unnest(
+    $1::numeric[], $3::text[], $4::double precision[],
+    $5::numeric[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[],
+    $10::int[], $11::numeric[], $12::numeric[],
+    $14::double precision[], $15::double precision[]
+  ) AS v(
+    verse_id, stage, created_at,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised,
+    local_holders, local_supply, progress_sort, ends_at, unlocks_at
+  )
+  ORDER BY v.verse_id ASC
+  ON CONFLICT (verse_id, chain_id) DO UPDATE SET
+    stage = EXCLUDED.stage,
+    genesis_raised = EXCLUDED.genesis_raised,
+    leverage_interest = EXCLUDED.leverage_interest,
+    credit_interest = EXCLUDED.credit_interest,
+    leverage_debt = EXCLUDED.leverage_debt,
+    preorder_raised = EXCLUDED.preorder_raised,
+    local_holders = EXCLUDED.local_holders,
+    local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
+    progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
+    ends_at = EXCLUDED.ends_at,
+    unlocks_at = EXCLUDED.unlocks_at,
+    updated_at = EXCLUDED.updated_at
+  WHERE verse_metrics.updated_at < EXCLUDED.updated_at`;
+
+const UPSERT_TOTALS_BATCH_SQL = `
+  WITH input AS (
+    SELECT verse_id, raise_asset, flash_genesis
+    FROM unnest($1::numeric[], $2::text[], $3::boolean[])
+      AS v(verse_id, raise_asset, flash_genesis)
+  ),
+  agg AS (
+    SELECT
+      m.verse_id,
+      ARRAY_AGG(m.chain_id ORDER BY m.chain_id) AS landed_chain_ids,
+      COALESCE(SUM(m.genesis_raised + m.leverage_interest), 0) AS size_uasset
+    FROM verse_metrics m
+    WHERE m.verse_id = ANY($1::numeric[])
+    GROUP BY m.verse_id
+  )
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
+    omni_complete, updated_at)
+  SELECT
+    i.verse_id,
+    i.raise_asset,
+    i.flash_genesis,
+    COALESCE(a.landed_chain_ids, '{}'::int[]),
+    COALESCE(a.size_uasset, 0),
+    false,
+    $4::timestamptz
+  FROM input i
+  LEFT JOIN agg a ON a.verse_id = i.verse_id
+  ORDER BY i.verse_id ASC
+  ON CONFLICT (verse_id) DO UPDATE SET
+    raise_asset = EXCLUDED.raise_asset,
+    flash_genesis = EXCLUDED.flash_genesis,
+    landed_chain_ids = ARRAY(
+      SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
+      ORDER BY u
+    ),
+    size_uasset = EXCLUDED.size_uasset,
+    omni_complete = CASE WHEN $5::boolean THEN verse_totals.omni_complete ELSE false END,
+    updated_at = EXCLUDED.updated_at
+  WHERE verse_totals.updated_at < EXCLUDED.updated_at`;
+
 /**
  * The one-off `decimals() == 18` sample: the fundraising legs of every
  * chain are summed as if all uAssets share one scale. A mismatch marks the
@@ -422,7 +502,13 @@ async function backfillChain(
     // supply sum.
     const supplies = await readSupplies(deps, log, chainId, batch);
 
+    const latestByVerse = new Map<string, VerseRow>();
     for (const verse of batch) {
+      latestByVerse.set(verse.verseId.toString(), verse);
+    }
+    const uniqueBatch = [...latestByVerse.values()];
+
+    const prepared = uniqueBatch.map((verse) => {
       const legs: FundraisingLegs = {
         normal: verse.genesisRaised,
         leverage: verse.leverageInterest,
@@ -444,90 +530,144 @@ async function backfillChain(
         verse.creditInterest,
       );
       const supply = supplies.get(verse.verseId.toString());
-      // The shared pacer bills payload rows, not verses: both upserts carry a
-      // version guard, so a replayed verse reports 0.
-      // Dirty bookkeeping below is not billed, same as in the worker lanes.
-      let billed = 0;
+      return {
+        verse,
+        verseIdStr: verse.verseId.toString(),
+        raiseAsset,
+        progress,
+        supply: supply === undefined ? null : supply.toString(),
+      };
+    });
+
+    for (const rawChunk of chunked(prepared, BACKFILL_WRITE_BATCH_ROWS)) {
+      const chunk = [...rawChunk].sort((a, b) =>
+        a.verse.verseId < b.verse.verseId ? -1 : a.verse.verseId > b.verse.verseId ? 1 : 0,
+      );
       try {
-        const result = await query(deps.pool, UPSERT_GUARDED_SQL, [
-          verse.verseId.toString(),
-          chainId,
-          verse.stage,
-          verse.registeredAtTimestamp.toString(),
-          verse.genesisRaised.toString(),
-          verse.leverageInterest.toString(),
-          verse.preorderRaised.toString(),
-          verse.participantCount,
-          supply === undefined ? null : supply.toString(),
-          progress,
-          verse.endTime.toString(),
-          verse.unlockTime.toString(),
-          versionString,
-          verse.leveragedDebt.toString(),
-          verse.creditInterest.toString(),
-        ]);
-        if ((result.rowCount ?? 0) > 0) written += 1;
-        else skipped += 1;
-        billed += result.rowCount ?? 0;
-        // One row per verse: identity + the all-chain size, never fanned out.
-        const totals = await query(deps.pool, UPSERT_TOTALS_SQL, [
-          verse.verseId.toString(),
-          raiseAsset,
-          verse.flashGenesis,
-          versionString,
-          decimalsAssumptionOk,
-        ]);
-        billed += totals.rowCount ?? 0;
+        if (chunk.length === 1) {
+          const item = chunk[0]!;
+          const result = await query(deps.pool, UPSERT_GUARDED_SQL, [
+            item.verseIdStr,
+            chainId,
+            item.verse.stage,
+            item.verse.registeredAtTimestamp.toString(),
+            item.verse.genesisRaised.toString(),
+            item.verse.leverageInterest.toString(),
+            item.verse.preorderRaised.toString(),
+            item.verse.participantCount,
+            item.supply,
+            item.progress,
+            item.verse.endTime.toString(),
+            item.verse.unlockTime.toString(),
+            versionString,
+            item.verse.leveragedDebt.toString(),
+            item.verse.creditInterest.toString(),
+          ]);
+          const wrote = result.rowCount ?? 0;
+          if (wrote > 0) written += 1;
+          else skipped += 1;
+          await pacer.pace(wrote);
+          const totals = await query(deps.pool, UPSERT_TOTALS_SQL, [
+            item.verseIdStr,
+            item.raiseAsset,
+            item.verse.flashGenesis,
+            versionString,
+            decimalsAssumptionOk,
+          ]);
+          await pacer.pace(totals.rowCount ?? 0);
+        } else {
+          const result = await query(deps.pool, UPSERT_GUARDED_BATCH_SQL, [
+            chunk.map((item) => item.verseIdStr),
+            chainId,
+            chunk.map((item) => item.verse.stage),
+            chunk.map((item) => item.verse.registeredAtTimestamp.toString()),
+            chunk.map((item) => item.verse.genesisRaised.toString()),
+            chunk.map((item) => item.verse.leverageInterest.toString()),
+            chunk.map((item) => item.verse.creditInterest.toString()),
+            chunk.map((item) => item.verse.leveragedDebt.toString()),
+            chunk.map((item) => item.verse.preorderRaised.toString()),
+            chunk.map((item) => item.verse.participantCount),
+            chunk.map((item) => item.supply),
+            chunk.map((item) => item.progress),
+            versionString,
+            chunk.map((item) => item.verse.endTime.toString()),
+            chunk.map((item) => item.verse.unlockTime.toString()),
+          ]);
+          const wrote = result.rowCount ?? 0;
+          written += wrote;
+          skipped += chunk.length - wrote;
+          await pacer.pace(wrote);
+          const totals = await query(deps.pool, UPSERT_TOTALS_BATCH_SQL, [
+            chunk.map((item) => item.verseIdStr),
+            chunk.map((item) => item.raiseAsset),
+            chunk.map((item) => item.verse.flashGenesis),
+            versionString,
+            decimalsAssumptionOk,
+          ]);
+          await pacer.pace(totals.rowCount ?? 0);
+        }
       } catch (error) {
         log.error(
-          { chainId, verseId: verse.verseId.toString(), error: errorMessage(error) },
+          { chainId, verses: chunk.length, error: errorMessage(error) },
           'backfill row write failed; aborting at the last committed checkpoint',
         );
         throw error;
       }
+    }
 
-      // The price lane only looks at the last hour of buckets plus dirty
-      // entries; without this nudge rows outside the live window would never get
-      // a market cap.
-      await requeueDirty(deps.structure.dirty, chainId, verse.verseId, 'price');
+    await requeueDirtyBatch(
+      deps.structure.dirty,
+      uniqueBatch.map((verse) => ({ chainId, verseId: verse.verseId, lane: 'price' })),
+    );
 
+    for (const treasuryChunk of chunked(uniqueBatch, BACKFILL_TREASURY_BATCH_ROWS)) {
       try {
-        const treasury = await treasuryLane.syncBalances(verse.verseId);
-        if (treasury.written) {
-          // A landed snapshot (or the no-governor placeholder) is one verse_totals row
-          // version; `superseded` means a newer one was already stored and nothing was written.
-          if (!treasury.superseded) billed += 1;
-          treasurySynced += 1;
-          // A successful read settles the retries that predate this page's
-          // snapshot; an invalidation stamped while the read was in flight is
-          // newer than `version` and survives for the worker to re-read.
-          await deps.structure.dirty.clearDirty(
-            [{ chainId, verseId: verse.verseId, lane: 'treasury' }],
-            version,
-          );
-        } else {
-          treasuryFailed += 1;
-          // A fresh backfill attempt is new evidence: revive a row parked at
-          // the retry cap so the gate stays closed until this attempt's own
-          // retries are settled.
-          await requeueDirty(deps.structure.dirty, chainId, verse.verseId, 'treasury');
-          log.warn(
-            { chainId, verseId: verse.verseId.toString(), failedTokens: treasury.failedTokens },
-            'backfill treasury read incomplete; queued dirty(treasury) for the worker drain',
-          );
+        const treasuryResults = await treasuryLane.syncBalancesBatch(
+          treasuryChunk.map((verse) => verse.verseId),
+        );
+        const clearedRefs: DirtyRef[] = [];
+        const failedRefs: DirtyRef[] = [];
+        let treasuryBilled = 0;
+        for (const verse of treasuryChunk) {
+          const treasury = treasuryResults.get(verse.verseId.toString());
+          if (treasury?.written === true) {
+            if (!treasury.superseded) treasuryBilled += 1;
+            treasurySynced += 1;
+            clearedRefs.push({ chainId, verseId: verse.verseId, lane: 'treasury' });
+          } else {
+            treasuryFailed += 1;
+            failedRefs.push({ chainId, verseId: verse.verseId, lane: 'treasury' });
+            log.warn(
+              {
+                chainId,
+                verseId: verse.verseId.toString(),
+                failedTokens: treasury?.failedTokens ?? [],
+              },
+              'backfill treasury read incomplete; queued dirty(treasury) for the worker drain',
+            );
+          }
         }
+        if (clearedRefs.length > 0) {
+          await deps.structure.dirty.clearDirty(clearedRefs, version);
+        }
+        if (failedRefs.length > 0) {
+          await requeueDirtyBatch(deps.structure.dirty, failedRefs);
+        }
+        await pacer.pace(treasuryBilled);
       } catch (error) {
-        treasuryFailed += 1;
-        await requeueDirty(deps.structure.dirty, chainId, verse.verseId, 'treasury');
+        treasuryFailed += treasuryChunk.length;
+        await requeueDirtyBatch(
+          deps.structure.dirty,
+          treasuryChunk.map((verse) => ({ chainId, verseId: verse.verseId, lane: 'treasury' })),
+        );
         log.warn(
-          { chainId, verseId: verse.verseId.toString(), error: errorMessage(error) },
-          'backfill treasury sync failed; queued dirty(treasury) for the worker drain',
+          { chainId, verses: treasuryChunk.length, error: errorMessage(error) },
+          'backfill treasury batch sync failed; queued dirty(treasury) for the worker drain',
         );
       }
-
-      scanned += 1;
-      await pacer.pace(billed);
     }
+
+    scanned += uniqueBatch.length;
 
     // The whole page is committed; the last row in reader order is the safe
     // resumable position. A limit hit stops here, never mid-page.

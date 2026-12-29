@@ -131,15 +131,15 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       fakeVerse({ chainId: CHAIN_A, verseId: 4n, ts: 1_700_000_250n }),
     ]);
     try {
-      // 4 verses × 3 payload statements (verse_metrics upsert + two verse_totals upserts)
-      // = 12 row versions at 12 rows/s. The first slot is immediate; the
-      // remaining 11 slots hold the round open ≈917ms; assert 850 for timer slack.
-      world.deps.writeRate = 12;
+      // 4 verses × 2 payload row versions (verse_metrics upsert + combined verse_totals upsert)
+      // = 8 row versions at 8 rows/s. The first batch of 4 is immediate; the
+      // second batch of 4 waits ≈500ms (proving billing is per row version, not per verse).
+      world.deps.writeRate = 8;
       const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
       const result = await world.run();
       const elapsed = performance.now() - startedAt;
       expect(result).toEqual({ scanned: 4, written: 4 });
-      expect(elapsed).toBeGreaterThanOrEqual(850);
+      expect(elapsed).toBeGreaterThanOrEqual(450);
     } finally {
       await world.pool.end();
     }

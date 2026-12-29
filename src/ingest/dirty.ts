@@ -104,6 +104,26 @@ export async function requeueDirty(
   await dirty.enqueueDirty(chainId, verseId, lane);
 }
 
+/**
+ * Batch form of `requeueDirty`: uses the single-upsert `enqueueOrReviveDirty`
+ * when available, falling back to `invalidateDirty` + per-ref `enqueueDirty`
+ * for test doubles that only implement the two primitives.
+ */
+export async function requeueDirtyBatch(
+  dirty: Pick<DirtyStore, 'enqueueDirty' | 'invalidateDirty' | 'enqueueOrReviveDirty'>,
+  refs: readonly DirtyRef[],
+): Promise<void> {
+  if (refs.length === 0) return;
+  if (dirty.enqueueOrReviveDirty !== undefined) {
+    await dirty.enqueueOrReviveDirty(refs);
+    return;
+  }
+  await dirty.invalidateDirty(refs);
+  for (const ref of refs) {
+    await dirty.enqueueDirty(ref.chainId, ref.verseId, ref.lane);
+  }
+}
+
 type DirtySelectRow = {
   chain_id: number;
   verse_id: string;

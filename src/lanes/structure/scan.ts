@@ -5,7 +5,7 @@ import type { VerseRow } from '../../ingest/graph.ts';
 import { STRUCTURE_BATCH_ROWS, STRUCTURE_LOOKBACK_SECONDS } from './constants.ts';
 import type { ExistingVerseRow, RoundContext, SiblingLegRow, VerseOutcome } from './types.ts';
 import { byVerseId, errorMessage } from './util.ts';
-import { writeVerse } from './write.ts';
+import { writeVersesBatch } from './write.ts';
 
 export async function processVerses(
   ctx: RoundContext,
@@ -73,25 +73,7 @@ export async function processVerses(
     }
   }
 
-  const outcomes: VerseOutcome[] = [];
-  for (const verse of verses) {
-    const verseIdStr = verse.verseId.toString();
-    try {
-      await writeVerse(
-        ctx,
-        chainId,
-        verse,
-        existing.get(verseIdStr),
-        siblings.get(verseIdStr),
-        supplies,
-      );
-      outcomes.push({ verseId: verse.verseId, error: null });
-    } catch (error) {
-      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-      outcomes.push({ verseId: verse.verseId, error: errorMessage(error) });
-    }
-  }
-  return outcomes;
+  return writeVersesBatch(ctx, chainId, verses, existing, siblings, supplies);
 }
 
 export async function scanChain(
