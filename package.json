@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --watch src/worker.ts",
     "test": "vitest run",
+    "test:changed": "vitest run --changed",
     "test:watch": "vitest",
     "coverage": "vitest run --coverage",
     "invariants": "node scripts/check-invariants.ts",
