@@ -129,8 +129,6 @@ export function createHourBucketReader(config: Config): {
   };
 }
 
-export type HourBucketReader = ReturnType<typeof createHourBucketReader>;
-
 /** The last completed hour start already ingested into `verse_volume_hour`. */
 export async function readHourBucketThrough(pool: Pool, chainId: number): Promise<bigint | null> {
   const { rows } = await query<{ through_hour: string }>(

@@ -1,27 +1,7 @@
-export {
-  ADVISORY_LOCK_KEY,
-  HEARTBEAT_MS,
-  LOCK_HEARTBEAT_MS,
-  LOCK_PROBE_TIMEOUT_MS,
-  READINESS_RETRY_MAX_MS,
-  READINESS_RETRY_MS,
-  ROLLUP_LANE_MS,
-  SHUTDOWN_GRACE_MS,
-  STRUCTURE_LANE_MS,
-  TREASURY_LANE_MS,
-  WORKER_BUSY_EXIT_CODE,
-} from './worker/constants.ts';
+export { ADVISORY_LOCK_KEY } from './worker/constants.ts';
 export { startupExitCode, stopWithinGrace, WorkerBusyError } from './worker/lifecycle.ts';
 export { startWorker } from './worker/runtime.ts';
-export { workerFreshness } from './worker/status.ts';
-export type {
-  LaneName,
-  LaneStatus,
-  Worker,
-  WorkerDeps,
-  WorkerFreshness,
-  WorkerStatus,
-} from './worker/types.ts';
+export type { WorkerDeps } from './worker/types.ts';
 
 import { pathToFileURL } from 'node:url';
 

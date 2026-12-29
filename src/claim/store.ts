@@ -1385,15 +1385,6 @@ export async function readSyncStateRecord(
   return mapSyncState(rows[0] as Record<string, unknown>);
 }
 
-export async function readSyncState(
-  db: Queryable,
-  environment: string,
-  chainId: number,
-): Promise<bigint | null> {
-  const record = await readSyncStateRecord(db, environment, chainId);
-  return record === null ? null : record.finalizedBlock;
-}
-
 async function writeSyncStateWith(
   db: Queryable,
   environment: string,
@@ -1433,16 +1424,6 @@ async function writeSyncStateWith(
                    updated_at = now()`,
     [environment, chainId, finalizedBlock.toString(), finalizedBlockHash?.toLowerCase() ?? null],
   );
-}
-
-export async function writeSyncState(
-  pool: Pool,
-  environment: string,
-  chainId: number,
-  finalizedBlock: bigint,
-  finalizedBlockHash: Hex | null = null,
-): Promise<void> {
-  await writeSyncStateWith(pool, environment, chainId, finalizedBlock, finalizedBlockHash);
 }
 
 export async function listFinalizedCheckpoints(

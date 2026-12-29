@@ -410,18 +410,6 @@ async function writePreparedGroup(
   await requeueDirtyBatch(ctx.deps.dirty, dirtyRefs);
 }
 
-export async function writeVerse(
-  ctx: RoundContext,
-  chainId: number,
-  verse: VerseRow,
-  prior: ExistingVerseRow | undefined,
-  siblingRows: readonly SiblingLegRow[] | undefined,
-  supplies: ReadonlyMap<string, bigint>,
-): Promise<void> {
-  const item = prepareVerseWrite(ctx, chainId, verse, prior, siblingRows, supplies);
-  await writePreparedSingle(ctx, chainId, item);
-}
-
 export async function writeVersesBatch(
   ctx: RoundContext,
   chainId: number,
