@@ -136,6 +136,12 @@ const ROLLUP_APR_STATE_COLUMNS: readonly ExpectedColumn[] = [
   ['swept_head', 'bigint', false, ''],
 ];
 
+const HOUR_BUCKET_STATE_COLUMNS: readonly ExpectedColumn[] = [
+  ['chain_id', 'integer', true, ''],
+  ['through_hour', 'bigint', true, ''],
+  ['updated_at', 'timestamp with time zone', true, 'now()'],
+];
+
 const CLAIM_RECORD_COLUMNS = [
   'environment',
   'campaign_id',
@@ -330,6 +336,19 @@ describe('migrations/001_init baseline', () => {
     expect(await columnsOf(pool, 'dirty')).toEqual(DIRTY_COLUMNS);
     expect(await columnsOf(pool, 'service_heartbeat')).toEqual(SERVICE_HEARTBEAT_COLUMNS);
     expect(await columnsOf(pool, 'rollup_apr_state')).toEqual(ROLLUP_APR_STATE_COLUMNS);
+    expect(await columnsOf(pool, 'hour_bucket_state')).toEqual(HOUR_BUCKET_STATE_COLUMNS);
+
+    expect(await primaryKeyOf(pool, 'verse_volume_hour')).toEqual([
+      'PRIMARY KEY (verse_id, chain_id, hour_start)',
+    ]);
+    expect(await primaryKeyOf(pool, 'sync_state')).toEqual(['PRIMARY KEY (chain_id)']);
+    expect(await primaryKeyOf(pool, 'threshold_state')).toEqual([
+      'PRIMARY KEY (chain_id, u_asset)',
+    ]);
+    expect(await primaryKeyOf(pool, 'dirty')).toEqual(['PRIMARY KEY (chain_id, verse_id, lane)']);
+    expect(await primaryKeyOf(pool, 'service_heartbeat')).toEqual(['PRIMARY KEY (id)']);
+    expect(await primaryKeyOf(pool, 'rollup_apr_state')).toEqual(['PRIMARY KEY (chain_id)']);
+    expect(await primaryKeyOf(pool, 'hour_bucket_state')).toEqual(['PRIMARY KEY (chain_id)']);
 
     expect(await columnNamesOf(pool, 'claim_record')).toEqual(CLAIM_RECORD_COLUMNS);
     expect(await columnNamesOf(pool, 'claim_solana_allocation')).toContain('voucher_id');
@@ -372,8 +391,24 @@ describe('migrations/001_init baseline', () => {
 
     expect(await primaryKeyOf(pool, 'claim_snapshot')).toEqual(['PRIMARY KEY (id)']);
     expect(await primaryKeyOf(pool, 'claim_intent')).toEqual(['PRIMARY KEY (id)']);
+    expect(await primaryKeyOf(pool, 'claim_evm_allocation')).toEqual([
+      'PRIMARY KEY (environment, campaign_id, account)',
+    ]);
+    expect(await primaryKeyOf(pool, 'claim_solana_allocation')).toEqual([
+      'PRIMARY KEY (environment, pool_id, solana_pubkey)',
+    ]);
+    expect(await primaryKeyOf(pool, 'claim_chain_lock')).toEqual([
+      'PRIMARY KEY (environment, campaign_id, account)',
+    ]);
+    expect(await primaryKeyOf(pool, 'claim_chain_lease')).toEqual([
+      'PRIMARY KEY (environment, campaign_id, account)',
+    ]);
+    expect(await primaryKeyOf(pool, 'claim_authorization')).toEqual(['PRIMARY KEY (id)']);
     expect(await primaryKeyOf(pool, 'claim_record')).toEqual([
       'PRIMARY KEY (environment, campaign_id, account)',
+    ]);
+    expect(await primaryKeyOf(pool, 'solana_binding')).toEqual([
+      'PRIMARY KEY (environment, pool_id, solana_pubkey)',
     ]);
     expect(await primaryKeyOf(pool, 'voucher_record')).toEqual([
       'PRIMARY KEY (environment, pool_id, voucher_id)',
@@ -384,17 +419,49 @@ describe('migrations/001_init baseline', () => {
     expect(await primaryKeyOf(pool, 'claim_finalized_checkpoint')).toEqual([
       'PRIMARY KEY (environment, chain_id, block_number)',
     ]);
+    expect(await primaryKeyOf(pool, 'claim_reorg_audit')).toEqual(['PRIMARY KEY (id)']);
 
     expect(await indexDefinition(pool, 'verse_metrics_stage_verse')).toContain(
       'WHERE (stage = ANY',
     );
+    expect(await indexDefinition(pool, 'verse_rank_prog')).toContain(
+      '(chain_id, stage, progress_sort DESC, verse_id DESC)',
+    );
+    expect(await indexDefinition(pool, 'verse_rank_created')).toContain(
+      '(chain_id, stage, created_at DESC, verse_id DESC)',
+    );
+    expect(await indexDefinition(pool, 'verse_rank_end')).toContain(
+      '(chain_id, stage, ends_at DESC, verse_id DESC)',
+    );
+    expect(await indexDefinition(pool, 'verse_rank_unlock')).toContain(
+      '(chain_id, stage, unlocks_at DESC, verse_id DESC)',
+    );
+    expect(await indexDefinition(pool, 'verse_totals_market_cap')).toContain(
+      'WHERE (market_cap_uasset IS NOT NULL)',
+    );
     expect(await indexDefinition(pool, 'verse_totals_size')).toContain(
       'WHERE (size_uasset IS NOT NULL)',
+    );
+    expect(await indexDefinition(pool, 'verse_totals_volume')).toContain(
+      'WHERE (volume_uasset_24h IS NOT NULL)',
+    );
+    expect(await indexDefinition(pool, 'verse_totals_holders')).toContain(
+      '(omni_holders DESC, verse_id DESC)',
+    );
+    expect(await indexDefinition(pool, 'verse_totals_apr')).toContain(
+      '(staking_apr DESC, verse_id DESC)',
+    );
+    expect(await indexDefinition(pool, 'verse_totals_treasury')).toContain(
+      'WHERE (treasury_usd IS NOT NULL)',
     );
     expect(await indexDefinition(pool, 'verse_totals_decay_due')).toContain(
       'last_rate_at IS NOT NULL',
     );
+    expect(await indexDefinition(pool, 'verse_volume_hour_ts')).toContain('(hour_start)');
     expect(await indexDefinition(pool, 'dirty_due')).toContain('WHERE (attempts < 5)');
+    expect(await indexDefinition(pool, 'solana_binding_env_evm_idx')).toContain(
+      '(environment, evm_address)',
+    );
     expect(await indexDefinition(pool, 'claim_record_chain_block_idx')).toContain(
       'WHERE (orphaned_at IS NULL)',
     );
@@ -410,6 +477,31 @@ describe('migrations/001_init baseline', () => {
     expect(await indexDefinition(pool, 'claim_intent_voucher_auth_reuse_idx')).toContain(
       "action = 'voucher_authorize'::text",
     );
+
+    const { rows: reloptions } = await pool.query<{
+      relname: string;
+      reloptions: string[] | null;
+    }>(
+      `SELECT relname, reloptions
+       FROM pg_class
+       WHERE relnamespace = 'public'::regnamespace
+         AND relname IN ('verse_metrics', 'verse_totals', 'verse_volume_hour')
+       ORDER BY relname`,
+    );
+    expect(reloptions.map((row) => row.relname)).toEqual([
+      'verse_metrics',
+      'verse_totals',
+      'verse_volume_hour',
+    ]);
+    for (const row of reloptions) {
+      expect(row.reloptions).toEqual(
+        expect.arrayContaining([
+          'autovacuum_vacuum_scale_factor=0.02',
+          'autovacuum_vacuum_threshold=1000',
+          'autovacuum_analyze_scale_factor=0.01',
+        ]),
+      );
+    }
 
     const { rows: triggers } = await pool.query<{ tgname: string }>(
       `SELECT t.tgname

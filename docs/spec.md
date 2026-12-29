@@ -442,9 +442,11 @@ information only and do not flip `ok`.
   sorts by insertion order, not `run_on` (a wall-clock stamp that a backwards
   clock step can reorder). The patch is pinned to the dependency version and
   guarded by `tests/migrations.test.ts`. Before the first shared deployment,
-  the baseline can still be reshaped directly. Once a shared database retains
-  data, migrations become append-only: append a new numbered file instead of
-  deleting, reordering, or rewriting an applied migration.
+  the baseline can still be reshaped directly with its manifest hash updated in
+  the same change. A local database initialized from an earlier baseline must
+  be dropped and recreated. Once a shared database retains data, migrations
+  become append-only: append a new numbered file instead of deleting,
+  reordering, or rewriting an applied migration.
   `migrations/.manifest.json` pins each file's SHA-256; register a new file with
   `pnpm invariants:update`, and changing a recorded file fails `pnpm invariants`.
 - **No hot upgrade.** Stop the worker, run `pnpm migrate` with no lane writing,
