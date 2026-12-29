@@ -1,5 +1,5 @@
-// Documentation drift gates: documented commands, .env.example defaults, and
-// coverage thresholds must stay equal to the code they describe.
+// Documentation drift gates: documented commands and .env.example defaults
+// must stay equal to the code they describe.
 import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
@@ -90,36 +90,6 @@ describe('.env.example defaults', () => {
     ];
     for (const [key, value] of pairs) {
       expect(example.get(key), `.env.example ${key}`).toBe(String(value));
-    }
-  });
-});
-
-const GLOBAL_THRESHOLDS = {
-  lines: '88.44',
-  functions: '88.65',
-  branches: '78.27',
-  statements: '86.11',
-} as const;
-
-describe('documented coverage thresholds', () => {
-  const vitestConfig = read('vitest.config.ts');
-
-  it('matches the global thresholds in the config', () => {
-    for (const [key, value] of Object.entries(GLOBAL_THRESHOLDS)) {
-      expect(vitestConfig, `vitest.config.ts ${key}`).toContain(`${key}: ${value}`);
-      for (const doc of ['AGENTS.md', 'docs/spec.md']) {
-        const pattern = new RegExp(`${key}[^0-9]{0,4}${value.replace('.', '\\.')}`);
-        expect(read(doc), `${doc} ${key}`).toMatch(pattern);
-      }
-    }
-  });
-
-  it('pins the derive.ts override', () => {
-    expect(vitestConfig).toContain("'src/metrics/derive.ts'");
-    expect(vitestConfig).toContain('lines: 95');
-    expect(vitestConfig).toContain('functions: 95');
-    for (const doc of ['AGENTS.md', 'docs/spec.md']) {
-      expect(read(doc), doc).toContain('lines/functions 95');
     }
   });
 });

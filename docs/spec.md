@@ -553,10 +553,8 @@ checkout exists. The frontend vendors the contract fixtures under
 check compares the vendored copies. New migrations are registered with
 `pnpm invariants:update`;
 changing an applied migration's hash fails the gate. `pnpm coverage` runs
-`vitest run --coverage` (v8, text-summary/json-summary/html) and enforces the
-`vitest.config.ts` thresholds: lines 88.44, functions 88.65, branches 78.27,
-statements 86.11, plus lines/functions 95 for `src/metrics/derive.ts`; a result
-below any threshold fails the run. CI (`.github/workflows/ci.yml`) provisions
+`vitest run --coverage` (v8, text-summary/json-summary/html). CI
+(`.github/workflows/ci.yml`) provisions
 Postgres 16, sets `DATABASE_URL_TEST` to a TCP URL, runs `pnpm audit:deps`
 (production advisories vs `docs/security/accepted-advisories.json`), then
 `pnpm verify`, and uploads the coverage report; a `security` job runs gitleaks

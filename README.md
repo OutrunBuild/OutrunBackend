@@ -88,7 +88,7 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm audit:deps` | `node scripts/check-dependency-audit.mjs`                       | Production dependency advisories vs the accepted-advisories registry. |
 | `pnpm test`      | `vitest run`                                                    | Unit and DB tests. |
 | `pnpm test:watch`| `vitest`                                                        | Watch mode. |
-| `pnpm coverage`  | `vitest run --coverage`                                         | Coverage report (v8); thresholds enforced. |
+| `pnpm coverage`  | `vitest run --coverage`                                         | Coverage report (v8). |
 | `pnpm typecheck` | `tsc --noEmit`                                                  | Type check. |
 | `pnpm lint`      | `biome check .`                                                 | Lint and format check. |
 | `pnpm lint:fix`  | `biome check --write .`                                         | Apply lint/format fixes. |

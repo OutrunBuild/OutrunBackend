@@ -53,7 +53,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 类型检查 | `pnpm typecheck`（`tsc --noEmit`） |
 | Lint/格式检查 | `pnpm lint`（`biome check .`） |
 | 应用 lint/格式修复 | `pnpm lint:fix`（`biome check --write .`） |
-| 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`；阈值 lines 88.44 / functions 88.65 / branches 78.27 / statements 86.11，`src/metrics/derive.ts` lines/functions 95；低于阈值即失败） |
+| 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`） |
 | 安装 git hooks | `pnpm hooks`（`lefthook install --force`，尊重 `core.hooksPath`；pre-commit Biome + pre-push verify） |
 | 应用迁移 | `pnpm migrate` |
 | Claim 进程 | `pnpm claim-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
