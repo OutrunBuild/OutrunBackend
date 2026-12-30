@@ -14,7 +14,9 @@ import type { ChainReportState, ReconcileDeps, SupplyPageRow } from './types.ts'
 // together, so a failure rolls the whole page back for the next daily pass
 // instead of leaving supply updated without its recompute. Locking
 // verse_metrics in ascending verse_id order (and ordering the dirty upsert
-// the same way) prevents lock-order deadlocks with concurrent batch writers.
+// the same way) keeps lock order aligned with other ordered batch writers;
+// against unordered writers, a deadlock still relies on queryWithRetry's
+// single 40P01 retry (and aborts the chain pass if it recurs).
 // The upsert mirrors enqueueOrReviveDirty: a fresh invalidation, and
 // attempts reset only at the cap.
 const SUPPLY_BATCH_UPDATE_SQL = `

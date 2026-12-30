@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import pino from 'pino';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { DIRTY_MAX_ATTEMPTS } from '../../src/ingest/dirty.ts';
 import { RECONCILE_STALE_MS } from '../../src/lanes/reconcile.ts';
 import { refreshSupplies } from '../../src/lanes/reconcile/supply.ts';
 import type { ChainReportState, ReconcileDeps } from '../../src/lanes/reconcile/types.ts';
@@ -220,7 +221,7 @@ describe.skipIf(!databaseUrl)('reconcile lane: supply', () => {
         CHAIN_A,
         ['10', '20', '30', '60'],
         ['900', '900', '900', '0'],
-        5,
+        DIRTY_MAX_ATTEMPTS,
       ]);
 
       expect((await storedRow(pool, CHAIN_A, 10n))?.local_supply).toBe('900');
@@ -443,7 +444,12 @@ describe.skipIf(!databaseUrl)('reconcile lane: supply', () => {
     );
 
     expect(batchCalls).toHaveLength(1);
-    expect(batchCalls[0]).toEqual([CHAIN_A, ['20', '30', '100'], ['222', '333', '111'], 5]);
+    expect(batchCalls[0]).toEqual([
+      CHAIN_A,
+      ['20', '30', '100'],
+      ['222', '333', '111'],
+      DIRTY_MAX_ATTEMPTS,
+    ]);
     expect(state.supplyUpdated).toBe(2);
     expect(pacedCounts).toEqual([2]);
     expect((await storedRow(pool, CHAIN_A, 20n))?.local_supply).toBe('222');
