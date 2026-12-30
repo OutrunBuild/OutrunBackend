@@ -13,12 +13,27 @@ const STRUCTURE_WRITE_BATCH_VERSES = 100;
 // update arm refreshes only what this lane owns — stage tracks the lifecycle,
 // the other identity columns keep their first-seen values. progress and
 // local_supply coalesce so a missing read never clobbers the last good value,
-// which also makes replaying a row a no-op (idempotent restart mid tie group).
+// and the WHERE guard compares against those post-COALESCE expressions so an
+// unchanged replay skips the write and RETURNING stays empty.
 // Verse-level identity (raise_asset/flash_genesis/landed_chain_ids) and the
 // verse-level size live in verse_totals and are written by UPSERT_TOTALS_SQL.
 // leverage_debt is the borrowed principal behind the leveraged leg (only the genesis
 // market cap reads it); every write carries it, so a NULL value is unknown and is
 // healed when its queued re-read lands.
+const VERSE_UPSERT_GUARD_SQL = `
+  WHERE verse_metrics.stage IS DISTINCT FROM EXCLUDED.stage
+     OR verse_metrics.genesis_raised IS DISTINCT FROM EXCLUDED.genesis_raised
+     OR verse_metrics.leverage_interest IS DISTINCT FROM EXCLUDED.leverage_interest
+     OR verse_metrics.credit_interest IS DISTINCT FROM EXCLUDED.credit_interest
+     OR verse_metrics.leverage_debt IS DISTINCT FROM EXCLUDED.leverage_debt
+     OR verse_metrics.preorder_raised IS DISTINCT FROM EXCLUDED.preorder_raised
+     OR verse_metrics.local_holders IS DISTINCT FROM EXCLUDED.local_holders
+     OR verse_metrics.local_supply IS DISTINCT FROM COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply)
+     OR verse_metrics.progress_sort IS DISTINCT FROM COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort)
+     OR verse_metrics.ends_at IS DISTINCT FROM EXCLUDED.ends_at
+     OR verse_metrics.unlocks_at IS DISTINCT FROM EXCLUDED.unlocks_at
+  RETURNING verse_id::text AS verse_id`;
+
 const UPSERT_VERSE_SQL = `
   INSERT INTO verse_metrics (
     verse_id, chain_id, stage, created_at,
@@ -40,7 +55,8 @@ const UPSERT_VERSE_SQL = `
     progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
     ends_at = EXCLUDED.ends_at,
     unlocks_at = EXCLUDED.unlocks_at,
-    updated_at = now()`;
+    updated_at = now()
+  ${VERSE_UPSERT_GUARD_SQL}`;
 
 const UPSERT_VERSES_BATCH_SQL = `
   INSERT INTO verse_metrics (
@@ -75,12 +91,36 @@ const UPSERT_VERSES_BATCH_SQL = `
     progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
     ends_at = EXCLUDED.ends_at,
     unlocks_at = EXCLUDED.unlocks_at,
-    updated_at = now()`;
+    updated_at = now()
+  ${VERSE_UPSERT_GUARD_SQL}`;
 
 // Verse-level identity + aggregate size + omni aggregates in one atomic upsert
 // per verse. The landed set is unioned with the stored value so a concurrent
 // chain round cannot drop a chain that just landed. omni_supply keeps the
-// stored sum via COALESCE when no landed chain's supply is readable.
+// stored sum via COALESCE when no landed chain's supply is readable. The WHERE
+// guard compares against the effective post-CASE/union/COALESCE values so an
+// unchanged replay skips the write and RETURNING stays empty.
+const TOTALS_UPSERT_GUARD_SQL = `
+  WHERE verse_totals.raise_asset IS DISTINCT FROM (
+      CASE
+        WHEN verse_totals.raise_asset IS NULL
+          OR verse_totals.raise_asset ~ '^0x[0-9a-fA-F]{40}$'
+        THEN EXCLUDED.raise_asset
+        ELSE verse_totals.raise_asset
+      END
+    )
+     OR verse_totals.landed_chain_ids IS DISTINCT FROM ARRAY(
+      SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
+      ORDER BY u
+    )
+     OR verse_totals.size_uasset IS DISTINCT FROM EXCLUDED.size_uasset
+     OR verse_totals.omni_raised IS DISTINCT FROM EXCLUDED.omni_raised
+     OR verse_totals.omni_holders IS DISTINCT FROM EXCLUDED.omni_holders
+     OR verse_totals.omni_supply IS DISTINCT FROM COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply)
+     OR verse_totals.omni_complete IS DISTINCT FROM EXCLUDED.omni_complete
+     OR verse_totals.omni_as_of IS DISTINCT FROM EXCLUDED.omni_as_of
+  RETURNING verse_id::text AS verse_id`;
+
 const UPSERT_TOTALS_WITH_OMNI_SQL = `
   INSERT INTO verse_totals (
     verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
@@ -105,7 +145,8 @@ const UPSERT_TOTALS_WITH_OMNI_SQL = `
     omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
     omni_complete = EXCLUDED.omni_complete,
     omni_as_of = EXCLUDED.omni_as_of,
-    updated_at = now()`;
+    updated_at = now()
+  ${TOTALS_UPSERT_GUARD_SQL}`;
 
 const UPSERT_TOTALS_BATCH_SQL = `
   INSERT INTO verse_totals (
@@ -139,7 +180,8 @@ const UPSERT_TOTALS_BATCH_SQL = `
     omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
     omni_complete = EXCLUDED.omni_complete,
     omni_as_of = EXCLUDED.omni_as_of,
-    updated_at = now()`;
+    updated_at = now()
+  ${TOTALS_UPSERT_GUARD_SQL}`;
 
 type PreparedVerseWrite = {
   verseId: bigint;
@@ -327,7 +369,7 @@ async function writePreparedSingle(
   chainId: number,
   item: PreparedVerseWrite,
 ): Promise<void> {
-  const verseWrite = await query(ctx.deps.pool, UPSERT_VERSE_SQL, [
+  const verseWrite = await query<{ verse_id: string }>(ctx.deps.pool, UPSERT_VERSE_SQL, [
     item.verseIdStr,
     chainId,
     item.stage,
@@ -345,20 +387,26 @@ async function writePreparedSingle(
   ]);
   await ctx.pacer.pace(verseWrite.rowCount ?? 0, ctx.deps.signal);
 
-  const totalsWrite = await query(ctx.deps.pool, UPSERT_TOTALS_WITH_OMNI_SQL, [
-    item.verseIdStr,
-    item.raiseAsset,
-    item.flashGenesis,
-    item.landedChains,
-    item.verseSize,
-    item.omniHolders,
-    item.omniSupply,
-    item.omniComplete,
-    item.omniAsOf,
-  ]);
+  const totalsWrite = await query<{ verse_id: string }>(
+    ctx.deps.pool,
+    UPSERT_TOTALS_WITH_OMNI_SQL,
+    [
+      item.verseIdStr,
+      item.raiseAsset,
+      item.flashGenesis,
+      item.landedChains,
+      item.verseSize,
+      item.omniHolders,
+      item.omniSupply,
+      item.omniComplete,
+      item.omniAsOf,
+    ],
+  );
   await ctx.pacer.pace(totalsWrite.rowCount ?? 0, ctx.deps.signal);
 
-  await requeueDirty(ctx.deps.dirty, chainId, item.verseId, 'price');
+  if (verseWrite.rows.length > 0 || totalsWrite.rows.length > 0) {
+    await requeueDirty(ctx.deps.dirty, chainId, item.verseId, 'price');
+  }
   if (item.needsTreasuryDirty) {
     await requeueDirty(ctx.deps.dirty, chainId, item.verseId, 'treasury');
   }
@@ -373,7 +421,7 @@ async function writePreparedGroup(
     await writePreparedSingle(ctx, chainId, group[0]!);
     return;
   }
-  const verseWrite = await query(ctx.deps.pool, UPSERT_VERSES_BATCH_SQL, [
+  const verseWrite = await query<{ verse_id: string }>(ctx.deps.pool, UPSERT_VERSES_BATCH_SQL, [
     group.map((item) => item.verseIdStr),
     chainId,
     group.map((item) => item.stage),
@@ -391,7 +439,7 @@ async function writePreparedGroup(
   ]);
   await ctx.pacer.pace(verseWrite.rowCount ?? 0, ctx.deps.signal);
 
-  const totalsWrite = await query(ctx.deps.pool, UPSERT_TOTALS_BATCH_SQL, [
+  const totalsWrite = await query<{ verse_id: string }>(ctx.deps.pool, UPSERT_TOTALS_BATCH_SQL, [
     group.map((item) => item.verseIdStr),
     group.map((item) => item.raiseAsset),
     group.map((item) => item.flashGenesis),
@@ -404,9 +452,15 @@ async function writePreparedGroup(
   ]);
   await ctx.pacer.pace(totalsWrite.rowCount ?? 0, ctx.deps.signal);
 
+  const changed = new Set<string>();
+  for (const row of verseWrite.rows) changed.add(row.verse_id);
+  for (const row of totalsWrite.rows) changed.add(row.verse_id);
+
   const dirtyRefs: DirtyRef[] = [];
   for (const item of group) {
-    dirtyRefs.push({ chainId, verseId: item.verseId, lane: 'price' });
+    if (changed.has(item.verseIdStr)) {
+      dirtyRefs.push({ chainId, verseId: item.verseId, lane: 'price' });
+    }
     if (item.needsTreasuryDirty) {
       dirtyRefs.push({ chainId, verseId: item.verseId, lane: 'treasury' });
     }

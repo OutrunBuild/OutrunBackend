@@ -19,24 +19,24 @@ export async function processVerses(
   const existing = new Map<string, ExistingVerseRow>();
   const siblings = new Map<string, SiblingLegRow[]>();
   for (const chunk of chunked(ids, STRUCTURE_BATCH_ROWS)) {
-    const selfRows = await query<ExistingVerseRow>(
+    const legRows = await query<SiblingLegRow & { stage: string }>(
       pool,
-      `SELECT verse_id, stage, local_supply
-       FROM verse_metrics
-       WHERE chain_id = $1 AND verse_id = ANY($2::numeric[])`,
-      [chainId, chunk],
-    );
-    for (const row of selfRows.rows) existing.set(row.verse_id, row);
-    const legRows = await query<SiblingLegRow>(
-      pool,
-      `SELECT m.verse_id, m.chain_id, COALESCE(t.landed_chain_ids, '{}'::int[]) AS landed_chain_ids,
+      `SELECT m.verse_id, m.chain_id, m.stage,
+              COALESCE(t.landed_chain_ids, '{}'::int[]) AS landed_chain_ids,
               m.genesis_raised, m.leverage_interest, m.local_holders, m.local_supply
        FROM verse_metrics m
        LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
        WHERE m.verse_id = ANY($1::numeric[])`,
       [chunk],
     );
-    for (const row of legRows.rows) {
+    for (const { stage, ...row } of legRows.rows) {
+      if (row.chain_id === chainId) {
+        existing.set(row.verse_id, {
+          verse_id: row.verse_id,
+          stage,
+          local_supply: row.local_supply,
+        });
+      }
       const list = siblings.get(row.verse_id) ?? [];
       list.push(row);
       siblings.set(row.verse_id, list);
