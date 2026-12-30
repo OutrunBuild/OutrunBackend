@@ -55,9 +55,14 @@ export const fundMetaAbi = [
   },
 ] as const;
 
+const MAX_MEMECOIN_CACHE_ENTRIES = 100_000;
+
 /** Build the lane's RPC ports from viem public clients over per-chain HTTP RPC. */
 export function createViemStructurePorts(options: ViemStructurePortsOptions): StructureLanePorts {
   const clients = new Map<number, PublicClient>();
+  // Immutable per (chainId, verseId) once registered on-chain; populated only
+  // after totalSupply succeeds so transient or wrong-address reads never stick.
+  const memecoinCache = new Map<string, Address>();
   for (const { chainId, rpcUrls } of options.chains) {
     clients.set(chainId, createOutrunClient(chainId, rpcUrls));
   }
@@ -72,6 +77,22 @@ export function createViemStructurePorts(options: ViemStructurePortsOptions): St
       throw new Error(`no MemeverseLauncher configured for chain ${chainId}`);
     }
     return address;
+  };
+  const getCachedMemecoin = (cacheKey: string): Address | undefined => {
+    const cached = memecoinCache.get(cacheKey);
+    if (cached === undefined) return undefined;
+    memecoinCache.delete(cacheKey);
+    memecoinCache.set(cacheKey, cached);
+    return cached;
+  };
+  const setCachedMemecoin = (cacheKey: string, memecoin: Address): void => {
+    if (memecoinCache.has(cacheKey)) {
+      memecoinCache.delete(cacheKey);
+    } else if (memecoinCache.size >= MAX_MEMECOIN_CACHE_ENTRIES) {
+      const oldest = memecoinCache.keys().next().value;
+      if (oldest !== undefined) memecoinCache.delete(oldest);
+    }
+    memecoinCache.set(cacheKey, memecoin);
   };
 
   return {
@@ -102,24 +123,53 @@ export function createViemStructurePorts(options: ViemStructurePortsOptions): St
       const out = new Map<string, bigint | null>();
       if (verseIds.length === 0) return out;
       const client = clientFor(chainId);
-      const launcher = launcherFor(chainId);
-      const verses = (await client.multicall({
-        contracts: verseIds.map((verseId) => ({
-          address: launcher,
-          abi: memeverseViewAbi,
-          functionName: 'getMemeverseByVerseId',
-          args: [verseId],
-        })),
-        allowFailure: true,
-      })) as unknown as Array<
-        { status: 'success'; result: { memecoin: Address } } | { status: 'failure'; result: null }
-      >;
-      const resolved: Array<{ verseId: bigint; memecoin: Address }> = [];
-      verses.forEach((entry, index) => {
-        if (entry.status === 'success' && entry.result.memecoin !== ZERO_ADDRESS) {
-          resolved.push({ verseId: verseIds[index]!, memecoin: entry.result.memecoin });
+      const seen = new Set<string>();
+      const resolved: Array<{
+        verseId: bigint;
+        id: string;
+        cacheKey: string;
+        memecoin: Address;
+        fromCache: boolean;
+      }> = [];
+      const uncached: Array<{ verseId: bigint; id: string; cacheKey: string }> = [];
+      for (const verseId of verseIds) {
+        const id = verseId.toString();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const cacheKey = `${chainId}:${id}`;
+        const cached = getCachedMemecoin(cacheKey);
+        if (cached !== undefined) {
+          resolved.push({ verseId, id, cacheKey, memecoin: cached, fromCache: true });
+        } else {
+          uncached.push({ verseId, id, cacheKey });
         }
-      });
+      }
+      if (uncached.length > 0) {
+        const launcher = launcherFor(chainId);
+        const verses = (await client.multicall({
+          contracts: uncached.map((item) => ({
+            address: launcher,
+            abi: memeverseViewAbi,
+            functionName: 'getMemeverseByVerseId',
+            args: [item.verseId],
+          })),
+          allowFailure: true,
+        })) as unknown as Array<
+          { status: 'success'; result: { memecoin: Address } } | { status: 'failure'; result: null }
+        >;
+        verses.forEach((entry, index) => {
+          if (entry.status === 'success' && entry.result.memecoin !== ZERO_ADDRESS) {
+            const item = uncached[index]!;
+            resolved.push({
+              verseId: item.verseId,
+              id: item.id,
+              cacheKey: item.cacheKey,
+              memecoin: entry.result.memecoin,
+              fromCache: false,
+            });
+          }
+        });
+      }
       if (resolved.length === 0) return out;
       const supplies = (await client.multicall({
         contracts: resolved.map((row) => ({
@@ -133,7 +183,12 @@ export function createViemStructurePorts(options: ViemStructurePortsOptions): St
       >;
       resolved.forEach((row, index) => {
         const entry = supplies[index]!;
-        out.set(row.verseId.toString(), entry.status === 'success' ? entry.result : null);
+        if (entry.status === 'success') {
+          if (!row.fromCache) setCachedMemecoin(row.cacheKey, row.memecoin);
+          out.set(row.id, entry.result);
+        } else {
+          out.set(row.id, null);
+        }
       });
       return out;
     },
