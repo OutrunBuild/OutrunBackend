@@ -344,6 +344,186 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       await world.pool.end();
     }
   });
+
+  it('merges structure reads into one SELECT and skips no-change batch writes and dirty(price) enqueue', async () => {
+    const verses = [
+      fakeVerse({ chainId: CHAIN_A, verseId: 70n, ts: 1_700_000_100n, normal: 10n * E18 }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 71n, ts: 1_700_000_100n, normal: 20n * E18 }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 72n, ts: 1_700_000_100n, normal: 30n * E18 }),
+    ];
+    const world = await setupWorld(verses);
+    setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
+    for (const id of ['70', '71', '72']) {
+      world.rpc.memecoinOf.set(id, MEMECOIN_V7);
+    }
+    world.rpc.supplyOf.set(MEMECOIN_V7, 50n * E18);
+
+    try {
+      await pool.query(
+        `INSERT INTO sync_state (chain_id, last_activity_ts, last_activity_verse,
+                                 scanned_through_ts, scanned_through_block, updated_at)
+         VALUES ($1::int, 1700000100, 72, 1700000100, 777, now())`,
+        [CHAIN_A],
+      );
+      expect(await world.run()).toEqual({ scanned: 3, written: 3 });
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query('DELETE FROM dirty');
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 70, 'price', 5, now() + interval '1 hour')`,
+        [CHAIN_A],
+      );
+      await pool.query(
+        `UPDATE verse_totals SET landed_chain_ids = ARRAY[$1::int, $2::int], omni_complete = false
+         WHERE verse_id = '71'`,
+        [CHAIN_B, CHAIN_A],
+      );
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+
+      let legSelects = 0;
+      let verseRowCount = 0;
+      let totalsRowCount = 0;
+      const countingPool = new Proxy(world.pool, {
+        get(target, prop, receiver) {
+          if (prop === 'query') {
+            return async (text: unknown, params?: unknown) => {
+              const sql =
+                typeof text === 'string' ? text : String((text as { text?: string }).text ?? '');
+              const result = await target.query(text as never, params as never);
+              if (/FROM verse_metrics\b/i.test(sql) && /^\s*SELECT\b/i.test(sql)) {
+                legSelects += 1;
+              } else if (/INSERT INTO verse_metrics/i.test(sql)) {
+                verseRowCount += result.rowCount ?? 0;
+              } else if (/INSERT INTO verse_totals/i.test(sql)) {
+                totalsRowCount += result.rowCount ?? 0;
+              }
+              return result;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+      // Unmapped uAsset stays ignored once raise_asset holds a symbol, and null
+      // threshold yields NULL progress_sort; neither triggers a rewrite.
+      verses[2]!.uAsset = UETH;
+      const replay = await runStructureLane({ ...world.deps, pool: countingPool });
+
+      expect(replay).toEqual({ scanned: 3, written: 3 });
+      expect(legSelects).toBe(1);
+      expect(verseRowCount).toBe(0);
+      expect(totalsRowCount).toBe(0);
+
+      const changed = await pool.query<{ vm: string; vt: string }>(
+        `SELECT
+           (SELECT count(*)::text FROM verse_metrics WHERE updated_at > '2025-01-01T00:00:00Z') AS vm,
+           (SELECT count(*)::text FROM verse_totals WHERE updated_at > '2025-01-01T00:00:00Z') AS vt`,
+      );
+      expect(changed.rows[0]).toEqual({ vm: '0', vt: '0' });
+      // Exhausted dirty(price) stays parked when structure wrote no row change.
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '70', lane: 'price', attempts: 5, last_error: null },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('skips no-change single-verse writes and enqueues dirty(price) when either table changes', async () => {
+    const verses = [
+      fakeVerse({ chainId: CHAIN_A, verseId: 80n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ];
+    const world = await setupWorld(verses);
+    setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
+    world.rpc.memecoinOf.set('80', MEMECOIN_V7);
+    world.rpc.supplyOf.set(MEMECOIN_V7, 50n * E18);
+
+    try {
+      await pool.query(
+        `INSERT INTO sync_state (chain_id, last_activity_ts, last_activity_verse,
+                                 scanned_through_ts, scanned_through_block, updated_at)
+         VALUES ($1::int, 1700000100, 80, 1700000100, 777, now())`,
+        [CHAIN_A],
+      );
+      expect(await world.run()).toEqual({ scanned: 1, written: 1 });
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query('DELETE FROM dirty');
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 80, 'price', 5, now() + interval '1 hour')`,
+        [CHAIN_A],
+      );
+
+      // No-change single-verse replay writes nothing and leaves dirty(price) parked.
+      expect(await world.run()).toEqual({ scanned: 1, written: 1 });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '80', lane: 'price', attempts: 5, last_error: null },
+      ]);
+      expect(
+        (
+          await pool.query<{ vm: string; vt: string }>(
+            `SELECT
+               (SELECT count(*)::text FROM verse_metrics WHERE updated_at > '2025-01-01T00:00:00Z') AS vm,
+               (SELECT count(*)::text FROM verse_totals WHERE updated_at > '2025-01-01T00:00:00Z') AS vt`,
+          )
+        ).rows[0],
+      ).toEqual({ vm: '0', vt: '0' });
+
+      // Single-verse verse_totals-only change (raise_asset resolved from address)
+      // enqueues dirty(price) without rewriting verse_metrics.
+      await pool.query('DELETE FROM dirty');
+      await pool.query(`UPDATE verse_totals SET raise_asset = $1 WHERE verse_id = '80'`, [UUSD]);
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+      expect(await world.run()).toEqual({ scanned: 1, written: 1 });
+      expect(
+        (
+          await pool.query<{ vm: string; vt: string }>(
+            `SELECT
+               (SELECT count(*)::text FROM verse_metrics WHERE updated_at > '2025-01-01T00:00:00Z') AS vm,
+               (SELECT count(*)::text FROM verse_totals WHERE updated_at > '2025-01-01T00:00:00Z') AS vt`,
+          )
+        ).rows[0],
+      ).toEqual({ vm: '0', vt: '1' });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '80', lane: 'price', attempts: 0, last_error: null },
+      ]);
+
+      // Mixed batch: 80 unchanged, 81 verse_metrics-only change (ends_at),
+      // 82 verse_totals-only change (raise_asset resolved from address).
+      verses.push(
+        fakeVerse({ chainId: CHAIN_A, verseId: 81n, ts: 1_700_000_100n, normal: 10n * E18 }),
+        fakeVerse({ chainId: CHAIN_A, verseId: 82n, ts: 1_700_000_100n, normal: 10n * E18 }),
+      );
+      await world.run();
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query('DELETE FROM dirty');
+      await pool.query(`UPDATE verse_totals SET raise_asset = $1 WHERE verse_id = '82'`, [UUSD]);
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+      verses[1]!.endTime = (BigInt(verses[1]!.endTime) + 60n).toString();
+
+      expect(await world.run()).toEqual({ scanned: 3, written: 3 });
+      const vmUpdated = await pool.query<{ verse_id: string }>(
+        `SELECT verse_id::text AS verse_id FROM verse_metrics
+         WHERE updated_at > '2025-01-01T00:00:00Z' ORDER BY verse_id`,
+      );
+      const vtUpdated = await pool.query<{ verse_id: string }>(
+        `SELECT verse_id::text AS verse_id FROM verse_totals
+         WHERE updated_at > '2025-01-01T00:00:00Z' ORDER BY verse_id`,
+      );
+      expect(vmUpdated.rows.map((row) => row.verse_id)).toEqual(['81']);
+      expect(vtUpdated.rows.map((row) => row.verse_id)).toEqual(['82']);
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '81', lane: 'price', attempts: 0, last_error: null },
+        { chain_id: CHAIN_A, verse_id: '82', lane: 'price', attempts: 0, last_error: null },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
 });
 
 afterEach(async () => {
