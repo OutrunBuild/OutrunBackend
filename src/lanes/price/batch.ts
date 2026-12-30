@@ -97,12 +97,11 @@ export async function runPriceBatch(
       single === null ? buildBatchUpdate(writes) : buildVerseUpdate(single);
     const metrics = await query(deps.pool, sql, params);
     const verseTotal = totals === null ? null : await query(deps.pool, totals.sql, totals.params);
-    // The shared pacer bills row versions, not verses (the totals row
-    // counts too): every chain row the UPDATE touched plus the verse-level
-    // upsert. The limiter reserves the bill in bounded slices, so a concurrent
-    // lane's small write is not queued behind the whole batch.
+    // Value-guarded writes only count changed rows or inserted totals rows;
+    // the shared pacer bills those row versions in bounded slices so a
+    // concurrent lane's small write is not queued behind the whole batch.
     const billed = (metrics.rowCount ?? 0) + (verseTotal?.rowCount ?? 0);
-    await pacer.pace(billed, deps.signal);
+    if (billed > 0) await pacer.pace(billed, deps.signal);
     written += writes.length;
     for (const write of writes) outcomes.set(write.verseId.toString(), null);
   };

@@ -87,7 +87,8 @@ export function buildVerseUpdate(write: VerseWrite): {
             VALUES ($1::numeric, $2, $3::numeric, now())
             ON CONFLICT (verse_id) DO UPDATE
             SET market_cap_uasset = EXCLUDED.market_cap_uasset,
-                updated_at = now()`,
+                updated_at = now()
+            WHERE verse_totals.market_cap_uasset IS DISTINCT FROM EXCLUDED.market_cap_uasset`,
           params: [write.verseId.toString(), write.raiseAsset, write.marketCap],
         };
   return {
@@ -97,7 +98,9 @@ export function buildVerseUpdate(write: VerseWrite): {
           chain_market_cap_uasset = v.chain_cap,
           updated_at = now()
       FROM (VALUES ${tuples.join(', ')}) AS v(chain_id, local_value, chain_cap)
-      WHERE m.verse_id = $1::numeric AND m.chain_id = v.chain_id`,
+      WHERE m.verse_id = $1::numeric AND m.chain_id = v.chain_id
+        AND (m.local_market_value_uasset IS DISTINCT FROM v.local_value
+             OR m.chain_market_cap_uasset IS DISTINCT FROM v.chain_cap)`,
     params,
     totals,
   };
@@ -139,7 +142,9 @@ export function buildBatchUpdate(writes: readonly VerseWrite[]): {
           chain_market_cap_uasset = v.chain_cap,
           updated_at = now()
       FROM (VALUES ${tuples.join(', ')}) AS v(verse_id, chain_id, local_value, chain_cap)
-      WHERE m.verse_id = v.verse_id AND m.chain_id = v.chain_id`,
+      WHERE m.verse_id = v.verse_id AND m.chain_id = v.chain_id
+        AND (m.local_market_value_uasset IS DISTINCT FROM v.local_value
+             OR m.chain_market_cap_uasset IS DISTINCT FROM v.chain_cap)`,
     params,
     totals:
       totalsTuples.length === 0
@@ -150,7 +155,8 @@ export function buildBatchUpdate(writes: readonly VerseWrite[]): {
               VALUES ${totalsTuples.join(', ')}
               ON CONFLICT (verse_id) DO UPDATE
               SET market_cap_uasset = EXCLUDED.market_cap_uasset,
-                  updated_at = now()`,
+                  updated_at = now()
+              WHERE verse_totals.market_cap_uasset IS DISTINCT FROM EXCLUDED.market_cap_uasset`,
             params: totalsParams,
           },
   };

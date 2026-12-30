@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { loadConfig } from '../src/config.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
@@ -473,7 +473,21 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
 
     expect((await world.post({ chainId: CHAIN_A, verseId: '7' })).status).toBe(200);
     const first = await metricsRow(world.pool, 7n);
+    const priceRowCounts: { metrics: number[]; totals: number[] } = { metrics: [], totals: [] };
+    const originalQuery = world.pool.query.bind(world.pool);
+    vi.spyOn(world.pool, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
+      const result = await originalQuery(text as never, params as never);
+      const sql = String(text);
+      if (sql.includes('UPDATE verse_metrics') && sql.includes('local_market_value_uasset')) {
+        priceRowCounts.metrics.push(result.rowCount ?? 0);
+      }
+      if (sql.includes('INSERT INTO verse_totals') && sql.includes('market_cap_uasset')) {
+        priceRowCounts.totals.push(result.rowCount ?? 0);
+      }
+      return result;
+    }) as typeof world.pool.query);
     expect((await world.post({ chainId: CHAIN_A, verseId: '7' })).status).toBe(200);
+    expect(priceRowCounts).toEqual({ metrics: [0], totals: [0] });
     const second = await metricsRow(world.pool, 7n);
 
     expect(second).toEqual(first);
