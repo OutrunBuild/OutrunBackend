@@ -450,10 +450,6 @@ function topicToAddress(topic: Hex): EvmAddress {
   return `0x${topic.slice(-40)}`.toLowerCase() as EvmAddress;
 }
 
-function topicToBigInt(topic: Hex): bigint {
-  return BigInt(topic);
-}
-
 function isZeroAddress(address: string): boolean {
   return address.toLowerCase() === ZERO_ADDRESS;
 }
@@ -1346,7 +1342,6 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             } else {
               try {
                 const { campaign, paused } = await readChainCampaign(chain);
-                let configMismatch = false;
                 const addresses = await signerAddresses();
                 const issues = await checkCampaignConfig(
                   chain,
@@ -1354,8 +1349,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                   snapshot,
                   addresses.evmAddress,
                 );
-                if (issues.length > 0) configMismatch = true;
-                if (configMismatch) reasonCode = 'CONFIG_MISMATCH';
+                if (issues.length > 0) reasonCode = 'CONFIG_MISMATCH';
                 else if (paused) reasonCode = 'CAMPAIGN_PAUSED';
                 else if (chain.startTime !== 0 && nowSeconds() < campaign.startTime) {
                   reasonCode = 'CAMPAIGN_NOT_STARTED';
@@ -2017,7 +2011,6 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       if (receipt.status !== 'success') {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'transaction reverted');
       }
-      let matched = false;
       let matchedLogIndex: number | null = null;
       for (const chainLog of receipt.logs) {
         if (chainLog.address !== chain.distributor.toLowerCase()) continue;
@@ -2026,7 +2019,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           chainLog.topics[0]?.toLowerCase() !== MERKLE_CLAIMED_TOPIC
         )
           continue;
-        if (topicToBigInt(chainLog.topics[1]!) !== campaignId) continue;
+        if (BigInt(chainLog.topics[1]!) !== campaignId) continue;
         if (topicToAddress(chainLog.topics[2]!) !== chain.credit) continue;
         if (topicToAddress(chainLog.topics[3]!) !== account) continue;
         const [to, amount] = decodeAbiParameters(
@@ -2054,11 +2047,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             'MerkleClaimed log block hash does not match the transaction receipt',
           );
         }
-        matched = true;
         matchedLogIndex = chainLog.logIndex;
         break;
       }
-      if (!matched || matchedLogIndex === null) {
+      if (matchedLogIndex === null) {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'MerkleClaimed event not verified');
       }
       let onChainClaimed: bigint;
@@ -2804,7 +2796,6 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       if (receipt.status !== 'success') {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'transaction reverted');
       }
-      let matched = false;
       let matchedLogIndex: number | null = null;
       for (const chainLog of receipt.logs) {
         if (chainLog.address !== voucherChain.distributor.toLowerCase()) continue;
@@ -2813,7 +2804,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           chainLog.topics[0]?.toLowerCase() !== VOUCHER_CLAIMED_TOPIC
         )
           continue;
-        if (topicToBigInt(chainLog.topics[1]!) !== poolId) continue;
+        if (BigInt(chainLog.topics[1]!) !== poolId) continue;
         if (chainLog.topics[2]?.toLowerCase() !== voucherId) continue;
         if (topicToAddress(chainLog.topics[3]!) !== voucherChain.credit) continue;
         const [logAccount, to, amount] = decodeAbiParameters(
@@ -2842,11 +2833,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             'VoucherClaimed log block hash does not match the transaction receipt',
           );
         }
-        matched = true;
         matchedLogIndex = chainLog.logIndex;
         break;
       }
-      if (!matched || matchedLogIndex === null) {
+      if (matchedLogIndex === null) {
         throw new ClaimError('TX_VERIFICATION_FAILED', 'VoucherClaimed event not verified');
       }
       let used: boolean;
@@ -3200,7 +3190,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             let cursor = fromBlock;
             let processedTo = finalized;
             let chunks = 0;
-            let span = config.logBlockRange ?? 2000n;
+            let span = config.logBlockRange;
             let previousChunkEnd: bigint | null = null;
             let previousChunkHash: Hex | null = null;
             let retry = false;
@@ -3398,7 +3388,6 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               };
               continue;
             }
-            if (error.code === 'CONFIG_MISMATCH') throw error;
           }
           throw error;
         }
@@ -3431,7 +3420,7 @@ function decodeMerkleLog(
   if (logEntry.topics.length !== 4) return null;
   if (logEntry.topics[0]?.toLowerCase() !== MERKLE_CLAIMED_TOPIC) return null;
   if (logEntry.address !== chain.distributor.toLowerCase()) return null;
-  const logCampaign = topicToBigInt(logEntry.topics[1]!);
+  const logCampaign = BigInt(logEntry.topics[1]!);
   if (logCampaign !== campaignId) return null;
   const credit = topicToAddress(logEntry.topics[2]!);
   if (credit !== chain.credit) return null;
@@ -3470,7 +3459,7 @@ function decodeVoucherLog(
   if (logEntry.topics.length !== 4) return null;
   if (logEntry.topics[0]?.toLowerCase() !== VOUCHER_CLAIMED_TOPIC) return null;
   if (logEntry.address !== chain.distributor.toLowerCase()) return null;
-  const logPool = topicToBigInt(logEntry.topics[1]!);
+  const logPool = BigInt(logEntry.topics[1]!);
   if (logPool !== poolId) return null;
   const voucherId = logEntry.topics[2]?.toLowerCase() as Hex;
   if (voucherId === undefined) return null;

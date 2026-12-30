@@ -3,7 +3,6 @@ import type { Pool } from 'pg';
 import { TREASURY_EVENTS_LANE_ID, TREASURY_LANE_ID } from '../../health/records.ts';
 import { queryWithRetry as query } from '../../db.ts';
 import { beatHeartbeat } from '../../ingest/watermark.ts';
-import { errorMessageOf } from '../../redact.ts';
 import type { TreasuryPriceSnapshot, TreasurySymbol } from '../../metrics/treasury-assets.ts';
 
 import { TREASURY_EVENT_EPOCH } from './constants.ts';
@@ -14,10 +13,6 @@ import type {
   TreasuryLaneDeps,
   TreasuryLaneNote,
 } from './types.ts';
-
-export function errorMessage(error: unknown): string {
-  return errorMessageOf(error);
-}
 
 export const EMPTY_NOTE: TreasuryLaneNote = {
   priceHash: null,

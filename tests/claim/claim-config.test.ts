@@ -303,10 +303,8 @@ describe('loadClaimConfig', () => {
 
     const overridden = loadClaimConfig({
       ...baseEnv(),
-      CLAIM_API_HOST: '127.0.0.1',
       CLAIM_API_PORT: '5000',
       CLAIM_CAMPAIGN_ID: '9',
-      CLAIM_POOL_ID: '1',
       CLAIM_SIGNING_ENABLED: 'true',
       CLAIM_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
       CLAIM_SIGNER_VOUCHER_ADDRESS: BASE_DISTRIBUTOR,
@@ -317,7 +315,6 @@ describe('loadClaimConfig', () => {
       CLAIM_RATE_ADDRESS_MAX: '2',
       CLAIM_RATE_SOLANA_MAX: '3',
       CLAIM_ETHEREUM_ENABLED: 'false',
-      CLAIM_BASE_ENABLED: 'true',
       CLAIM_ETHEREUM_RPC: 'http://override-eth',
       CLAIM_BASE_RPC: 'http://override-base',
       CLAIM_START_TIME: '10',
@@ -328,7 +325,6 @@ describe('loadClaimConfig', () => {
       CLAIM_EVM_KMS_KEY_ARN: 'arn:aws:kms:evm',
       CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:aws:kms:voucher',
     });
-    expect(overridden.apiHost).toBe('127.0.0.1');
     expect(overridden.apiPort).toBe(5000);
     expect(overridden.campaignId).toBe(9n);
     expect(overridden.signingEnabled).toBe(true);

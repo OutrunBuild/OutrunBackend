@@ -26,12 +26,6 @@ export type AlertTargets = {
   telegram: { botToken: string; chatId: string } | null;
 };
 
-export type DeliveryPlan = {
-  pingUrl: string | null;
-  webhookUrl: string | null;
-  telegram: { botToken: string; chatId: string } | null;
-};
-
 export function readTargets(env: Env = process.env): AlertTargets {
   const pingUrl = (env.HEALTHCHECK_PING_URL ?? '').trim() || null;
   const webhookUrl = (env.HEALTH_ALERT_WEBHOOK ?? '').trim() || null;
@@ -50,7 +44,7 @@ function failUrl(pingUrl: string): string {
   return url.toString();
 }
 
-function failurePlan(targets: AlertTargets): DeliveryPlan {
+function failurePlan(targets: AlertTargets): AlertTargets {
   return {
     pingUrl: targets.pingUrl === null ? null : failUrl(targets.pingUrl),
     webhookUrl: targets.webhookUrl,
@@ -61,12 +55,8 @@ function failurePlan(targets: AlertTargets): DeliveryPlan {
 export function planDelivery(
   report: Pick<HealthReport, 'ok'>,
   targets: AlertTargets,
-): DeliveryPlan {
+): AlertTargets {
   if (report.ok) return { pingUrl: targets.pingUrl, webhookUrl: null, telegram: null };
-  return failurePlan(targets);
-}
-
-export function planProbeFailure(targets: AlertTargets): DeliveryPlan {
   return failurePlan(targets);
 }
 
@@ -95,7 +85,7 @@ async function expectOk(response: Response, label: string): Promise<void> {
 }
 
 export async function deliver(
-  plan: DeliveryPlan,
+  plan: AlertTargets,
   text: string,
   report: HealthReport | null,
   fetchImpl: typeof fetch = fetch,
@@ -146,7 +136,7 @@ export async function deliver(
   }
 }
 
-function printPlan(plan: DeliveryPlan, text: string): void {
+function printPlan(plan: AlertTargets, text: string): void {
   const configured = (value: unknown): string => (value === null ? 'none' : 'configured');
   console.log(
     [
@@ -179,7 +169,7 @@ async function main(): Promise<void> {
 
   if (report === null) {
     const text = `OutrunBackend health probe FAILED\n${probeError ?? 'unknown error'}`;
-    const plan = planProbeFailure(targets);
+    const plan = planDelivery({ ok: false }, targets);
     if (dryRun) {
       printPlan(plan, text);
       process.exitCode = 1;

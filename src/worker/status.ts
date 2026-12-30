@@ -65,9 +65,6 @@ export function workerFreshness(
   if (specs.length === 0) return { ok: false, reason: 'lanes not started' };
   for (const spec of specs) {
     const lane = lanes[spec.name];
-    if (lane === undefined) {
-      return { ok: false, reason: `${spec.name}: missing lane status` };
-    }
     if (lane.lastError !== null) {
       return { ok: false, reason: `${spec.name}: ${lane.lastError}` };
     }
@@ -91,10 +88,6 @@ export function workerFreshness(
     }
   }
   return { ok: true, reason: null };
-}
-
-export function errorMessage(error: unknown): string {
-  return errorMessageOf(error);
 }
 
 /**
@@ -183,9 +176,6 @@ export async function checkReadiness(runtime: WorkerRuntime): Promise<{
 }> {
   for (const chainId of runtime.deps.config.chains) {
     const endpoint = runtime.deps.config.subgraphUrls[chainId];
-    if (endpoint === undefined) {
-      return { ready: false, chainId, reason: 'no subgraph endpoint configured' };
-    }
     // Deliberately no shutdown signal: start() is not covered by stop(), and
     // a probe cut short by one would turn a shutdown during startup into a
     // failed start.
@@ -209,7 +199,7 @@ export async function persistReadiness(
     // The readiness record is the only write allowed while not ready; if it
     // fails the worker still refuses to write metrics and health shows an
     // unknown indexer state.
-    runtime.log.error({ error: errorMessage(error) }, 'could not record indexer readiness');
+    runtime.log.error({ error: errorMessageOf(error) }, 'could not record indexer readiness');
   }
 }
 
@@ -240,7 +230,7 @@ export async function beatLane(
     });
   } catch (error) {
     runtime.log.error(
-      { lane: spec.name, error: errorMessage(error) },
+      { lane: spec.name, error: errorMessageOf(error) },
       'lane heartbeat write failed',
     );
   }
@@ -261,13 +251,13 @@ export function workerHeartbeatNote(
 export function beat(runtime: WorkerRuntime): void {
   const freshness = workerFreshness(runtime.lanes, runtime.laneSpecs, runtime.processStartedAtMs);
   const laneErrors = Object.fromEntries(
-    runtime.laneSpecs.map((spec) => [spec.name, runtime.lanes[spec.name]?.lastError ?? null]),
+    runtime.laneSpecs.map((spec) => [spec.name, runtime.lanes[spec.name].lastError ?? null]),
   ) as Record<LaneName, string | null>;
   beatHeartbeat(runtime.deps.pool, {
     id: WORKER_HEARTBEAT_ID,
     note: workerHeartbeatNote(freshness, laneErrors),
   }).catch((error: unknown) => {
-    runtime.log.error({ error: errorMessage(error) }, 'heartbeat write failed');
+    runtime.log.error({ error: errorMessageOf(error) }, 'heartbeat write failed');
   });
 }
 
@@ -285,7 +275,7 @@ export function probeLock(runtime: WorkerRuntime, onLockLost: (error: Error) => 
   if (client === null) return;
   client.query('SELECT 1').catch((error: unknown) => {
     if (runtime.lockClient !== client) return; // the loss is already handled
-    onLockLost(error instanceof Error ? error : new Error(errorMessage(error)));
+    onLockLost(error instanceof Error ? error : new Error(errorMessageOf(error)));
   });
 }
 
@@ -297,13 +287,13 @@ export async function releaseLock(runtime: WorkerRuntime): Promise<void> {
     await client.query('SELECT pg_advisory_unlock($1)', [ADVISORY_LOCK_KEY]);
   } catch (error) {
     runtime.log.warn(
-      { error: errorMessage(error) },
+      { error: errorMessageOf(error) },
       'advisory unlock failed; session close releases it',
     );
   }
   try {
     await client.end();
   } catch (error) {
-    runtime.log.warn({ error: errorMessage(error) }, 'advisory lock session close failed');
+    runtime.log.warn({ error: errorMessageOf(error) }, 'advisory lock session close failed');
   }
 }

@@ -58,17 +58,6 @@ type HourPayload = {
 
 type HourData = { verseHourDatas?: HourPayload[] };
 
-async function execute(
-  config: Config,
-  chainId: number,
-  query: string,
-  variables: Record<string, unknown>,
-  signal?: AbortSignal,
-): Promise<HourData> {
-  const data = await executeRaw(config, chainId, query, variables, undefined, signal);
-  return (data ?? {}) as HourData;
-}
-
 /**
  * Every bucket with hourStart >= since, keyset-paged to exhaustion. A full
  * page whose last id does not move the cursor forward is a broken port, not an
@@ -91,7 +80,8 @@ async function fetchHourBuckets(
       first: GRAPH_PAGE_MAX,
     };
     if (until !== undefined) variables.until = until.toString();
-    const data = await execute(config, chainId, document, variables, signal);
+    const data = ((await executeRaw(config, chainId, document, variables, undefined, signal)) ??
+      {}) as HourData;
     const page = data.verseHourDatas ?? [];
     if (page.length === 0) return rows;
     for (const row of page) {

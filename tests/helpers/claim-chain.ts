@@ -205,12 +205,9 @@ export class FakeChainReader implements ChainReader {
       error.code = -32005;
       throw error;
     }
-    const filterTopic = input.topics[0] as unknown;
-    const wanted = Array.isArray(filterTopic)
-      ? (filterTopic as unknown[]).map((value) => String(value).toLowerCase())
-      : filterTopic === null || filterTopic === undefined
-        ? null
-        : [String(filterTopic).toLowerCase()];
+    const filterTopic = input.topics[0];
+    const wanted =
+      filterTopic === null || filterTopic === undefined ? null : [filterTopic.toLowerCase()];
     return this.logs
       .filter(
         (log) =>

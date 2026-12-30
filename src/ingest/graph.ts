@@ -480,13 +480,6 @@ function decodeVerse(payload: GraphVersePayload, chainId: number): VerseRow {
   };
 }
 
-/**
- * One page of one treasury feed. `seq_gt` is exclusive, so a full or a short
- * page takes the same next cursor (the last consumed seq); the next request
- * starts strictly after it. A block indexed after this page has a larger
- * blockNumber, hence a larger seq, so it can never be skipped by a page
- * boundary — no timestamp tie-break or head-second pin is needed.
- */
 async function fetchTreasuryFeedPage(
   config: Config,
   chainId: number,
@@ -586,12 +579,6 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
 
         const last = verses[verses.length - 1]!;
         const lastTs = BigInt(last.lastActivityAt);
-        if (mode === 'tie' && (lastTs !== tieTs || (tieId !== '' && last.id <= tieId))) {
-          throw new GraphError(
-            `subgraph for chain ${chainId} returned a tie page that does not advance the id cursor`,
-            chainId,
-          );
-        }
         if (mode === 'after' && lastTs <= afterTs) {
           throw new GraphError(
             `subgraph for chain ${chainId} returned an activity page that does not advance the timestamp cursor`,

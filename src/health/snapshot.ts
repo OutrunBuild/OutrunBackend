@@ -303,8 +303,3 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     unpricedTreasuryAssetTotal,
   };
 }
-
-/** The CLI's single serialization path; the reconcile block is part of it. */
-export function renderHealthReport(report: HealthReport): string {
-  return JSON.stringify(report);
-}

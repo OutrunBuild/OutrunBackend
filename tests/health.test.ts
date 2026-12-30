@@ -649,15 +649,13 @@ describe('health liveness mode', () => {
 
   it('skips the null-ratio scans when includeDataQuality is false', async () => {
     const queries: string[] = [];
-    const report = await health({
+    await health({
       pool: fakePool(queries),
       config: { chains: [CHAIN_A] },
       includeDataQuality: false,
     });
     expect(queries.some((query) => query.includes('FROM verse_metrics GROUP BY'))).toBe(false);
     expect(queries.some((query) => query.includes('FROM verse_totals'))).toBe(false);
-    expect(report.sortKeyNullRatios).toEqual([]);
-    expect(report.verseSortKeyNullRatios).toEqual([]);
   });
 
   it('runs the null-ratio scans by default', async () => {

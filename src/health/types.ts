@@ -10,7 +10,7 @@ import type { SortKeyColumn, VerseSortKeyColumn } from './snapshot.ts';
 export type HealthDeps = {
   pool: Pool;
   config: Pick<Config, 'chains'>;
-  /** Skip the full-table null-ratio scans; liveness/alerting only. Default true. */
+  /** Run the full-table null-ratio scans; set false for liveness/alerting only. Default true. */
   includeDataQuality?: boolean;
 };
 
@@ -89,7 +89,7 @@ export type LaneHealth = {
   ageSeconds: number | null;
   /** Cadence reported by the lane (fallback: the default one). */
   intervalMs: number;
-  /** Age above 2x the cadence. A missing row is not stale: the lane may not have run yet. */
+  /** Age above 2x the cadence. A missing row is stale only after the worker has started and passed 2x the cadence. */
   stale: boolean;
   /** Last round's error: generic lanes from the note, treasury from its event feed,
    *  reconcile from a partial round. */

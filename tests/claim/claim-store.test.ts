@@ -20,7 +20,6 @@ import { useDbSuite } from '../helpers/db-suite.ts';
 import {
   CLAIM_TABLES,
   FIXTURE_EVM_0,
-  FIXTURE_SOLANA,
   cleanupDir,
   createProductionSnapshotDir,
   rewriteManifestHash,
@@ -537,7 +536,6 @@ describe.skipIf(!databaseUrl)('claim store', () => {
         '0x0000000000000000000000000000000000000099',
       ),
     ).toEqual([]);
-    expect(FIXTURE_SOLANA.length).toBeGreaterThan(0);
   });
 
   it('records signed authorizations and intent responses atomically', async () => {

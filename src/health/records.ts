@@ -2,7 +2,6 @@ import type { Pool } from 'pg';
 
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import type { TreasuryRefreshResult } from '../lanes/treasury.ts';
-import { errorMessageOf } from '../redact.ts';
 
 export const WORKER_HEARTBEAT_ID = 'worker';
 /** Written once when a worker acquires the lock; lets health distinguish "lane
@@ -38,10 +37,6 @@ export type LaneHeartbeatName = (typeof LANE_HEARTBEATS)[number]['lane'];
 /** Shared ops message for a failed governance-event feed (worker status + health). */
 export function treasuryEventFeedError(chains: readonly number[]): string {
   return `treasury event feed failed on chain(s) ${chains.join(', ')}`;
-}
-
-export function errorMessage(error: unknown): string {
-  return errorMessageOf(error);
 }
 
 /** Persist the worker's startup self-check outcome for health to report. */

@@ -17,9 +17,7 @@ import {
   setupWorld,
   marketRow,
   StoredMarket,
-  OLD_UPDATED_AT,
   seedStoredMarket,
-  updatedAtOf,
   seedVerse,
   hour,
   poolUAsset0,
@@ -467,7 +465,6 @@ describe.skipIf(!databaseUrl)('price lane: market cap', () => {
         chain_market_cap_uasset: ((322n * E18) / 10n).toString(),
         market_cap_uasset: expectedCap,
       });
-      expect(await updatedAtOf(pool, 42n, CHAIN_A)).not.toBe(OLD_UPDATED_AT);
     } finally {
       await world.pool.end();
     }

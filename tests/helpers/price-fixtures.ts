@@ -251,19 +251,6 @@ export async function seedStoredMarket(
   );
 }
 
-export async function updatedAtOf(
-  pool: Pool,
-  verseId: bigint,
-  chainId: number,
-): Promise<string | undefined> {
-  const { rows } = await pool.query<{ updated_at: string }>(
-    `SELECT updated_at::text AS updated_at FROM verse_metrics
-     WHERE verse_id = $1::numeric AND chain_id = $2`,
-    [verseId.toString(), chainId],
-  );
-  return rows[0]?.updated_at;
-}
-
 export async function seedVerse(
   pool: Pool,
   p: {

@@ -20,8 +20,8 @@ import { pathToFileURL } from 'node:url';
 
 import { loadConfig } from './config.ts';
 import { createDatabasePool } from './db.ts';
-import { errorMessage } from './health/records.ts';
-import { health, renderHealthReport } from './health/snapshot.ts';
+import { errorMessageOf } from './redact.ts';
+import { health } from './health/snapshot.ts';
 import { logger } from './logger.ts';
 
 export * from './health/parse.ts';
@@ -35,7 +35,7 @@ async function main(): Promise<void> {
   try {
     const live = process.argv.includes('--live');
     const report = await health({ pool, config, includeDataQuality: !live });
-    process.stdout.write(`${renderHealthReport(report)}\n`);
+    process.stdout.write(`${JSON.stringify(report)}\n`);
     // A probe can parse JSON, but cron/supervisors also get a meaningful code:
     // 0 healthy, 2 unhealthy (1 stays reserved for the probe itself failing).
     if (!report.ok) process.exitCode = 2;
@@ -46,7 +46,7 @@ async function main(): Promise<void> {
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error: unknown) => {
-    logger.error({ error: errorMessage(error) }, 'health probe failed');
+    logger.error({ error: errorMessageOf(error) }, 'health probe failed');
     process.exitCode = 1;
   });
 }

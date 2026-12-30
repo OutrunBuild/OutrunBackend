@@ -77,8 +77,6 @@ type UsdSnapshotDeps = {
   nativeUsdFeed: Address | null;
   /** Cache lifetime; defaults to USD_SNAPSHOT_TTL_MS. */
   ttlMs?: number;
-  /** Heartbeat bound; defaults to MAX_PRICE_AGE_SEC. */
-  maxAgeSec?: number;
   /** Epoch milliseconds; overridable for deterministic tests. */
   now?: () => number;
   logger?: Logger;
@@ -132,9 +130,13 @@ export function normalizeFeedAnswer(answer: bigint, decimals: number): bigint | 
  * zero means the round was never written; a timestamp beyond safe-integer
  * range cannot be a real one.
  */
-export function isFreshFeedRound(updatedAt: bigint, nowSec: number, maxAgeSec: number): boolean {
+export function isFreshFeedRound(
+  updatedAt: bigint,
+  nowSec: number,
+  MAX_PRICE_AGE_SEC: number,
+): boolean {
   if (updatedAt <= 0n || updatedAt > BigInt(Number.MAX_SAFE_INTEGER)) return false;
-  return nowSec - Number(updatedAt) <= maxAgeSec;
+  return nowSec - Number(updatedAt) <= MAX_PRICE_AGE_SEC;
 }
 
 /**
@@ -147,7 +149,6 @@ export function isFreshFeedRound(updatedAt: bigint, nowSec: number, maxAgeSec: n
 export function createUsdSnapshotReader(deps: UsdSnapshotDeps): UsdSnapshotReader {
   const log = deps.logger ?? defaultLogger;
   const ttlMs = deps.ttlMs ?? USD_SNAPSHOT_TTL_MS;
-  const maxAgeSec = deps.maxAgeSec ?? MAX_PRICE_AGE_SEC;
   const now = deps.now ?? Date.now;
 
   let snapshot: UsdSnapshot = EMPTY_USD_SNAPSHOT;
@@ -170,7 +171,8 @@ export function createUsdSnapshotReader(deps: UsdSnapshotDeps): UsdSnapshotReade
    *  round has gone stale turns null instead of being served indefinitely. */
   function serve(at: number): UsdSnapshot {
     if (snapshot.priceFamily.native === null || nativeRoundUpdatedAt === null) return snapshot;
-    if (isFreshFeedRound(nativeRoundUpdatedAt, Math.floor(at / 1_000), maxAgeSec)) return snapshot;
+    if (isFreshFeedRound(nativeRoundUpdatedAt, Math.floor(at / 1_000), MAX_PRICE_AGE_SEC))
+      return snapshot;
     log.warn(
       { feed: deps.nativeUsdFeed, roundUpdatedAt: nativeRoundUpdatedAt.toString() },
       'retained native usd price is older than the heartbeat bound; the native family stays unpriced',
@@ -200,7 +202,7 @@ export function createUsdSnapshotReader(deps: UsdSnapshotDeps): UsdSnapshotReade
     });
     const answer = round[1];
     const updatedAt = round[3];
-    if (!isFreshFeedRound(updatedAt, nowSec, maxAgeSec)) {
+    if (!isFreshFeedRound(updatedAt, nowSec, MAX_PRICE_AGE_SEC)) {
       log.warn(
         { feed, answer: answer.toString(), updatedAt: updatedAt.toString() },
         'native usd feed round is stale; the native family stays unpriced',

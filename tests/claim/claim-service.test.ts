@@ -821,12 +821,6 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           }),
         ]),
       );
-      await withMutationGuardsDisabled(pool, async (client) => {
-        await client.query(
-          `UPDATE claim_snapshot SET evm_total_wei = $1 WHERE environment = 'testnet'`,
-          [EVM_TOTAL.toString()],
-        );
-      });
 
       const missingReaderConfig = buildConfig(
         await harness.evmSigner.getAddress(),
@@ -1107,7 +1101,6 @@ describe.skipIf(!databaseUrl)('claim service', () => {
         code: 'ALREADY_CLAIMED',
         details: { chainId: 84532 },
       });
-      harness.chains.base.setClaimed(1n, FIXTURE_EVM_0, 0n);
     });
 
     it('fails closed before startup issues, inside-transaction config checks and signer failures', async () => {
@@ -1525,7 +1518,6 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       await expect(paused.service.bindSolana(distPausedBind.body)).rejects.toMatchObject({
         code: 'VOUCHER_POOL_PAUSED',
       });
-      paused.chains.ethereum.distributorPaused = false;
 
       const timing = await createHarness(pool);
       const voucherChain = timing.config.chains.find((entry) => entry.chainId === 11155111)!;
@@ -2209,7 +2201,6 @@ describe.skipIf(!databaseUrl)('claim service', () => {
           solanaAddress: FIXTURE_SOLANA,
         }),
       );
-      expect(state.binding).not.toBeNull();
       expect(state.voucher?.status).toBe('unclaimed');
       const authorization = await voucherRequestBody(harness, bound.binding.voucherId);
       await expect(harness.service.authorizeVoucher(authorization)).rejects.toMatchObject({
@@ -3103,7 +3094,6 @@ describe.skipIf(!databaseUrl)('claim service', () => {
 
       await pool.query(`TRUNCATE ${CLAIM_TABLES.join(', ')}`);
       const seeded = await createHarness(pool);
-      await seeded.service.seedFixture(FIXTURE_GLOBAL);
       const missingReader = createClaimService({
         config: seeded.config,
         pool,

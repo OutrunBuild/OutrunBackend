@@ -2,7 +2,7 @@ import { queryWithRetry as query } from '../../db.ts';
 
 import { THRESHOLD_BATCH_ROWS } from './constants.ts';
 import type { RoundContext } from './types.ts';
-import { errorMessage } from './util.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 
 const PROGRESS_BATCH_IDS_SQL = `
   SELECT m.verse_id

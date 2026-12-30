@@ -6,7 +6,6 @@ import {
   deliver,
   formatAlertText,
   planDelivery,
-  planProbeFailure,
   readTargets,
 } from '../scripts/health-alert.ts';
 
@@ -128,10 +127,6 @@ describe('planDelivery', () => {
       webhookUrl: null,
       telegram: null,
     });
-  });
-
-  it('treats a probe failure like an unhealthy report', () => {
-    expect(planProbeFailure(targets)).toEqual(planDelivery({ ok: false }, targets));
   });
 });
 

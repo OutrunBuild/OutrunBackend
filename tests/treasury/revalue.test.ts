@@ -392,8 +392,6 @@ describe.skipIf(!databaseUrl)('treasury lane: revaluation', () => {
       async query(text: string, params: unknown[] = []) {
         recorded.push({ text, params });
         if (text.includes('service_heartbeat')) return { rows: [], rowCount: 0 };
-        if (text.includes('SELECT now() AS now'))
-          return { rows: [{ now: new Date() }], rowCount: 1 };
         if (text.includes('to_char(now()')) {
           return { rows: [{ now: new Date().toISOString() }], rowCount: 1 };
         }

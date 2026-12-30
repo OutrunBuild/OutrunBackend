@@ -3,7 +3,8 @@
 import { queryLongWithRetry as queryLongOnce } from '../../db.ts';
 import { recordTreasurySummary } from '../../health/records.ts';
 
-import { EMPTY_NOTE, errorMessage, pricesJson, readLaneNote, whitelistJson } from './notes.ts';
+import { EMPTY_NOTE, pricesJson, readLaneNote, whitelistJson } from './notes.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 import { runRotation } from './rotation.ts';
 import type { TreasuryLaneConfig, TreasuryLaneDeps, TreasuryRefreshResult } from './types.ts';
 import { treasuryBudgetPerSecond, treasuryPriceHash } from './valuation.ts';

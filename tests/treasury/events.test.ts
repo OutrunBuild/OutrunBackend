@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { TREASURY_EVENTS_LANE_ID } from '../../src/health.ts';
 import type { DirtyRef } from '../../src/ingest/dirty.ts';
 import type { TreasuryEventCursors } from '../../src/ingest/graph.ts';
@@ -26,10 +26,6 @@ describe.skipIf(!databaseUrl)('treasury lane: governance events', () => {
   beforeAll(() => {
     pool = getPool();
   });
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it('polls the governance feed from the head, upserts dirty rows and persists per-feed seq cursors', async () => {
     const head = { block: 1_000n, deployment: 'QmTestDeployment' };
     const calls: Array<{ chainId: number; cursors: TreasuryEventCursors }> = [];

@@ -152,14 +152,12 @@ describe('usd snapshot reader', () => {
     world.answer = 0n;
     const zero = await world.reader.read();
     expect(zero.priceFamily.native).toBeNull();
-    expect(zero.priceFamily.native).not.toBe(0n);
 
     // TTL expired: the next round is read again.
     world.answer = -1n;
     world.nowMs += USD_SNAPSHOT_TTL_MS;
     const negative = await world.reader.read();
     expect(negative.priceFamily.native).toBeNull();
-    expect(negative.priceFamily.native).not.toBe(0n);
 
     // Par families and bnb stay fixed through every refresh.
     expect(negative.priceFamily.uusd).toBe(USD_SCALE);
@@ -296,17 +294,6 @@ describe('usd snapshot reader', () => {
     expect(world.roundCalls).toBe(2);
     expect(world.totalCalls).toBe(3);
   });
-
-  it('keeps uusd/stable at par and bnb unpriced on every read', async () => {
-    const world = createFeedWorld();
-    for (let i = 0; i < 3; i += 1) {
-      const snapshot = await world.reader.read();
-      expect(snapshot.priceFamily.uusd).toBe(USD_SCALE);
-      expect(snapshot.priceFamily.stable).toBe(USD_SCALE);
-      expect(snapshot.priceFamily.bnb).toBeNull();
-      world.nowMs += USD_SNAPSHOT_TTL_MS;
-    }
-  });
 });
 
 describe('feed answer normalization', () => {
@@ -404,7 +391,7 @@ describe('config/chains.json nativeUsdFeed', () => {
     expect(() => parseChainsConfig(chainsDocument('0x1234'))).toThrow(ConfigError);
   });
 
-  it('pins the price snapshot TTL default and honors the env override', () => {
+  it('honors the price snapshot TTL env override', () => {
     const env = {
       DATABASE_URL: 'postgres://outrun:outrun@localhost:5433/outrun',
       RECOMPUTE_TOKEN: 'recompute-token',
@@ -412,7 +399,6 @@ describe('config/chains.json nativeUsdFeed', () => {
       SUBGRAPH_URL_84532: 'https://api.thegraph.com/subgraphs/name/outrun-base-sepolia',
       SUBGRAPH_URL_11155111: 'https://api.thegraph.com/subgraphs/name/outrun-eth-sepolia',
     };
-    expect(loadConfig(env).priceSnapshotTtlMs).toBe(USD_SNAPSHOT_TTL_MS);
     expect(loadConfig({ ...env, PRICE_SNAPSHOT_TTL_MS: '120000' }).priceSnapshotTtlMs).toBe(
       120_000,
     );

@@ -103,7 +103,7 @@ export async function runRotation(
     // size, never from what the wrapping pass happened to process: its tail
     // can be a single row. Before two passes there is nothing to measure.
     if (roundComplete && start.previous.previousRoundAt !== null && start.rows > 0) {
-      const passesPerCycle = Math.ceil(start.rows / Math.min(start.roundRows, start.rows));
+      const passesPerCycle = Math.ceil(start.rows / start.roundRows);
       measuredCycleSeconds = Math.max(
         1,
         Math.round(((start.startedAt - start.previous.previousRoundAt) / 1000) * passesPerCycle),

@@ -19,7 +19,6 @@ function encodeInteger(value: bigint): Buffer {
   let hex = value.toString(16);
   if (hex.length % 2 === 1) hex = `0${hex}`;
   let bytes = Buffer.from(hex, 'hex');
-  if (bytes.length === 0) bytes = Buffer.from([0]);
   if ((bytes[0]! & 0x80) !== 0) bytes = Buffer.concat([Buffer.from([0]), bytes]);
   return Buffer.concat([Buffer.from([0x02, bytes.length]), bytes]);
 }
@@ -131,17 +130,6 @@ describe('createSignerFromConfig', () => {
     await expect(
       createSignerFromConfig({ provider: 'local', environment: 'testnet' }),
     ).rejects.toThrow(/CLAIM_SIGNER_PRIVATE_KEY is required/);
-  });
-
-  it('does not reject expected addresses at construction time', async () => {
-    const key = makeKey();
-    const signer = await createSignerFromConfig({
-      provider: 'local',
-      environment: 'testnet',
-      nodeEnv: 'test',
-      localPrivateKey: key.privateKey,
-    });
-    expect(await signer.getAddress()).toBe(key.address);
   });
 
   it('requires a KMS key ARN and injected client and defers KMS address reads', async () => {
@@ -328,10 +316,7 @@ describe('createAwsKmsSigner', () => {
       /kms sign down/,
     );
 
-    const malformed = [
-      new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x03, 0x01, 0x01]),
-      new Uint8Array([0x30, 0x08, 0x02, 0x01, 0x01, 0x03, 0x01, 0x02, 0x00, 0x00]),
-    ];
+    const malformed = [new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x03, 0x01, 0x01])];
     for (const signature of malformed) {
       const signer = createAwsKmsSigner({
         keyArn: 'arn',

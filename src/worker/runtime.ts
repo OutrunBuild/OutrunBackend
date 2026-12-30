@@ -44,6 +44,7 @@ import {
 } from '../metrics/treasury-assets.ts';
 import { createSharedWritePacer } from '../pacing.ts';
 import { createRecomputeServer, RECOMPUTE_PORT } from '../recompute.ts';
+import { errorMessageOf } from '../redact.ts';
 
 import {
   ADVISORY_LOCK_KEY,
@@ -64,7 +65,6 @@ import {
   beatLane,
   checkReadiness,
   emptyLaneStatuses,
-  errorMessage,
   persistReadiness,
   probeLock,
   reconcileOutcome,
@@ -128,7 +128,7 @@ async function drainTreasuryDirty(
           retrySealedWithoutGovernor: true,
         });
       } catch (error) {
-        const reason = errorMessage(error);
+        const reason = errorMessageOf(error);
         await dirty.markDirtyFailed(rows, reason);
         for (const row of rows) attempted.add(dirtyRefKey(row));
         failed += rows.length;
@@ -232,7 +232,7 @@ export function startWorker(deps: WorkerDeps): Worker {
           // the lane failed until its next clean round.
           runtime.log.info({ lane: spec.name }, 'lane round aborted by shutdown');
         } else {
-          lane.lastError = errorMessage(error);
+          lane.lastError = errorMessageOf(error);
           runtime.log.error({ lane: spec.name, error: lane.lastError }, 'lane round failed');
         }
       } finally {
@@ -375,7 +375,7 @@ export function startWorker(deps: WorkerDeps): Worker {
               }
             } catch (error) {
               runtime.log.warn(
-                { chainId, error: errorMessage(error) },
+                { chainId, error: errorMessageOf(error) },
                 'backfill gate evaluation failed',
               );
             }
@@ -445,7 +445,7 @@ export function startWorker(deps: WorkerDeps): Worker {
         await runtime.deps.usdSnapshot.read();
       } catch (error) {
         runtime.log.warn(
-          { error: errorMessage(error) },
+          { error: errorMessageOf(error) },
           'usd snapshot prime failed; lanes start with the previous snapshot',
         );
       }
@@ -487,7 +487,7 @@ export function startWorker(deps: WorkerDeps): Worker {
           scheduleReadinessRetry();
         }
       })().catch((error: unknown) => {
-        runtime.log.error({ error: errorMessage(error) }, 'indexer readiness retry failed');
+        runtime.log.error({ error: errorMessageOf(error) }, 'indexer readiness retry failed');
         if (runtime.started) scheduleReadinessRetry();
       });
     }, delay);
@@ -509,7 +509,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     if (runtime.lockLost) return; // a dying session can emit more than one error
     runtime.lockLost = true;
     runtime.log.error(
-      { error: errorMessage(error) },
+      { error: errorMessageOf(error) },
       'advisory lock session lost; stopping the worker',
     );
     runtime.lockClient = null;
@@ -519,7 +519,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     try {
       runtime.deps.onFatal?.(error);
     } catch (callbackError) {
-      runtime.log.error({ error: errorMessage(callbackError) }, 'onFatal callback failed');
+      runtime.log.error({ error: errorMessageOf(callbackError) }, 'onFatal callback failed');
     }
   }
 
@@ -535,7 +535,7 @@ export function startWorker(deps: WorkerDeps): Worker {
         keepAliveInitialDelayMillis: LOCK_KEEPALIVE_DELAY_MS,
         // Bounds the probe (and the lock/unlock statements) independently of the
         // kernel's retransmit schedule; a slow answer is treated as a lost lock.
-        query_timeout: runtime.deps.lockProbeTimeoutMs ?? LOCK_PROBE_TIMEOUT_MS,
+        query_timeout: LOCK_PROBE_TIMEOUT_MS,
       });
     // The lock session sits idle for the worker's whole life, so the only way
     // it reports a lost connection is an `error` event, which Node treats as an
@@ -576,7 +576,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     // Process-age anchor for health: a lane that never wrote a heartbeat while
     // this process has been up past 2x its cadence is not "not yet run".
     await beatHeartbeat(runtime.deps.pool, { id: WORKER_START_ID }).catch((error: unknown) => {
-      runtime.log.warn({ error: errorMessage(error) }, 'worker start marker write failed');
+      runtime.log.warn({ error: errorMessageOf(error) }, 'worker start marker write failed');
     });
     // Probed from the moment the lock is held, not from the first lane tick:
     // a worker that never becomes ready still must notice losing the lock.
@@ -634,7 +634,7 @@ export function startWorker(deps: WorkerDeps): Worker {
         try {
           await server.close();
         } catch (error) {
-          runtime.log.warn({ error: errorMessage(error) }, 'recompute endpoint close failed');
+          runtime.log.warn({ error: errorMessageOf(error) }, 'recompute endpoint close failed');
         }
         runtime.recomputePort = null;
       }

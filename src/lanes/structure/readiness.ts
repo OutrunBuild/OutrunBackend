@@ -1,7 +1,7 @@
 import { requestSignal } from '../../ingest/graph.ts';
 import { isAbortError } from '../../redact.ts';
 
-import { errorMessage } from './util.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 
 /** Minimal readiness probe: fails when the deployed indexer lacks any field it
  *  reads (lastActivityAt is the walk cursor; totalLeveragedDebt feeds the genesis

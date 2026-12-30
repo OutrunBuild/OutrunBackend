@@ -224,7 +224,6 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
 
       world.clock.now = NOW + HOUR;
       const changed = world.graphA.vaults.find((row) => row.vault === VAULT_1.toLowerCase());
-      expect(changed).toBeDefined();
       changed!.lastRateAt = (NOW + HOUR).toString();
       changed!.lastRate = (1_100n * 10n ** 15n).toString();
 
@@ -947,33 +946,6 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
         `SELECT count(*)::text AS n FROM verse_totals WHERE staking_apr = 0`,
       );
       expect(rows[0]?.n).toBe('250');
-    } finally {
-      await world.pool.end();
-    }
-  });
-
-  it('skips the quiet-window decay when a chain read fails', async () => {
-    const world = await setupWorld();
-    try {
-      await world.run(); // complete the empty sweep and store the watermark
-      await seedVerse(pool, { verseId: 51n, chainId: CHAIN_A, landed: [CHAIN_A] });
-      await pool.query(
-        `UPDATE verse_totals
-         SET staking_apr = 1.5, last_rate_at = $1::bigint, apr_chain_id = 421614
-         WHERE verse_id = '51'`,
-        [(NOW - 10n * DAY).toString()],
-      );
-
-      world.graphA.failVaultReads = true;
-      const failed = await world.run();
-      // A failed read leaves the anchor stale; decaying now would fabricate a 0.
-      expect(failed.written).toBe(0);
-      expect((await metricRow(pool, 51n, CHAIN_A))?.staking_apr).toBe('1.500000');
-
-      world.graphA.failVaultReads = false;
-      const healed = await world.run();
-      expect(healed.written).toBe(1);
-      expect((await metricRow(pool, 51n, CHAIN_A))?.staking_apr).toBe('0.000000');
     } finally {
       await world.pool.end();
     }

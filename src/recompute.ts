@@ -90,10 +90,6 @@ export class RecomputeError extends Error {
   }
 }
 
-function errorMessage(error: unknown): string {
-  return errorMessageOf(error);
-}
-
 /**
  * Cap one request at `timeoutMs`. The lanes have no cancellation signal, so the
  * abandoned run may still finish its idempotent writes in the background; what
@@ -381,7 +377,7 @@ async function handle(
       return;
     }
     log.error(
-      { chainId, verseId: verseId.toString(), durationMs, error: errorMessage(error) },
+      { chainId, verseId: verseId.toString(), durationMs, error: errorMessageOf(error) },
       'recompute failed unexpectedly',
     );
     send(res, 500, { ok: false, error: 'recompute failed' });
@@ -396,7 +392,7 @@ export function createRecomputeServer(deps: RecomputeDeps): RecomputeServer {
   const log = deps.logger ?? defaultLogger;
   const server = createServer((req, res) => {
     handle(deps, req, res).catch((error: unknown) => {
-      log.error({ error: errorMessage(error) }, 'recompute request crashed');
+      log.error({ error: errorMessageOf(error) }, 'recompute request crashed');
       if (!res.headersSent) send(res, 500, { ok: false, error: 'internal error' });
       else res.end();
     });

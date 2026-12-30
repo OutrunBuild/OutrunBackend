@@ -394,7 +394,6 @@ describe.skipIf(!databaseUrl)('independent signer service', () => {
 
   it('rejects a remote signature that does not match the Signer Service identity', async () => {
     const harness = await createHarness(getPool());
-    await insertLock(harness);
     const remote = createRemoteClaimSigner({
       baseUrl: 'http://signer-service.invalid',
       token: API_TOKEN,

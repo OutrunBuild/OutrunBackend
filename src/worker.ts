@@ -12,7 +12,7 @@ import { createRuntime } from './runtime.ts';
 import { SHUTDOWN_GRACE_MS } from './worker/constants.ts';
 import { startupExitCode, startupFailureMessage, stopWithinGrace } from './worker/lifecycle.ts';
 import { startWorker } from './worker/runtime.ts';
-import { errorMessage } from './worker/status.ts';
+import { errorMessageOf } from './redact.ts';
 
 async function main(): Promise<void> {
   const runtime = createRuntime();
@@ -21,7 +21,7 @@ async function main(): Promise<void> {
     closePool: true,
     onFatal: (error) => {
       defaultLogger.error(
-        { error: errorMessage(error) },
+        { error: errorMessageOf(error) },
         'exiting at once: nothing may write without the advisory lock; ' +
           'the process supervisor restarts the worker',
       );
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
         process.exit(stopped ? code : 1);
       },
       (error: unknown) => {
-        defaultLogger.error({ error: errorMessage(error) }, 'worker stop failed');
+        defaultLogger.error({ error: errorMessageOf(error) }, 'worker stop failed');
         process.exit(1);
       },
     );
@@ -79,7 +79,7 @@ async function main(): Promise<void> {
     const state = await worker.start();
     defaultLogger.info(state, 'worker started');
   } catch (error) {
-    defaultLogger.error({ error: errorMessage(error) }, startupFailureMessage(error));
+    defaultLogger.error({ error: errorMessageOf(error) }, startupFailureMessage(error));
     await worker.stop();
     // The deployment contract: a duplicate instance (WorkerBusyError) exits 78
     // so deploy/entrypoint.ts maps it to 0 and restart: on-failure does not loop.
@@ -92,7 +92,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
   // startup failure is only an unhandled rejection — no structured log, and
   // exit code 0 under --unhandled-rejections=warn.
   main().catch((error: unknown) => {
-    defaultLogger.error({ error: errorMessage(error) }, startupFailureMessage(error));
+    defaultLogger.error({ error: errorMessageOf(error) }, startupFailureMessage(error));
     process.exitCode = startupExitCode(error);
   });
 }

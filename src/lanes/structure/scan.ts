@@ -4,7 +4,8 @@ import type { VerseRow } from '../../ingest/graph.ts';
 
 import { STRUCTURE_BATCH_ROWS, STRUCTURE_LOOKBACK_SECONDS } from './constants.ts';
 import type { ExistingVerseRow, RoundContext, SiblingLegRow, VerseOutcome } from './types.ts';
-import { byVerseId, errorMessage } from './util.ts';
+import { byVerseId } from './util.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 import { writeVersesBatch } from './write.ts';
 
 export async function processVerses(

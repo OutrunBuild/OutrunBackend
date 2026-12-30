@@ -1,7 +1,8 @@
 import type { Logger } from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 
-import { createClaimServer, RateLimiter } from '../../src/claim/server.ts';
+import { createClaimServer } from '../../src/claim/server.ts';
+import { RateLimiter } from '../../src/claim/rate-limit.ts';
 import { ClaimError } from '../../src/claim/errors.ts';
 import type { ClaimConfig } from '../../src/claim/config.ts';
 import type { ClaimService, VerifiedRateLimitSubject } from '../../src/claim/service.ts';
@@ -773,7 +774,7 @@ describe('claim HTTP rate limiting', () => {
 });
 
 describe('claim HTTP lifecycle and logging', () => {
-  it('waits for in-flight handlers on close and truncates logged paths', async () => {
+  it('waits for in-flight handlers on close', async () => {
     const gate = deferred<{ account: string; eligible: boolean }>();
     const started = deferred<void>();
     const fake = fakeService({
@@ -802,10 +803,6 @@ describe('claim HTTP lifecycle and logging', () => {
     expect(response.status).toBe(200);
     await closing;
     expect(closeResolved).toBe(true);
-
-    const longPath = `/v1/airdrop/accounts/${'a'.repeat(300)}`;
-    await fetch(`${baseUrl}${longPath}`, { headers: authHeaders() }).catch(() => {});
-    expect(server.address()).toBeNull();
   });
 
   it('truncates logged paths for both success and error requests', async () => {

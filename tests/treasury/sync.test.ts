@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 
 import { ConfigError, parseChainsConfig } from '../../src/config.ts';
 import { readDatabaseNowPrecise } from '../../src/db.ts';
@@ -37,10 +37,6 @@ describe.skipIf(!databaseUrl)('treasury lane: balance sync', () => {
   beforeAll(() => {
     pool = getPool();
   });
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it('issues exactly one multicall for the target verse and reads only that chain subset', async () => {
     const priceTable: TreasuryPriceSnapshot = {
       [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },

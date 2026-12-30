@@ -256,8 +256,6 @@ describe.skipIf(!databaseUrl)('price lane: batch writes', () => {
       const originalQuery = world.pool.query.bind(world.pool);
       let batchAttempts = 0;
       vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
-        // The batched UPDATE carries 4 params per row version; a per-verse
-        // retry carries 4.
         if (String(text).includes('UPDATE verse_metrics') && (params?.length ?? 0) > 10) {
           batchAttempts += 1;
           return Promise.reject(

@@ -110,7 +110,7 @@ function ethCallHandler(contracts: Record<string, unknown>): Handler {
     const selector = call.data.slice(0, 10);
     const fn = SELECTORS.get(selector) ?? 'unknown';
     const key = `${call.to.toLowerCase()}:${fn}`;
-    const value = contracts[key] ?? contracts[fn];
+    const value = contracts[key];
     if (value === undefined) return errorResponse(1, -32000, `no value for ${key}`);
     const abi =
       fn === 'symbol' || fn === 'decimals' || fn === 'mintCap' ? CREDIT_ABI : DISTRIBUTOR_ABI;
@@ -129,7 +129,6 @@ function callKey(to: EvmAddress, fn: string): string {
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  vi.restoreAllMocks();
 });
 
 describe('createViemChainReader reads', () => {
@@ -232,7 +231,7 @@ describe('createViemChainReader reads', () => {
     installFetch((request) => {
       if (request.method === 'eth_getCode') {
         const address = (request.params[0] as string).toLowerCase();
-        return jsonResponse(1, address === DISTRIBUTOR_A1 ? '0x6001' : '0x');
+        return jsonResponse(1, address === ETH_DISTRIBUTOR ? '0x6001' : '0x');
       }
       if (request.method === 'eth_blockNumber') return jsonResponse(1, '0x64');
       return errorResponse(1, -32601, 'unexpected');
@@ -244,8 +243,6 @@ describe('createViemChainReader reads', () => {
     expect(await chain.hasCode(BASE_CREDIT)).toBe(false);
   });
 });
-
-const DISTRIBUTOR_A1 = ETH_DISTRIBUTOR;
 
 describe('createViemChainReader finalized head and receipts', () => {
   it('uses the chain finalized head and can only lower it with extra confirmations', async () => {
@@ -290,20 +287,19 @@ describe('createViemChainReader finalized head and receipts', () => {
 
   it('maps receipts, returns null when missing and propagates RPC failures', async () => {
     const txHash = `0x${'aa'.repeat(32)}` as Hex;
-    const logAddress = ETH_DISTRIBUTOR.toUpperCase().replace('0X', '0x');
     const receipt = {
       transactionHash: txHash,
       transactionIndex: '0x0',
       blockHash: `0x${'11'.repeat(32)}`,
       blockNumber: '0x5a',
       from: BASE_CREDIT,
-      to: logAddress,
+      to: ETH_DISTRIBUTOR,
       cumulativeGasUsed: '0x5208',
       gasUsed: '0x5208',
       contractAddress: null,
       logs: [
         {
-          address: logAddress,
+          address: ETH_DISTRIBUTOR,
           topics: [`0x${'ab'.repeat(32)}`],
           data: `0x${'cd'.repeat(4)}`,
           blockNumber: '0x5a',
@@ -364,7 +360,7 @@ describe('createViemChainReader finalized head and receipts', () => {
       if (request.method !== 'eth_getLogs') return errorResponse(1, -32601, 'unexpected');
       return jsonResponse(1, [
         {
-          address: ETH_DISTRIBUTOR.toUpperCase().replace('0X', '0x'),
+          address: ETH_DISTRIBUTOR,
           topics: [`0x${'AB'.repeat(32)}`],
           data: `0x${'CD'.repeat(2)}`,
           blockNumber: '0x5b',

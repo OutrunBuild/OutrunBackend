@@ -62,8 +62,6 @@ export type WorkerDeps = {
   heartbeatMs?: number;
   /** Interval between lock-session probes; defaults to LOCK_HEARTBEAT_MS. */
   lockHeartbeatMs?: number;
-  /** Client-side deadline for one lock-session statement; defaults to LOCK_PROBE_TIMEOUT_MS. */
-  lockProbeTimeoutMs?: number;
   /** First readiness-retry delay; doubles to READINESS_RETRY_MAX_MS. */
   readinessRetryMs?: number;
   /**

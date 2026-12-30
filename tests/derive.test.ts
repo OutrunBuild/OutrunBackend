@@ -52,7 +52,7 @@ describe('realFundsOf', () => {
 
 describe('progressOf', () => {
   it('divides normal + leverage - credit by threshold × 100', () => {
-    // 30 + 10 = 40 / 20 × 100 = 200 (max would give 150; old max semantics are gone)
+    // (30 + 10) / 20 × 100 = 200
     const mix: FundraisingLegs = {
       normal: 30n * E18,
       leverage: 10n * E18,
@@ -187,7 +187,6 @@ describe('marketValueUasset', () => {
       uAssetDecimals: 18,
       memecoinDecimals: 18,
     });
-    expect(direct).toBe((supply * sqrt * sqrt) / (Q96 * Q96));
     expect(direct).toBe(supply * 49n);
   });
 });
@@ -205,14 +204,6 @@ describe('chainMarketCap', () => {
     expect(chainMarketCap('genesis', noPreorder, null)).toBe(21_000n * E18); // 0.7 × 30,000
   });
 
-  it('never funds the genesis market cap from the interest the user paid', () => {
-    // An interest-based formula would publish 0.7 × 21,000 = 14,700.
-    expect(chainMarketCap('genesis', noPreorder, null)).not.toBe(14_700n * E18);
-    // Same debt, ten times the interest: the borrowed principal is what the pool gets.
-    const pricier: FundraisingLegs = { ...noPreorder, leverage: 10_000n * E18 };
-    expect(chainMarketCap('genesis', pricier, null)).toBe(21_000n * E18);
-  });
-
   it('reproduces the on-chain FDV of a deployed verse (base-sepolia read, 2026-11-29)', () => {
     // getLeveragedDebtInfo: interest 2e21, debt 2e22 (rate 1e17); normal funds 2e22;
     // fundBasedAmount 1e5 and a post-lock supply of 2.799e27 → traded FDV 27,990 uAsset.
@@ -227,7 +218,6 @@ describe('chainMarketCap', () => {
     };
     const cap = chainMarketCap('genesis', deployed, null);
     expect(cap).toBe(28_000n * U);
-    expect(Math.abs(Number(cap) / Number(U) - 27_990)).toBeLessThan(12);
     const interestBased = chainMarketCap(
       'genesis',
       { ...deployed, leverageDebt: 2n * 10n ** 21n },

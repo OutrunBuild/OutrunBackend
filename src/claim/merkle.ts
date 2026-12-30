@@ -92,7 +92,7 @@ export function decimalUsdToWei(value: unknown): bigint {
   if (!/^\d+(\.\d+)?$/.test(text)) throw new Error('amountUsd must be a non-negative decimal');
   const [whole, fraction = ''] = text.split('.');
   if (fraction.length > 18) throw new Error('amountUsd has more than 18 decimals');
-  const fractional = BigInt((fraction + '0'.repeat(18)).slice(0, 18) || '0');
+  const fractional = BigInt((fraction + '0'.repeat(18)).slice(0, 18));
   return BigInt(whole!) * 10n ** 18n + fractional;
 }
 

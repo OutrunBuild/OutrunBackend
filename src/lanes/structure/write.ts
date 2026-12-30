@@ -5,7 +5,7 @@ import type { VerseRow } from '../../ingest/graph.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../../metrics/derive.ts';
 
 import type { ExistingVerseRow, RoundContext, SiblingLegRow, VerseOutcome } from './types.ts';
-import { errorMessage } from './util.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 
 const STRUCTURE_WRITE_BATCH_VERSES = 100;
 

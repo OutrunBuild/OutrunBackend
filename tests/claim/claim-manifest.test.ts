@@ -156,7 +156,7 @@ describe('loadValidatedSnapshot', () => {
     ] as const) {
       const dir = copyFixture();
       mutateManifest(dir, (m) => (m[field] = value));
-      expectSnapshotError(dir, new RegExp(field === 'evmLeafCount' ? 'evmLeafCount' : field));
+      expectSnapshotError(dir, new RegExp(field));
     }
 
     const extraShard = copyFixture();

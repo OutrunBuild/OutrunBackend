@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { health, TREASURY_LANE_ID } from '../../src/health.ts';
 import { USD_SCALE, type TreasuryFeedPrices } from '../../src/metrics/treasury-assets.ts';
 import {
@@ -35,10 +35,6 @@ describe.skipIf(!databaseUrl)('treasury lane: rotation', () => {
   beforeAll(() => {
     pool = getPool();
   });
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it('doubles the effective interval when a pass runs longer than its window', async () => {
     const priceTable: Record<number, TreasuryFeedPrices> = {
       [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null },

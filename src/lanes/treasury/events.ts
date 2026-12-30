@@ -3,7 +3,8 @@
 import type { DirtyRef } from '../../ingest/dirty.ts';
 import { emptyTreasuryEventCursors } from '../../ingest/graph.ts';
 
-import { errorMessage, readEventCursor, writeEventCursor } from './notes.ts';
+import { readEventCursor, writeEventCursor } from './notes.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 import type {
   TreasuryEventCursor,
   TreasuryEventPollResult,

@@ -23,7 +23,7 @@ import type {
   StructureLaneDeps,
   StructureLaneResult,
 } from './types.ts';
-import { errorMessage } from './util.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 
 // ---------------------------------------------------------------------------
 // Lane

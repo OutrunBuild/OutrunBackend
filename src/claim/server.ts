@@ -10,7 +10,6 @@ import {
   createUpstashRedisRateLimitStore,
   MemoryRateLimitStore,
   RateLimitBackendError,
-  RateLimiter,
   type RateLimitDecision,
   type RateLimitEntry,
   type RateLimitStore,
@@ -18,16 +17,6 @@ import {
 import { normalizeRequestId, runWithRequestId } from './request-context.ts';
 import { errorMessageOf } from '../redact.ts';
 import type { ClaimService, VerifiedRateLimitSubject } from './service.ts';
-
-export {
-  createUpstashRedisRateLimitStore,
-  MemoryRateLimitStore,
-  RateLimitBackendError,
-  RateLimiter,
-  type RateLimitDecision,
-  type RateLimitEntry,
-  type RateLimitStore,
-};
 
 const MAX_BODY_BYTES = 64 * 1024;
 const BASE_PATH = '/v1/airdrop';
@@ -46,9 +35,7 @@ export interface ClaimServer {
   start(port?: number, host?: string): Promise<number>;
   close(): Promise<void>;
   forceClose(): void;
-  waitForIdle(): Promise<void>;
   address(): { address: string; port: number } | null;
-  handler(req: IncomingMessage, res: ServerResponse): Promise<void>;
 }
 
 function tokenMatches(header: string | string[] | undefined, expected: string): boolean {
@@ -191,9 +178,7 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
     if (solanaAddress) accountCache.delete(`solana:${solanaAddress}`);
   };
 
-  const consumeGlobal = async (
-    isWriteRoute: boolean,
-  ): Promise<'allowed' | 'global_limited' | 'store_unavailable'> => {
+  const consumeGlobal = async (isWriteRoute: boolean): Promise<'allowed' | 'store_unavailable'> => {
     let global: RateLimitDecision;
     const globalKey = isWriteRoute ? 'global:write' : 'global:read';
     try {
@@ -610,7 +595,6 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
   };
 
   return {
-    handler,
     async start(port = config.apiPort, host = config.apiHost) {
       if (server.listening) {
         const current = server.address();
@@ -650,7 +634,6 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
       await closed;
     },
     forceClose,
-    waitForIdle,
     address() {
       const address = server.address();
       if (address === null || typeof address === 'string') return null;

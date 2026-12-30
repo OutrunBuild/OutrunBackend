@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,10 +125,7 @@ function generateMtlsMaterial(): {
     '-subj',
     '/CN=127.0.0.1',
   ]);
-  execFileSync('node', [
-    '-e',
-    `require('node:fs').writeFileSync(${JSON.stringify(ext)}, 'subjectAltName=IP:127.0.0.1,DNS:localhost\\n')`,
-  ]);
+  writeFileSync(ext, 'subjectAltName=IP:127.0.0.1,DNS:localhost\n');
   execFileSync('openssl', [
     'x509',
     '-req',

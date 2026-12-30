@@ -5,7 +5,8 @@ import type { VerseRow } from '../../ingest/graph.ts';
 import { DIRTY_BATCH_ROWS } from './constants.ts';
 import { processVerses } from './scan.ts';
 import type { RoundContext } from './types.ts';
-import { byVerseId, errorMessage } from './util.ts';
+import { byVerseId } from './util.ts';
+import { errorMessageOf as errorMessage } from '../../redact.ts';
 
 /**
  * dirty(structure) drain: take batches until the queue drains or the round's

@@ -8,7 +8,6 @@ import { acquireChainLease, activateSnapshot } from '../../src/claim/store.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
 import {
   CLAIM_TABLES,
-  ETHER,
   FIXTURE_EVM_0,
   FIXTURE_SOLANA,
   NOW,
@@ -377,7 +376,6 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
       'SELECT count(*)::text AS count FROM claim_authorization',
     );
     expect(authorizations.rows[0]?.count).toBe('1');
-    expect(ETHER).toBe(10n ** 18n);
   });
 
   it('atomically rejects a competing chain lease without overwriting the active lease', async () => {

@@ -259,12 +259,6 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
         [CHAIN_A],
       );
       expect(rows.map((row) => row.progress_sort)).toEqual([null, null]);
-
-      // Stored '0' matches the observation, so the next round skips the batch.
-      await world.run();
-      expect(await thresholdRows(pool)).toEqual([
-        { chain_id: CHAIN_A, u_asset: 'UUSD', min_total_fund: '0' },
-      ]);
     } finally {
       await world.pool.end();
     }

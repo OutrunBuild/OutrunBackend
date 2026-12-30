@@ -24,7 +24,7 @@ export const RANK_SQL = `SELECT t.verse_id::text, t.market_cap_uasset::text
 export function quantiles(values) {
   if (values.length === 0) return { p50: 0, p95: 0, p99: 0 };
   const sorted = [...values].sort((a, b) => a - b);
-  const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] ?? 0;
+  const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
   return {
     p50: Number(at(0.5).toFixed(2)),
     p95: Number(at(0.95).toFixed(2)),

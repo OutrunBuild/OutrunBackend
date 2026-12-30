@@ -92,7 +92,7 @@ export async function buildSigner(
       return createRemoteClaimSigner({
         baseUrl: config.signerServiceUrl,
         token: config.signerServiceToken,
-        kind: kind === 'evm' ? 'evm' : 'voucher',
+        kind,
         timeoutMs: config.signerServiceTimeoutMs ?? 3_000,
         tls: config.signerServiceTls,
       });

@@ -93,10 +93,6 @@ type BackfillResult = { chains: ChainBackfillResult[] };
 
 type BackfillArgs = { chain?: number; limit?: number; rate?: number };
 
-function errorMessage(error: unknown): string {
-  return errorMessageOf(error);
-}
-
 function byVerseId(a: VerseRow, b: VerseRow): number {
   return a.verseId < b.verseId ? -1 : a.verseId > b.verseId ? 1 : 0;
 }
@@ -142,7 +138,6 @@ async function writeBackfillCursor(
   pool: Pool,
   chainId: number,
   lastActivityTs: bigint,
-  verseId: bigint,
   afterId: string,
 ): Promise<void> {
   // The insert arm seeds a row only where none exists (live bookmark zero, as
@@ -160,7 +155,6 @@ async function writeBackfillCursor(
       chainId,
       JSON.stringify({
         lastActivityTs: lastActivityTs.toString(),
-        verseId: verseId.toString(),
         lastId: afterId,
         idOrdered: true,
         finished: false,
@@ -379,7 +373,7 @@ async function sampleUAssetDecimals(
     return true;
   } catch (error) {
     log.warn(
-      { chainId, error: errorMessage(error) },
+      { chainId, error: errorMessageOf(error) },
       'uAsset decimals() sample failed; the 18-decimal assumption is not verified this run',
     );
     return true;
@@ -409,7 +403,7 @@ async function readSupplies(
     // the structure lane/reconcile fills it later (the rotation queues a row
     // without a supply whatever its stage).
     log.warn(
-      { chainId, error: errorMessage(error) },
+      { chainId, error: errorMessageOf(error) },
       'backfill totalSupply read failed; local_supply stays null for these rows',
     );
   }
@@ -444,7 +438,7 @@ async function backfillChain(
     }
   } catch (error) {
     log.warn(
-      { chainId, error: errorMessage(error) },
+      { chainId, error: errorMessageOf(error) },
       'backfill threshold read failed; progress_sort stays null this run',
     );
   }
@@ -475,7 +469,6 @@ async function backfillChain(
     // Capture the snapshot version BEFORE the page read: a live lane writing
     // while the page is in flight stamps a strictly newer updated_at.
     const version = await readDatabaseNowPrecise(deps.pool);
-    const versionString = version;
     const next = await iterator.next();
     if (next.done === true) {
       walkFinished = true;
@@ -539,10 +532,7 @@ async function backfillChain(
       };
     });
 
-    for (const rawChunk of chunked(prepared, BACKFILL_WRITE_BATCH_ROWS)) {
-      const chunk = [...rawChunk].sort((a, b) =>
-        a.verse.verseId < b.verse.verseId ? -1 : a.verse.verseId > b.verse.verseId ? 1 : 0,
-      );
+    for (const chunk of chunked(prepared, BACKFILL_WRITE_BATCH_ROWS)) {
       try {
         if (chunk.length === 1) {
           const item = chunk[0]!;
@@ -559,7 +549,7 @@ async function backfillChain(
             item.progress,
             item.verse.endTime.toString(),
             item.verse.unlockTime.toString(),
-            versionString,
+            version,
             item.verse.leveragedDebt.toString(),
             item.verse.creditInterest.toString(),
           ]);
@@ -571,7 +561,7 @@ async function backfillChain(
             item.verseIdStr,
             item.raiseAsset,
             item.verse.flashGenesis,
-            versionString,
+            version,
             decimalsAssumptionOk,
           ]);
           await pacer.pace(totals.rowCount ?? 0);
@@ -589,7 +579,7 @@ async function backfillChain(
             chunk.map((item) => item.verse.participantCount),
             chunk.map((item) => item.supply),
             chunk.map((item) => item.progress),
-            versionString,
+            version,
             chunk.map((item) => item.verse.endTime.toString()),
             chunk.map((item) => item.verse.unlockTime.toString()),
           ]);
@@ -601,14 +591,14 @@ async function backfillChain(
             chunk.map((item) => item.verseIdStr),
             chunk.map((item) => item.raiseAsset),
             chunk.map((item) => item.verse.flashGenesis),
-            versionString,
+            version,
             decimalsAssumptionOk,
           ]);
           await pacer.pace(totals.rowCount ?? 0);
         }
       } catch (error) {
         log.error(
-          { chainId, verses: chunk.length, error: errorMessage(error) },
+          { chainId, verses: chunk.length, error: errorMessageOf(error) },
           'backfill row write failed; aborting at the last committed checkpoint',
         );
         throw error;
@@ -661,7 +651,7 @@ async function backfillChain(
           treasuryChunk.map((verse) => ({ chainId, verseId: verse.verseId, lane: 'treasury' })),
         );
         log.warn(
-          { chainId, verses: treasuryChunk.length, error: errorMessage(error) },
+          { chainId, verses: treasuryChunk.length, error: errorMessageOf(error) },
           'backfill treasury batch sync failed; queued dirty(treasury) for the worker drain',
         );
       }
@@ -671,7 +661,7 @@ async function backfillChain(
 
     // The whole page is committed; the last row in reader order is the safe
     // resumable position. A limit hit stops here, never mid-page.
-    await writeBackfillCursor(deps.pool, chainId, last.lastActivityAt, last.verseId, last.id);
+    await writeBackfillCursor(deps.pool, chainId, last.lastActivityAt, last.id);
     if (limit !== undefined && scanned >= limit) break;
   }
 
@@ -769,7 +759,7 @@ async function main(): Promise<void> {
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error: unknown) => {
-    logger.error({ error: errorMessage(error) }, 'backfill failed');
+    logger.error({ error: errorMessageOf(error) }, 'backfill failed');
     process.exitCode = 1;
   });
 }

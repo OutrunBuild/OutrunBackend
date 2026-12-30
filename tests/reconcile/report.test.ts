@@ -2,7 +2,7 @@ import { Pool } from 'pg';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 import { loadConfig } from '../../src/config.ts';
-import { health, renderHealthReport } from '../../src/health.ts';
+import { health } from '../../src/health.ts';
 import { createDirtyStore } from '../../src/ingest/dirty.ts';
 import type { GraphReader, VersePage } from '../../src/ingest/graph.ts';
 import { beatHeartbeat, createWatermarkStore } from '../../src/ingest/watermark.ts';
@@ -98,7 +98,7 @@ describe.skipIf(!databaseUrl)('reconcile lane: report', () => {
       expect(typeof report.reconcile.lastRunAt).toBe('string');
 
       // The CLI serialization path must carry every reconcile field.
-      const rendered = JSON.parse(renderHealthReport(report)) as {
+      const rendered = JSON.parse(JSON.stringify(report)) as {
         reconcile: Record<string, unknown>;
       };
       expect(typeof rendered.reconcile.lastRunAt).toBe('string');
