@@ -20,6 +20,7 @@ import {
   databaseUrl,
   setupWorld,
   seedRow,
+  subsetWhitelist,
   treasuryRow,
 } from '../helpers/treasury-fixtures.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
@@ -208,6 +209,50 @@ describe.skipIf(!databaseUrl)('treasury lane: balance sync', () => {
       expect(world.ports.multicalls).toBe(2);
       expect((await treasuryRow(pool, 7n))?.treasury_usd).toBe('100.000000');
       expect((await treasuryRow(pool, 8n))?.treasury_usd).toBe('100.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('scopes batch governor lookups to verses landed on each whitelisted chain', async () => {
+    const world = setupWorld(
+      {},
+      {
+        [CHAIN_A]: subsetWhitelist[CHAIN_A],
+        [CHAIN_B]: subsetWhitelist[CHAIN_B],
+        [CHAIN_C]: [],
+      },
+    );
+    const recordedCalls: Array<{ chainId: number; verseIds: bigint[] }> = [];
+    const baseResolveGovernors = world.ports.governors.resolveGovernors;
+    world.ports.governors.resolveGovernors = async (chainId, verseIds, signal) => {
+      recordedCalls.push({ chainId, verseIds: [...verseIds] });
+      return baseResolveGovernors(chainId, verseIds, signal);
+    };
+    try {
+      world.ports.governor = { chainId: CHAIN_B, address: GOVERNOR };
+      world.ports.balances.set(UUSD.toLowerCase(), 50n * 10n ** 18n);
+      await seedRow(pool, { verseId: 10n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await seedRow(pool, { verseId: 11n, chainId: CHAIN_B, landed: [CHAIN_B] });
+      await seedRow(pool, { verseId: 12n, chainId: CHAIN_A, landed: [CHAIN_A, CHAIN_B] });
+      await seedRow(pool, { verseId: 12n, chainId: CHAIN_B, landed: [CHAIN_A, CHAIN_B] });
+      await seedRow(pool, { verseId: 14n, chainId: CHAIN_C, landed: [CHAIN_C, 999999] });
+
+      // Verse 13 has no verse_metrics row; verse 14 only landed on empty/missing-whitelist chains.
+      const results = await world.lane.syncBalancesBatch([12n, 10n, 12n, 13n, 11n, 14n], {
+        retrySealedWithoutGovernor: true,
+      });
+
+      expect(recordedCalls).toEqual([
+        { chainId: CHAIN_A, verseIds: [12n, 10n] },
+        { chainId: CHAIN_B, verseIds: [12n, 11n] },
+      ]);
+      expect(results.get('10')).toMatchObject({ treasuryChainId: null, written: false });
+      expect(results.get('11')).toMatchObject({ treasuryChainId: CHAIN_B, written: true });
+      expect(results.get('12')).toMatchObject({ treasuryChainId: CHAIN_B, written: true });
+      expect(results.get('13')).toMatchObject({ treasuryChainId: null, written: false });
+      expect(results.get('14')).toMatchObject({ treasuryChainId: null, written: true });
+      expect(world.ports.multicalls).toBe(2);
     } finally {
       await world.pool.end();
     }
