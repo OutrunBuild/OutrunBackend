@@ -1,6 +1,10 @@
+import { createServer } from 'node:http';
 import { Pool } from 'pg';
+import { pino } from 'pino';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { type RollupGraphReader } from '../../src/lanes/rollup.ts';
+import { loadConfig } from '../../src/config.ts';
+import { createRollupGraphReader, type RollupGraphReader } from '../../src/lanes/rollup.ts';
+import { createAprWriter } from '../../src/lanes/rollup/apr.ts';
 import {
   CHAIN_A,
   CHAIN_B,
@@ -14,6 +18,7 @@ import {
   VAULT_3,
   VAULT_4,
   databaseUrl,
+  FakeRollupGraph,
   openServers,
   setupWorld,
   metricRow,
@@ -235,9 +240,10 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
       expect(vaultQueries).toHaveLength(1);
       // The request must be the watermark-filtered one, not an unconditional walk.
       expect(vaultQueries[0]?.variables.since).not.toBeUndefined();
+      // VAULT_1 was already mapped in round 1 on this reader instance, so round 2 hits the cache.
       expect(
         world.graphA.requests.filter((request) => request.query.includes('yieldVault_in')),
-      ).toHaveLength(1);
+      ).toHaveLength(0);
       // One probe per chain per round is the floor; it does not grow with the
       // 1,500 settled vaults. B/C have nothing changed, so their probe is empty.
       expect(
@@ -1086,6 +1092,226 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
     } finally {
       await world.pool.end();
     }
+  });
+});
+
+describe('rollup graph reader: yieldVault -> verseId cache', () => {
+  async function startReaderPair() {
+    const graphA = await FakeRollupGraph.start();
+    const graphB = await FakeRollupGraph.start();
+    openServers.push(graphA, graphB);
+    const config = loadConfig({
+      DATABASE_URL: 'postgres:///unused',
+      RECOMPUTE_TOKEN: 'test-token',
+      SUBGRAPH_URL_421614: graphA.url,
+      SUBGRAPH_URL_84532: graphB.url,
+      SUBGRAPH_URL_11155111: graphB.url,
+    });
+    return { graphA, graphB, config };
+  }
+
+  const mapRequests = (graph: FakeRollupGraph) =>
+    graph.requests.filter((request) => request.query.includes('yieldVault_in'));
+
+  it('deduplicates batches, skips Graph on full hit, and queries only misses on partial hit', async () => {
+    const { graphA, config } = await startReaderPair();
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 11n, VAULT_1), vaulted(CHAIN_A, 12n, VAULT_2));
+    const reader = createRollupGraphReader(config);
+
+    const first = await reader.fetchVerseIdsByVault(CHAIN_A, [
+      VAULT_1,
+      VAULT_1.toUpperCase(),
+      VAULT_2,
+      VAULT_3,
+    ]);
+    expect(first.get(VAULT_1)).toBe(11n);
+    expect(first.get(VAULT_2)).toBe(12n);
+    expect(first.has(VAULT_3)).toBe(false);
+    expect(mapRequests(graphA)).toHaveLength(1);
+    expect(mapRequests(graphA)[0]?.variables.vaults).toEqual([VAULT_1, VAULT_2, VAULT_3]);
+
+    first.set(VAULT_1, 999n);
+    graphA.requests.length = 0;
+
+    const fullHit = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1.toUpperCase(), VAULT_2]);
+    expect(fullHit.get(VAULT_1)).toBe(11n);
+    expect(fullHit.get(VAULT_2)).toBe(12n);
+    expect(mapRequests(graphA)).toHaveLength(0);
+
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 14n, VAULT_4));
+    const partial = await reader.fetchVerseIdsByVault(CHAIN_A, [
+      VAULT_1,
+      VAULT_2,
+      VAULT_3,
+      VAULT_4,
+      VAULT_4.toUpperCase(),
+    ]);
+    expect(partial.get(VAULT_1)).toBe(11n);
+    expect(partial.get(VAULT_2)).toBe(12n);
+    expect(partial.get(VAULT_4)).toBe(14n);
+    expect(partial.has(VAULT_3)).toBe(false);
+    expect(mapRequests(graphA)).toHaveLength(1);
+    expect(mapRequests(graphA)[0]?.variables.vaults).toEqual([VAULT_3, VAULT_4]);
+  });
+
+  it('does not negative-cache unmapped vaults or failed reads', async () => {
+    const { graphA, config } = await startReaderPair();
+    const reader = createRollupGraphReader(config);
+
+    const initialMiss = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1]);
+    expect(initialMiss.size).toBe(0);
+    expect(mapRequests(graphA)).toHaveLength(1);
+
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 21n, VAULT_1));
+    const resolvedAfterMiss = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1]);
+    expect(resolvedAfterMiss.get(VAULT_1)).toBe(21n);
+    expect(mapRequests(graphA)).toHaveLength(2);
+
+    graphA.failVerseMap = true;
+    await expect(reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_2])).rejects.toThrow();
+    graphA.failVerseMap = false;
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 22n, VAULT_2));
+    const resolvedAfterError = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_2]);
+    expect(resolvedAfterError.get(VAULT_2)).toBe(22n);
+    expect(mapRequests(graphA)).toHaveLength(4);
+  });
+
+  it('isolates cached mappings across chains and reader instances', async () => {
+    const { graphA, graphB, config } = await startReaderPair();
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 31n, VAULT_1));
+    graphB.vaultedVerses.push(vaulted(CHAIN_B, 32n, VAULT_1));
+
+    const reader = createRollupGraphReader(config);
+    const onChainA = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1]);
+    const onChainB = await reader.fetchVerseIdsByVault(CHAIN_B, [VAULT_1]);
+    expect(onChainA.get(VAULT_1)).toBe(31n);
+    expect(onChainB.get(VAULT_1)).toBe(32n);
+    expect(mapRequests(graphA)).toHaveLength(1);
+    expect(mapRequests(graphB)).toHaveLength(1);
+
+    const restartedReader = createRollupGraphReader(config);
+    const afterRestart = await restartedReader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1]);
+    expect(afterRestart.get(VAULT_1)).toBe(31n);
+    expect(mapRequests(graphA)).toHaveLength(2);
+  });
+
+  it('deduplicates duplicate vault addresses before chunking inside createAprWriter', async () => {
+    const { config } = await startReaderPair();
+    const calls: string[][] = [];
+    const spyReader: RollupGraphReader = {
+      async fetchHourBuckets() {
+        return [];
+      },
+      async fetchVaultsChangedPage() {
+        return { rows: [], headTimestamp: null, hasIndexingErrors: false };
+      },
+      async fetchVaultsPage() {
+        return { rows: [], headTimestamp: null, hasIndexingErrors: false };
+      },
+      async fetchVerseIdsByVault(_chainId, vaults) {
+        calls.push([...vaults]);
+        return new Map();
+      },
+    };
+    const writeAprPage = createAprWriter({
+      deps: { pool: {} as Pool, config, reader: spyReader },
+      log: pino({ enabled: false }),
+      now: NOW,
+      pacer: { pace: async () => {} },
+      resolvedApr: new Set(),
+      aprTouched: new Set(),
+      writtenVerses: new Set(),
+      decayExcludedChains: [],
+    });
+    const dupVaults = Array.from({ length: 1_000 }, (_, index) => ({
+      id: `${index}`,
+      vault: index % 2 === 0 ? VAULT_1 : VAULT_1.toUpperCase(),
+      deployedAt: NOW - 30n * DAY,
+      lastRate: E18,
+      lastRateAt: NOW,
+      startRate7d: E18,
+    }));
+
+    await writeAprPage(CHAIN_A, dupVaults, true);
+
+    expect(calls).toEqual([[VAULT_1]]);
+  });
+
+  it('merges concurrent cold-start lookups on the same chain into one cache map', async () => {
+    const { graphA, config } = await startReaderPair();
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 41n, VAULT_1), vaulted(CHAIN_A, 42n, VAULT_2));
+    const reader = createRollupGraphReader(config);
+
+    const [first, second] = await Promise.all([
+      reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1]),
+      reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_2]),
+    ]);
+    expect(first.get(VAULT_1)).toBe(41n);
+    expect(second.get(VAULT_2)).toBe(42n);
+    expect(mapRequests(graphA)).toHaveLength(2);
+
+    graphA.requests.length = 0;
+    const combined = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1, VAULT_2]);
+    expect(combined.get(VAULT_1)).toBe(41n);
+    expect(combined.get(VAULT_2)).toBe(42n);
+    expect(mapRequests(graphA)).toHaveLength(0);
+  });
+
+  it('ignores null yieldVault rows and unrequested vaults from the response', async () => {
+    const requests: string[][] = [];
+    let respondWith = (requested: string[]) => [
+      { verseId: '51', yieldVault: null as string | null },
+      { verseId: '52', yieldVault: VAULT_2 as string | null },
+      ...(requested.includes(VAULT_1)
+        ? [{ verseId: '53', yieldVault: VAULT_1 as string | null }]
+        : []),
+    ];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          variables: { vaults: string[] };
+        };
+        requests.push(body.variables.vaults);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ data: { verses: respondWith(body.variables.vaults) } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('fake graph server did not return an ephemeral port');
+    }
+    openServers.push({
+      close: () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((error) => (error === undefined ? resolve() : reject(error))),
+        ),
+    });
+    const url = `http://127.0.0.1:${address.port}/graphql`;
+    const config = loadConfig({
+      DATABASE_URL: 'postgres:///unused',
+      RECOMPUTE_TOKEN: 'test-token',
+      SUBGRAPH_URL_421614: url,
+      SUBGRAPH_URL_84532: url,
+      SUBGRAPH_URL_11155111: url,
+    });
+    const reader = createRollupGraphReader(config);
+
+    const first = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_3]);
+    expect(first.size).toBe(0);
+    expect(requests).toEqual([[VAULT_3]]);
+
+    respondWith = () => [{ verseId: '52', yieldVault: VAULT_2 }];
+    const unrequestedLater = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_2]);
+    expect(unrequestedLater.get(VAULT_2)).toBe(52n);
+    expect(requests).toEqual([[VAULT_3], [VAULT_2]]);
+
+    respondWith = () => [{ verseId: '51', yieldVault: VAULT_3 }];
+    const nullLater = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_3]);
+    expect(nullLater.get(VAULT_3)).toBe(51n);
+    expect(requests).toEqual([[VAULT_3], [VAULT_2], [VAULT_3]]);
   });
 });
 
