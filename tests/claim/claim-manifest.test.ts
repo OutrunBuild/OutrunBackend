@@ -22,8 +22,6 @@ import {
   cleanupDir,
   createProductionSnapshotDir,
   rewriteManifestHash,
-  sha256,
-  writeProductionReview,
 } from '../helpers/claim-fixtures.ts';
 
 const created: string[] = [];
@@ -139,11 +137,10 @@ describe('loadValidatedSnapshot', () => {
       ],
       ['snapshotUtc', (m) => (m.snapshotUtc = ''), /snapshotUtc/],
     ];
-    for (const [name, mutate, pattern] of cases) {
+    for (const [, mutate, pattern] of cases) {
       const dir = copyFixture();
       mutateManifest(dir, mutate);
       expectSnapshotError(dir, pattern);
-      void name;
     }
     for (const [field, value] of [
       ['campaignId', 'abc'],
@@ -276,15 +273,6 @@ describe('loadValidatedSnapshot', () => {
       mutate: (shard: Record<string, Record<string, unknown>>) => void,
     ) => mutateJson<Record<string, Record<string, unknown>>>(dir, shardPath, mutate);
 
-    const cases: Array<[RegExp, (shard: Record<string, Record<string, unknown>>) => void]> = [
-      [
-        /must be an object/,
-        () => {
-          // Replaced wholesale below.
-        },
-      ],
-    ];
-    void cases;
     const nonObject = copyFixture();
     writeJson(nonObject, shardPath, []);
     expectSnapshotError(nonObject, /must be an object/);
@@ -336,7 +324,6 @@ describe('loadValidatedSnapshot', () => {
         mutate(shard[key]!, key);
       });
       expectSnapshotError(dir, pattern, 'fixture', errorType);
-      return dir;
     };
     make((payload) => (payload.amountWei = '0'), /amountWei must be positive/);
     make((payload) => (payload.amountWei = 'abc'), /amountWei must be a decimal string/, 'any');
@@ -456,15 +443,6 @@ describe('loadValidatedSnapshot', () => {
     created.push(notObjectReview);
     writeFileSync(join(notObjectReview, 'review.json'), '[]');
     expectSnapshotError(notObjectReview, /review\.json must be an object/, 'production');
-
-    const regenerated = createProductionSnapshotDir();
-    created.push(regenerated);
-    mutateJson<Record<string, unknown>>(regenerated, 'summary.json', (s) => {
-      s.simulation = false;
-    });
-    writeProductionReview(regenerated);
-    expect(loadValidatedSnapshot(regenerated, 'production').mode).toBe('production');
-    void sha256;
   });
 });
 

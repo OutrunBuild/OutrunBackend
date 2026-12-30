@@ -69,20 +69,18 @@ function fakeVerse(p: {
   ts: bigint;
   normal?: bigint;
   leverage?: bigint;
-  credit?: bigint;
   holders?: number;
-  stage?: string;
 }): FakeVerse {
   return {
     id: `${CHAIN_A}-${p.verseId.toString()}`,
     chainId: CHAIN_A,
     verseId: p.verseId.toString(),
     uAsset: UUSD,
-    stage: p.stage ?? 'genesis',
+    stage: 'genesis',
     flashGenesis: false,
     totalGenesisFunds: (p.normal ?? 0n).toString(),
     totalLeveragedInterest: (p.leverage ?? 0n).toString(),
-    totalCreditInterest: (p.credit ?? 0n).toString(),
+    totalCreditInterest: '0',
     totalLeveragedDebt: ((p.leverage ?? 0n) * 10n).toString(),
     totalPreorderFunds: '0',
     participantCount: p.holders ?? 0,

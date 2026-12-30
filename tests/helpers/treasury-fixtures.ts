@@ -142,7 +142,7 @@ export type World = {
 export function setupWorld(
   prices: TreasuryPriceSnapshot,
   chainWhitelist = subsetWhitelist,
-  options: { now?: () => number; intervalMs?: number; thresholdBps?: number } = {},
+  options: { now?: () => number; intervalMs?: number } = {},
 ): World {
   const pool = new Pool(poolConfig);
   const ports = createFakePorts();
@@ -155,7 +155,6 @@ export function setupWorld(
     logger: silentLogger,
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
-    ...(options.thresholdBps === undefined ? {} : { thresholdBps: options.thresholdBps }),
   });
   return { pool, ports, prices, lane };
 }

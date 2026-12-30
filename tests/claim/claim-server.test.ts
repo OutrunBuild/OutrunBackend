@@ -54,7 +54,6 @@ interface FakeService {
     getAccount: ReturnType<typeof vi.fn>;
     getAccountVouchers: ReturnType<typeof vi.fn>;
     getSolanaAccount: ReturnType<typeof vi.fn>;
-    lookupSolanaBinding: ReturnType<typeof vi.fn>;
     authorizeMerkle: ReturnType<typeof vi.fn>;
     reportMerkleClaim: ReturnType<typeof vi.fn>;
     bindSolana: ReturnType<typeof vi.fn>;
@@ -79,21 +78,6 @@ function fakeService(
       };
     }),
     getSolanaAccount: vi.fn(async (address: string) => ({ solanaAddress: address })),
-    lookupSolanaBinding: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
-      const record =
-        body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
-      const solanaAddress =
-        typeof record.solanaAddress === 'string' ? record.solanaAddress : SOLANA_1;
-      await options?.onVerified?.({ solanaAddress });
-      return {
-        environment: 'testnet',
-        poolId: '1',
-        solanaAddress,
-        bound: false,
-        binding: null,
-        voucher: null,
-      };
-    }),
     authorizeMerkle: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
       await options?.onVerified?.(evmSubject(body));
       return { ok: true, route: 'merkle', body };

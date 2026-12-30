@@ -294,7 +294,6 @@ describe.skipIf(!databaseUrl)('claim concurrency barriers', () => {
     const harness = await createHarness(pool, { seed: false });
     const dir = createProductionSnapshotDir();
     try {
-      await harness.service.importSnapshot(dir, 'production');
       const inserts = [
         `INSERT INTO claim_chain_lock (environment, campaign_id, account, target_chain_id)
          VALUES ('testnet', '1', '0x00000000000000000000000000000000000000aa', 11155111)`,

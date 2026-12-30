@@ -224,7 +224,6 @@ async function runServe(
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
   logger.info({ port: server.address()?.port ?? null }, 'claim api ready');
-  void cliDeps;
 }
 
 function readFlag(args: string[], name: string): string | null {

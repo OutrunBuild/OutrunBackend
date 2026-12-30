@@ -214,11 +214,8 @@ export interface HarnessOptions {
   chainOverrides?: { ethereum?: Partial<ClaimChainConfig>; base?: Partial<ClaimChainConfig> };
   configOverrides?: Partial<ClaimConfig>;
   seed?: boolean;
-  root?: Hex;
-  pool?: Pool;
   evmSigner?: ClaimSigner;
   voucherSigner?: ClaimSigner;
-  log?: Parameters<typeof createClaimService>[0]['logger'];
   configStatusTimeoutMs?: number;
   startupCacheMs?: number;
   nowSeconds?: () => number;
@@ -247,7 +244,7 @@ export async function createHarness(pool: Pool, options: HarnessOptions = {}): P
     options.configOverrides,
     options.chainOverrides,
   );
-  const chains = buildChains(evmAddress, voucherAddress, options.root ?? MERKLE_ROOT);
+  const chains = buildChains(evmAddress, voucherAddress);
   const service = createClaimService({
     config,
     pool,
@@ -258,7 +255,6 @@ export async function createHarness(pool: Pool, options: HarnessOptions = {}): P
       [84532, chains.base],
     ]),
     nowSeconds: options.nowSeconds ?? (() => NOW),
-    logger: options.log,
     configStatusTimeoutMs: options.configStatusTimeoutMs,
     startupCacheMs: options.startupCacheMs,
   });

@@ -28,7 +28,6 @@ export class FakeChainReader implements ChainReader {
   distributorPaused = false;
   reachable = true;
   failReads = false;
-  blockNumber = 100n;
   finalizedBlock = 100n;
   readonly claimed = new Map<string, bigint>();
   readonly usedVouchers = new Set<string>();
@@ -44,9 +43,6 @@ export class FakeChainReader implements ChainReader {
   readonly gates = new Map<string, Promise<void>>();
   maxLogRange: bigint | null = null;
   getLogsError: ((input: LogsInput) => unknown) | null = null;
-  private readonly campaigns = new Map<string, MerkleCampaignView | null>();
-  private readonly voucherPools = new Map<string, VoucherPoolView | null>();
-  private readonly mintCaps = new Map<string, bigint>();
 
   constructor(input: {
     chainId: number;
@@ -95,18 +91,6 @@ export class FakeChainReader implements ChainReader {
     else this.gates.set(method, gate);
   }
 
-  setCampaign(campaignId: bigint, campaign: MerkleCampaignView | null): void {
-    this.campaigns.set(campaignId.toString(), campaign);
-  }
-
-  setVoucherPool(poolId: bigint, voucherPool: VoucherPoolView | null): void {
-    this.voucherPools.set(poolId.toString(), voucherPool);
-  }
-
-  setMintCap(credit: EvmAddress, minter: EvmAddress, cap: bigint): void {
-    this.mintCaps.set(`${credit.toLowerCase()}:${minter.toLowerCase()}`, cap);
-  }
-
   private async enter(method: string, args: unknown[]): Promise<void> {
     this.callCounts.set(method, this.count(method) + 1);
     this.callArgs.push({ method, args });
@@ -142,7 +126,7 @@ export class FakeChainReader implements ChainReader {
 
   async readMintCap(credit: EvmAddress, minter: EvmAddress): Promise<bigint> {
     await this.enter('readMintCap', [credit, minter]);
-    return this.mintCaps.get(`${credit.toLowerCase()}:${minter.toLowerCase()}`) ?? this.mintCap;
+    return this.mintCap;
   }
 
   async readDistributorPaused(): Promise<boolean> {
@@ -152,17 +136,11 @@ export class FakeChainReader implements ChainReader {
 
   async readCampaign(campaignId: bigint): Promise<MerkleCampaignView | null> {
     await this.enter('readCampaign', [campaignId]);
-    if (this.campaigns.has(campaignId.toString())) {
-      return this.campaigns.get(campaignId.toString()) ?? null;
-    }
     return this.campaign;
   }
 
   async readVoucherPool(poolId: bigint): Promise<VoucherPoolView | null> {
     await this.enter('readVoucherPool', [poolId]);
-    if (this.voucherPools.has(poolId.toString())) {
-      return this.voucherPools.get(poolId.toString()) ?? null;
-    }
     return this.voucherPool;
   }
 
