@@ -100,6 +100,9 @@ function parseVaultPageMeta(
 
 export function createRollupGraphReader(config: Config): RollupGraphReader {
   const buckets = createHourBucketReader(config);
+  // yieldVault is deterministically deployed per verseId and written once at launch.
+  // Cache positive hits per chain on this reader instance; never negative-cache misses.
+  const verseIdsByChain = new Map<number, Map<string, bigint>>();
   return {
     fetchHourBuckets: buckets.fetchHourBuckets,
 
@@ -140,20 +143,47 @@ export function createRollupGraphReader(config: Config): RollupGraphReader {
 
     async fetchVerseIdsByVault(chainId, vaults, signal) {
       if (vaults.length === 0) return new Map();
+      const cached = verseIdsByChain.get(chainId);
+      const out = new Map<string, bigint>();
+      const missing: string[] = [];
+      const seen = new Set<string>();
+      for (const vault of vaults) {
+        const vaultKey = vault.toLowerCase();
+        if (seen.has(vaultKey)) continue;
+        seen.add(vaultKey);
+        const verseId = cached?.get(vaultKey);
+        if (verseId !== undefined) {
+          out.set(vaultKey, verseId);
+        } else {
+          missing.push(vaultKey);
+        }
+      }
+      if (missing.length === 0) return out;
       const data = await execute(
         config,
         chainId,
         VERSE_IDS_BY_VAULT_QUERY,
         {
-          vaults: vaults.map((vault) => vault.toLowerCase()),
+          vaults: missing,
           first: GRAPH_PAGE_MAX,
         },
         signal,
       );
-      const out = new Map<string, bigint>();
+      const fetched: Array<[string, bigint]> = [];
       for (const row of data.verses ?? []) {
         if (row.yieldVault === null) continue;
-        out.set(row.yieldVault.toLowerCase(), BigInt(row.verseId));
+        fetched.push([row.yieldVault.toLowerCase(), BigInt(row.verseId)]);
+      }
+      if (fetched.length > 0) {
+        let chainCache = cached;
+        if (chainCache === undefined) {
+          chainCache = new Map<string, bigint>();
+          verseIdsByChain.set(chainId, chainCache);
+        }
+        for (const [vaultKey, verseId] of fetched) {
+          chainCache.set(vaultKey, verseId);
+          out.set(vaultKey, verseId);
+        }
       }
       return out;
     },

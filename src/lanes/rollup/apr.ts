@@ -126,10 +126,8 @@ export function createAprWriter(ctx: RollupRoundContext): AprPageWriter {
     };
     if (vaults.length === 0) return outcome;
     const mapping = new Map<string, bigint>();
-    for (const batch of chunkedBy(
-      vaults.map((vault) => vault.vault),
-      VERSE_MAP_BATCH,
-    )) {
+    const uniqueVaults = [...new Set(vaults.map((vault) => vault.vault.toLowerCase()))];
+    for (const batch of chunkedBy(uniqueVaults, VERSE_MAP_BATCH)) {
       try {
         const found = await deps.reader.fetchVerseIdsByVault(chainId, batch, deps.signal);
         for (const [vault, verseId] of found) mapping.set(vault, verseId);
