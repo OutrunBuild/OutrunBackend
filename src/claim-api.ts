@@ -6,6 +6,7 @@ import type { Logger } from 'pino';
 import { createViemChainReader, type ChainReader } from './claim/chain.ts';
 import {
   loadClaimConfig,
+  parseClaimCampaignId,
   parseClaimEnvironment,
   ClaimConfigError,
   type ClaimConfig,
@@ -349,7 +350,7 @@ export async function runCli(
     if (approvedBy.length === 0 || approvalRef.length === 0) {
       throw new ClaimConfigError('activate requires --approved-by and --approval-ref');
     }
-    const campaignId = BigInt(env.CLAIM_CAMPAIGN_ID?.trim() || '1');
+    const campaignId = parseClaimCampaignId(env);
     const snapshotId = Number(snapshotIdRaw);
     const result = await withPool(
       env,

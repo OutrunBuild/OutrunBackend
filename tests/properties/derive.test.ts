@@ -47,7 +47,12 @@ describe('derive properties', () => {
           return;
         }
         expect(value).toMatch(/^-?\d+\.\d{6}$/);
-        expect(Math.abs(Number(value))).toBeLessThanOrEqual(999_999_999_999.999999);
+        const match = /^(-?)(\d+)\.(\d{6})$/.exec(value ?? '');
+        expect(match).not.toBeNull();
+        const magnitude = BigInt(match![2]!) * 1_000_000n + BigInt(match![3]!);
+        const scaled = match![1] === '-' ? -magnitude : magnitude;
+        expect(scaled).toBeGreaterThanOrEqual(-999_999_999_999_999_999n);
+        expect(scaled).toBeLessThanOrEqual(999_999_999_999_999_999n);
         // A negative real balance is negative unless truncation reaches zero.
         if (normal < extra) expect(value === '0.000000' || value?.startsWith('-')).toBe(true);
       }),

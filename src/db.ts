@@ -1,10 +1,10 @@
 // Database pool construction: every pool pins a 5 s server-side
 // statement timeout and a 1 s connection deadline, so a stuck scan cannot hold
 // a worker lane (or a health probe) open indefinitely. The known long scans —
-// reconcile's four (row count, supply page, omni-incomplete scan, landed-set
-// divergence probe) and treasury's two (row count, revaluation pass) — opt into
-// a higher timeout per query via queryLong; every other query keeps the 5 s
-// default.
+// seed's single set-based insert, reconcile's four (row count, supply page,
+// omni-incomplete scan, landed-set divergence probe) and treasury's two (row
+// count, revaluation pass) — opt into a higher timeout per query via queryLong;
+// every other query keeps the 5 s default.
 import { DatabaseError, Pool, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 
 /** statement_timeout = 5s. */

@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { Client, type Pool } from 'pg';
 
 import { parseChainsConfig } from './config.ts';
-import { createDatabasePool, DB_LONG_STATEMENT_TIMEOUT_MS } from './db.ts';
+import { createDatabasePool, queryLong } from './db.ts';
 import { logger } from './logger.ts';
 
 export type SeedOptions = {
@@ -136,7 +136,7 @@ export async function seed(pool: Pool, options: SeedOptions): Promise<SeedResult
   if (!Number.isSafeInteger(options.synthetic) || options.synthetic <= 0) {
     throw new Error('seed needs a positive integer row count');
   }
-  const result = await pool.query<{ inserted: number; totals_inserted: number }>(SEED_SQL, [
+  const result = await queryLong<{ inserted: number; totals_inserted: number }>(pool, SEED_SQL, [
     chains,
     options.synthetic,
   ]);
@@ -212,11 +212,9 @@ async function main(): Promise<void> {
     throw new Error('DATABASE_URL is required');
   }
   assertLocalDatabaseTarget(databaseUrl, allowRemote);
-  // The single set-based seed statement is a known long scan, so the CLI opts
-  // into the elevated statement timeout while keeping the 1 s connect deadline.
-  const pool = createDatabasePool(databaseUrl, undefined, undefined, {
-    statementTimeoutMs: DB_LONG_STATEMENT_TIMEOUT_MS,
-  });
+  // The single set-based seed statement runs through queryLong, so the pool
+  // keeps the default 5 s statement timeout and 1 s connection deadline.
+  const pool = createDatabasePool(databaseUrl);
   try {
     const result = await seed(pool, { synthetic });
     logger.info(result, 'synthetic rows seeded');

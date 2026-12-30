@@ -410,7 +410,20 @@ export async function insertRow(
        $1::numeric, $2, $3, to_timestamp($4::double precision),
        $5::numeric, $6::numeric, $14::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
        $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision)
-     )`,
+     )
+     ON CONFLICT (verse_id, chain_id) DO UPDATE SET
+       stage = EXCLUDED.stage,
+       created_at = EXCLUDED.created_at,
+       genesis_raised = EXCLUDED.genesis_raised,
+       leverage_interest = EXCLUDED.leverage_interest,
+       credit_interest = EXCLUDED.credit_interest,
+       leverage_debt = EXCLUDED.leverage_debt,
+       preorder_raised = EXCLUDED.preorder_raised,
+       local_holders = EXCLUDED.local_holders,
+       local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
+       progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
+       ends_at = EXCLUDED.ends_at,
+       unlocks_at = EXCLUDED.unlocks_at`,
     [
       verseId.toString(),
       chainId,
@@ -486,7 +499,8 @@ type SiblingRow = {
 /**
  * Seed the row exactly as the structure lane would have written it: raise_asset
  * resolves the Graph uAsset through the whitelist, the landed set comes from
- * stored row presence (never the registration request set), and the omni_*
+ * the stored verse_metrics rows (this row and its siblings) and their stored
+ * landed_chain_ids, never from the registration request set, and the omni_*
  * aggregates cover the stored sibling rows this verse holds.
  */
 export async function insertFromVerse(
@@ -505,14 +519,8 @@ export async function insertFromVerse(
      WHERE m.verse_id = $1::numeric`,
     [verseIdStr],
   );
-  const { rows: storedTotals } = await pool.query<{ landed_chain_ids: number[] }>(
-    `SELECT COALESCE(landed_chain_ids, ARRAY[]::int[]) AS landed_chain_ids
-     FROM verse_totals WHERE verse_id = $1::numeric`,
-    [verseIdStr],
-  );
   const siblingByChain = new Map(siblings.map((row) => [row.chain_id, row]));
   const landed = new Set<number>([graphRow.chainId]);
-  for (const chainId of storedTotals[0]?.landed_chain_ids ?? []) landed.add(chainId);
   for (const sibling of siblings) {
     landed.add(sibling.chain_id);
     for (const chainId of sibling.landed_chain_ids) landed.add(chainId);

@@ -16,11 +16,24 @@ import { createPacer } from '../src/pacing.ts';
 
 requireDestructive('bench-write-batch updates verse_metrics and upserts verse_totals');
 
-const verses = Number(process.argv[2] ?? 20000);
-const batchSize = Number(process.argv[3] ?? 100);
+function parseIntegerArg(name, raw, min) {
+  if (!/^[0-9]+$/.test(raw)) {
+    console.error(`${name} must be a safe integer >= ${min}, got ${raw}`);
+    process.exit(1);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min) {
+    console.error(`${name} must be a safe integer >= ${min}, got ${raw}`);
+    process.exit(1);
+  }
+  return value;
+}
+
+const verses = parseIntegerArg('verses', process.argv[2] ?? '20000', 0);
+const batchSize = parseIntegerArg('batchSize', process.argv[3] ?? '100', 1);
 const rate = Number(process.argv[4] ?? 5000);
-const workers = Number(process.argv[5] ?? 1);
-const readers = Number(process.argv[6] ?? 1);
+const workers = parseIntegerArg('workers', process.argv[5] ?? '1', 1);
+const readers = parseIntegerArg('readers', process.argv[6] ?? '1', 0);
 const chains = [421614, 84532, 11155111];
 
 const pool = new Pool({

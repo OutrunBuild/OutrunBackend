@@ -197,7 +197,8 @@ from turning into one slow failure per row.
 **Pool.** All pools use `statement_timeout = 5 s` and
 `connectionTimeoutMillis = 1 s`; the worker pool is `max = 8`, shared by the
 five lanes and loopback recompute. Long scans use `queryLong` (120 s,
-`SET LOCAL jit = off`). Version guards compare rows with
+`SET LOCAL jit = off`), including the synthetic seed's single set-based insert.
+Version guards compare rows with
 `readDatabaseNowPrecise()` (microsecond precision), never a JS `Date`.
 
 ## 6. Capacity and Graph cost
@@ -625,9 +626,13 @@ The browser never receives the Claim API URL, service token, or bearer token.
   `CLAIM_SOLANA_POOL_CAP_WEI` (default `25000000000000000000`),
   `CLAIM_SOLANA_MAX_CLAIM_WEI` (default `300000000000000000000`),
   `CLAIM_POOL_ID` (default `1`), `CLAIM_START_TIME` (default `0`), and
-  `CLAIM_END_TIME` (default `0`); these must match the Claim API configuration
-  and the on-chain campaign/VoucherPool values or startup validation reports
-  `CONFIG_MISMATCH`.
+  `CLAIM_END_TIME` (default `0`). Claim API `validateStartup` compares the
+  campaign/pool parameters against on-chain campaign/VoucherPool values and
+  reports `CONFIG_MISMATCH`; such issues are logged and keep signing
+  fail-closed. Signer Service compares them when a signing request arrives
+  (`validateSignerRequest`) and rejects the request with `CONFIG_MISMATCH`.
+  `claim-reconcile` loads the same shared configuration without comparing
+  campaign/pool parameters against chain state.
   Offline `activate` falls back to `CLAIM_APPROVED_BY` and
   `CLAIM_APPROVAL_REF` when the flags are omitted, and offline `import`,
   `seed-fixture`, and `activate` accept only the `testnet` environment.

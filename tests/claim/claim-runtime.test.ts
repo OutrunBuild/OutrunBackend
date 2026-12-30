@@ -787,4 +787,19 @@ describe('buildClaimRuntime and CLI', () => {
     expect(printed).toHaveLength(1);
     expect(ended).toHaveBeenCalled();
   });
+
+  it('rejects an invalid CLAIM_CAMPAIGN_ID on activate before opening a pool', async () => {
+    for (const campaignId of ['0', 'abc', '1'.repeat(79), '9'.repeat(78), '']) {
+      const createPool = vi.fn();
+      await expect(
+        runCli(
+          ['activate', '1', '--approved-by', 'ops', '--approval-ref', 'TICKET-1'],
+          baseRuntimeEnv({ CLAIM_CAMPAIGN_ID: campaignId }),
+          { createPool, print: vi.fn() },
+        ),
+        `CLAIM_CAMPAIGN_ID=${campaignId}`,
+      ).rejects.toThrow(ClaimConfigError);
+      expect(createPool).not.toHaveBeenCalled();
+    }
+  });
 });

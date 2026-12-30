@@ -463,9 +463,8 @@ export function parseClaimEnvironment(env: Record<string, string | undefined>): 
   return environment;
 }
 
-export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
-  parseClaimEnvironment(env);
-  const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
+/** Shared CLAIM_CAMPAIGN_ID parsing: defaults to 1 and requires a positive uint256. */
+export function parseClaimCampaignId(env: Record<string, string | undefined>): bigint {
   const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
   if (
     !/^[0-9]{1,78}$/.test(campaignIdRaw) ||
@@ -474,6 +473,13 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
   ) {
     throw new ClaimConfigError('CLAIM_CAMPAIGN_ID must be a positive uint256');
   }
+  return BigInt(campaignIdRaw);
+}
+
+export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
+  parseClaimEnvironment(env);
+  const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
+  const campaignId = parseClaimCampaignId(env);
   const poolIdRaw = env.CLAIM_POOL_ID?.trim() ?? '1';
   if (
     !/^[0-9]{1,78}$/.test(poolIdRaw) ||
@@ -578,7 +584,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
   return {
     environment: 'testnet',
     appDomain,
-    campaignId: BigInt(campaignIdRaw),
+    campaignId,
     poolId,
     signingEnabled: env.CLAIM_SIGNING_ENABLED?.trim() === 'true',
     signerProvider: providerRaw,

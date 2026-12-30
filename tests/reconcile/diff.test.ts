@@ -305,9 +305,9 @@ describe.skipIf(!databaseUrl)('reconcile lane: diff', () => {
       normal: 10n * E18,
       landed: [CHAIN_A, CHAIN_B],
     });
-    // A single stored row whose totals already carry a ghost chain (C) with no
-    // row of its own: the union keeps the stored ghost and never adds the
-    // request-set B.
+    // A stored row on A whose totals already carry a ghost chain (C) with no
+    // row of its own: re-running keeps the stored ghost via that row's totals
+    // and marks the verse incomplete, and never adds the request-set B.
     const ghost = verse({
       chainId: CHAIN_A,
       verseId: 51n,
@@ -317,9 +317,10 @@ describe.skipIf(!databaseUrl)('reconcile lane: diff', () => {
     const world = await setupWorld([fresh, ghost], { omniLimit: 0 });
     try {
       await insertFromVerse(pool, fresh);
+      await insertFromVerse(pool, ghost);
       await pool.query(
-        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
-         VALUES ('51', 'UUSD', false, ARRAY[$1, $2]::int[], 0)`,
+        `UPDATE verse_totals SET landed_chain_ids = ARRAY[$1, $2]::int[]
+         WHERE verse_id = '51'`,
         [CHAIN_A, CHAIN_C],
       );
       await insertFromVerse(pool, ghost);
