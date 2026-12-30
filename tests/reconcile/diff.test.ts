@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { type DirtyRef } from '../../src/ingest/dirty.ts';
 import { RECONCILE_STALE_MS } from '../../src/lanes/reconcile.ts';
 import {
   CHAIN_A,
@@ -363,6 +364,117 @@ describe.skipIf(!databaseUrl)('reconcile lane: diff', () => {
       expect(note?.mismatched).toBe(0);
       expect(note?.missing).toBe(0);
       expect(note?.chains.map((chain) => chain.chainId)).toEqual([CHAIN_B, CHAIN_A, CHAIN_C]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('batches structural mismatches into one enqueueOrReviveDirty call', async () => {
+    const firstMismatch = verse({ chainId: CHAIN_A, verseId: 60n, normal: 10n * E18 });
+    const secondMismatch = verse({ chainId: CHAIN_A, verseId: 61n, normal: 10n * E18 });
+    const healthy = verse({ chainId: CHAIN_A, verseId: 62n, normal: 10n * E18 });
+    const batches: DirtyRef[][] = [];
+    const world = await setupWorld([firstMismatch, secondMismatch, healthy], {
+      omniLimit: 0,
+      runIntervalMs: 0,
+      wrapDirty: (dirty) => ({
+        ...dirty,
+        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
+          batches.push([...refs]);
+          await dirty.enqueueOrReviveDirty?.(refs);
+        },
+      }),
+    });
+    try {
+      await insertFromVerse(pool, firstMismatch, {
+        holders: 999,
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      await insertFromVerse(pool, secondMismatch, {
+        holders: 888,
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      await insertFromVerse(pool, healthy, {
+        treasuryAssets: { UUSD: '1' },
+        treasuryUsd: '1.000000',
+      });
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 61, 'structure', 5, now() + interval '1 hour')`,
+        [CHAIN_A],
+      );
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 2, partial: false, errors: 0 });
+      expect(batches).toEqual([
+        [
+          { chainId: CHAIN_A, verseId: 60n, lane: 'structure' },
+          { chainId: CHAIN_A, verseId: 61n, lane: 'structure' },
+        ],
+      ]);
+      const revived = await pool.query<{ attempts: number; due: boolean }>(
+        `SELECT attempts, next_attempt_at <= now() AS due FROM dirty
+         WHERE chain_id = $1 AND verse_id = '61' AND lane = 'structure'`,
+        [CHAIN_A],
+      );
+      expect(revived.rows[0]).toEqual({ attempts: 0, due: true });
+
+      // Re-scanning an already-matching window must emit zero dirty writes.
+      batches.length = 0;
+      await pool.query(`DELETE FROM dirty`);
+      await pool.query(
+        `UPDATE verse_metrics SET local_holders = 0 WHERE chain_id = $1 AND verse_id IN ('60', '61')`,
+        [CHAIN_A],
+      );
+      const clean = await world.run();
+      expect(clean).toMatchObject({ fixed: 0, mismatched: 0, partial: false, errors: 0 });
+      expect(batches).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('holds the sample window when mismatch batch enqueue fails', async () => {
+    const graphRows = [1n, 2n, 3n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, normal: 10n * E18 }),
+    );
+    let failEnqueue = true;
+    const world = await setupWorld(graphRows, {
+      sampleSize: 2,
+      omniLimit: 0,
+      runIntervalMs: 0,
+      wrapDirty: (dirty) => ({
+        ...dirty,
+        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
+          if (failEnqueue) throw new Error('synthetic mismatch batch enqueue failure');
+          await dirty.enqueueOrReviveDirty?.(refs);
+        },
+      }),
+    });
+    try {
+      for (const graphRow of graphRows) {
+        await insertFromVerse(pool, graphRow, {
+          holders: 999,
+          treasuryAssets: { UUSD: '1' },
+          treasuryUsd: '1.000000',
+        });
+      }
+
+      const first = await world.run();
+      expect(first).toMatchObject({ fixed: 0, mismatched: 2, partial: true, errors: 1 });
+      expect(await dirtyRows(pool)).toEqual([]);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('0');
+
+      failEnqueue = false;
+      const second = await world.run();
+      expect(second).toMatchObject({ fixed: 0, mismatched: 2, partial: false, errors: 0 });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '1', lane: 'structure' },
+        { chain_id: CHAIN_A, verse_id: '2', lane: 'structure' },
+      ]);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
     } finally {
       await world.pool.end();
     }

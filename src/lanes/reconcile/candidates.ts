@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 
 import { queryWithRetry as query } from '../../db.ts';
-import { requeueDirty } from '../../ingest/dirty.ts';
+import { requeueDirtyBatch, type DirtyRef } from '../../ingest/dirty.ts';
 import type { VerseRow } from '../../ingest/graph.ts';
 import type { RaiseAssetResolver } from '../../metrics/treasury-assets.ts';
 
@@ -48,7 +48,7 @@ export async function loadCandidates(
   }
 }
 
-/** Compare the window against one Graph batch; queue each mismatch. */
+/** Compare the window against one Graph batch; queue mismatches in one batch. */
 export async function compareCandidates(
   deps: ReconcileDeps,
   log: Logger,
@@ -80,6 +80,7 @@ export async function compareCandidates(
   }
 
   let missingFromGraph = 0;
+  const mismatchRefs: DirtyRef[] = [];
   for (const candidate of candidates) {
     const graphRow = graphById.get(candidate.verse_id);
     if (graphRow === undefined) {
@@ -97,11 +98,7 @@ export async function compareCandidates(
     );
     if (fields.length === 0) continue;
     state.mismatched += 1;
-    try {
-      await requeueDirty(deps.dirty, chainId, BigInt(candidate.verse_id), 'structure');
-    } catch (error) {
-      fail(state, log, 'reconcile mismatch enqueue failed', error);
-    }
+    mismatchRefs.push({ chainId, verseId: BigInt(candidate.verse_id), lane: 'structure' });
     if (state.mismatches.length < MAX_REPORTED_MISMATCHES) {
       state.mismatches.push({
         chainId,
@@ -115,5 +112,14 @@ export async function compareCandidates(
   // consecutive-hold count); the comparator only records what it could not
   // verify.
   if (missingFromGraph > 0) state.graphMissing += missingFromGraph;
+  if (mismatchRefs.length > 0) {
+    try {
+      await requeueDirtyBatch(deps.dirty, mismatchRefs);
+    } catch (error) {
+      // Hold the sample window so a transient enqueue failure retries next round.
+      fail(state, log, 'reconcile mismatch enqueue failed; window not advanced', error);
+      return false;
+    }
+  }
   return true;
 }

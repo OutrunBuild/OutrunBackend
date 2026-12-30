@@ -896,6 +896,39 @@ describe.skipIf(!databaseUrl)('dirty store', () => {
     },
   );
 
+  it('orders enqueueOrReviveDirty rows by primary key and chunks at 1000 refs', async () => {
+    const calls: unknown[][] = [];
+    const fakePool = {
+      async query(_text: string, params: unknown[]) {
+        calls.push(params);
+        return { rows: [], rowCount: 0 };
+      },
+    } as unknown as Pool;
+    const store = createDirtyStore(fakePool);
+    const many: { chainId: number; verseId: bigint; lane: 'structure' | 'treasury' }[] = Array.from(
+      { length: 1_005 },
+      (_, index) => ({
+        chainId: index % 2 === 0 ? 421614 : 84532,
+        verseId: BigInt(1_005 - index),
+        lane: 'treasury',
+      }),
+    );
+    many.push(
+      { chainId: 421614, verseId: 5n, lane: 'structure' },
+      { chainId: 421614, verseId: 5n, lane: 'treasury' },
+    );
+
+    await store.enqueueOrReviveDirty?.(many);
+
+    expect(calls).toHaveLength(2);
+    // First chunk has 1000 refs × 3 params + 1 attempt cap; second has the remainder.
+    expect(calls[0]).toHaveLength(1_000 * 3 + 1);
+    expect(calls[1]).toHaveLength(6 * 3 + 1);
+    expect(calls[0]!.slice(0, 6)).toEqual([84532, '2', 'treasury', 84532, '4', 'treasury']);
+    const tailParams = calls[1]!.slice(0, -1);
+    expect(tailParams.slice(-6)).toEqual([421614, '1003', 'treasury', 421614, '1005', 'treasury']);
+  });
+
   itDb('stamps new invalidations and clears only rows the settle can cover', async () => {
     const store = createDirtyStore(pool);
     await pool.query(

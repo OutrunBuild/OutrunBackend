@@ -3,6 +3,7 @@ import { Writable } from 'node:stream';
 import { pino } from 'pino';
 import { Pool } from 'pg';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { type DirtyRef } from '../../src/ingest/dirty.ts';
 import type { VerseRow } from '../../src/ingest/graph.ts';
 import {
   CHAIN_A,
@@ -332,6 +333,120 @@ describe.skipIf(!databaseUrl)('reconcile lane: missing rows', () => {
         verse_id: '24',
         lane: 'treasury',
       });
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('batches missing-treasury repairs across chains into one enqueueOrReviveDirty call', async () => {
+    const first = verse({
+      chainId: CHAIN_A,
+      verseId: 31n,
+      stage: 'locked',
+      normal: 5n * E18,
+      holders: 1,
+      landed: [CHAIN_A],
+    });
+    const second = verse({
+      chainId: CHAIN_A,
+      verseId: 32n,
+      stage: 'locked',
+      normal: 5n * E18,
+      holders: 1,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    const batches: DirtyRef[][] = [];
+    const world = await setupWorld([first, second], {
+      governors: new Map([
+        ['421614:31', GOVERNOR],
+        ['84532:32', GOVERNOR],
+      ]),
+      omniLimit: 0,
+      runIntervalMs: 0,
+      wrapDirty: (dirty) => ({
+        ...dirty,
+        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
+          batches.push([...refs]);
+          await dirty.enqueueOrReviveDirty?.(refs);
+        },
+      }),
+    });
+    try {
+      await insertFromVerse(pool, first, { localSupply: 5n, treasuryUsd: null });
+      await insertFromVerse(pool, second, {
+        landed: [CHAIN_A, CHAIN_B],
+        localSupply: 5n,
+        treasuryUsd: null,
+      });
+      setSupply(world.ports, CHAIN_A, 31n, 5n);
+      setSupply(world.ports, CHAIN_A, 32n, 5n);
+
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0, partial: false, errors: 0 });
+      expect(batches).toEqual([
+        [
+          { chainId: CHAIN_A, verseId: 31n, lane: 'treasury' },
+          { chainId: CHAIN_B, verseId: 32n, lane: 'treasury' },
+        ],
+      ]);
+      expect((await reconcileNote(pool))?.treasuryQueued).toBe(2);
+
+      batches.length = 0;
+      await pool.query(
+        `UPDATE verse_totals SET treasury_assets = '{"UUSD":"1"}'::jsonb, treasury_usd = '1.000000'
+         WHERE verse_id IN ('31', '32')`,
+      );
+      const clean = await world.run();
+      expect(clean).toMatchObject({ fixed: 0, mismatched: 0, partial: false, errors: 0 });
+      expect(batches).toEqual([]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('holds the sample window without inflating treasuryQueued when batch enqueue fails', async () => {
+    const graphRows = [1n, 2n, 3n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, stage: 'locked', normal: 5n * E18, holders: 1 }),
+    );
+    let failEnqueue = true;
+    const world = await setupWorld(graphRows, {
+      governors: new Map([
+        ['421614:1', GOVERNOR],
+        ['421614:2', GOVERNOR],
+        ['421614:3', GOVERNOR],
+      ]),
+      sampleSize: 2,
+      omniLimit: 0,
+      runIntervalMs: 0,
+      wrapDirty: (dirty) => ({
+        ...dirty,
+        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
+          if (failEnqueue) throw new Error('synthetic treasury batch enqueue failure');
+          await dirty.enqueueOrReviveDirty?.(refs);
+        },
+      }),
+    });
+    try {
+      for (const graphRow of graphRows) {
+        await insertFromVerse(pool, graphRow, { localSupply: 5n, treasuryUsd: null });
+        setSupply(world.ports, CHAIN_A, graphRow.verseId, 5n);
+      }
+
+      const first = await world.run();
+      expect(first).toMatchObject({ fixed: 0, mismatched: 0, partial: true, errors: 1 });
+      expect((await reconcileNote(pool))?.treasuryQueued).toBe(0);
+      expect(await dirtyRows(pool)).toEqual([]);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('0');
+
+      failEnqueue = false;
+      const second = await world.run();
+      expect(second).toMatchObject({ fixed: 0, mismatched: 0, partial: false, errors: 0 });
+      expect((await reconcileNote(pool))?.treasuryQueued).toBe(2);
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '1', lane: 'treasury' },
+        { chain_id: CHAIN_A, verse_id: '2', lane: 'treasury' },
+      ]);
+      expect((await reconcileNote(pool))?.cursors[String(CHAIN_A)]?.sampleVerseId).toBe('3');
     } finally {
       await world.pool.end();
     }
