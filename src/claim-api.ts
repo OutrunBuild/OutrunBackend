@@ -180,6 +180,17 @@ export function shutdownClaimApi(deps: ClaimShutdownDeps): Promise<void> {
   return shutdown;
 }
 
+export async function ensureVoucherIdsBackfilled(pool: Pool): Promise<void> {
+  const missingBefore = await countMissingVoucherIds(pool);
+  if (missingBefore > 0) {
+    await backfillVoucherIds(pool);
+    const missingAfter = await countMissingVoucherIds(pool);
+    if (missingAfter > 0) {
+      throw new ClaimConfigError('claim_solana_allocation still has rows without voucher_id');
+    }
+  }
+}
+
 async function runServe(
   env: Record<string, string | undefined> = process.env,
   cliDeps: ClaimCliDeps = {},
@@ -190,14 +201,7 @@ async function runServe(
   const { service, server } = await runtimeFactory(env, logger, {
     createPool: cliDeps.createPool,
   });
-  const missingBefore = await countMissingVoucherIds(service.pool);
-  if (missingBefore > 0) {
-    await backfillVoucherIds(service.pool);
-  }
-  const missingAfter = await countMissingVoucherIds(service.pool);
-  if (missingAfter > 0) {
-    throw new ClaimConfigError('claim_solana_allocation still has rows without voucher_id');
-  }
+  await ensureVoucherIdsBackfilled(service.pool);
   await server.start();
   logger.info({ address: server.address() }, 'claim api listening');
   void service.validateStartup().then(

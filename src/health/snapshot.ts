@@ -65,10 +65,53 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   const generatedAt = new Date();
   const includeDataQuality = deps.includeDataQuality ?? true;
 
-  const heartbeats = await deps.pool.query<HeartbeatRow>(
-    `SELECT id, beat_at, note, EXTRACT(EPOCH FROM (now() - beat_at)) AS age_seconds
-     FROM service_heartbeat`,
-  );
+  const nullColumns = includeDataQuality
+    ? SORT_KEY_COLUMNS.map(
+        (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
+      ).join(', ')
+    : null;
+  const verseNullColumns = includeDataQuality
+    ? VERSE_SORT_KEY_COLUMNS.map(
+        (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
+      ).join(', ')
+    : null;
+  const [heartbeats, syncRows, ratioRows, verseRatioRows, dirtyRows] = await Promise.all([
+    deps.pool.query<HeartbeatRow>(
+      `SELECT id, beat_at, note, EXTRACT(EPOCH FROM (now() - beat_at)) AS age_seconds
+       FROM service_heartbeat`,
+    ),
+    deps.pool.query<SyncStateRow>(
+      `SELECT chain_id, backfill_done, last_activity_ts::text AS last_activity_ts,
+              last_activity_verse::text AS last_activity_verse,
+              scanned_through_ts::text AS scanned_through_ts, updated_at
+       FROM sync_state`,
+    ),
+    nullColumns === null
+      ? null
+      : deps.pool.query<Record<string, string | number>>(
+          `SELECT chain_id, count(*)::text AS total, ${nullColumns}
+           FROM verse_metrics GROUP BY chain_id ORDER BY chain_id`,
+        ),
+    verseNullColumns === null
+      ? null
+      : deps.pool.query<Record<string, string | number>>(
+          `SELECT count(*)::text AS total, ${verseNullColumns} FROM verse_totals`,
+        ),
+    deps.pool.query<{
+      lane: DirtyLane;
+      pending: string;
+      exhausted: string;
+    }>(
+      `SELECT lane,
+              count(*) FILTER (WHERE attempts < $1)::text AS pending,
+              count(*) FILTER (WHERE attempts >= $1)::text AS exhausted
+       FROM dirty
+       GROUP BY lane
+       ORDER BY lane`,
+      [DIRTY_MAX_ATTEMPTS],
+    ),
+  ]);
+
   const beatRow = heartbeats.rows.find((row) => row.id === WORKER_HEARTBEAT_ID);
   const beatAge = beatRow === undefined ? null : Number(beatRow.age_seconds);
   const beatAt = beatRow === undefined ? null : beatRow.beat_at.toISOString();
@@ -166,12 +209,6 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     };
   });
 
-  const syncRows = await deps.pool.query<SyncStateRow>(
-    `SELECT chain_id, backfill_done, last_activity_ts::text AS last_activity_ts,
-            last_activity_verse::text AS last_activity_verse,
-            scanned_through_ts::text AS scanned_through_ts, updated_at
-     FROM sync_state`,
-  );
   const byChain = new Map(syncRows.rows.map((row) => [row.chain_id, row]));
   let maxTs = 0n;
   for (const row of syncRows.rows) {
@@ -222,14 +259,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
 
   const sortKeyNullRatios: NullRatioEntry[] = [];
   const verseSortKeyNullRatios: VerseNullRatioEntry[] = [];
-  if (includeDataQuality) {
-    const nullColumns = SORT_KEY_COLUMNS.map(
-      (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
-    ).join(', ');
-    const ratioRows = await deps.pool.query<Record<string, string | number>>(
-      `SELECT chain_id, count(*)::text AS total, ${nullColumns}
-       FROM verse_metrics GROUP BY chain_id ORDER BY chain_id`,
-    );
+  if (ratioRows !== null) {
     for (const row of ratioRows.rows) {
       const rows = Number(row.total);
       if (rows <= 0) continue;
@@ -241,13 +271,8 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
         }
       }
     }
-
-    const verseNullColumns = VERSE_SORT_KEY_COLUMNS.map(
-      (column) => `count(*) FILTER (WHERE ${column} IS NULL)::text AS "null_${column}"`,
-    ).join(', ');
-    const verseRatioRows = await deps.pool.query<Record<string, string | number>>(
-      `SELECT count(*)::text AS total, ${verseNullColumns} FROM verse_totals`,
-    );
+  }
+  if (verseRatioRows !== null) {
     const verseRows = Number(verseRatioRows.rows[0]?.total ?? 0);
     if (verseRows > 0) {
       for (const column of VERSE_SORT_KEY_COLUMNS) {
@@ -260,19 +285,6 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     }
   }
 
-  const dirtyRows = await deps.pool.query<{
-    lane: DirtyLane;
-    pending: string;
-    exhausted: string;
-  }>(
-    `SELECT lane,
-            count(*) FILTER (WHERE attempts < $1)::text AS pending,
-            count(*) FILTER (WHERE attempts >= $1)::text AS exhausted
-     FROM dirty
-     GROUP BY lane
-     ORDER BY lane`,
-    [DIRTY_MAX_ATTEMPTS],
-  );
   const dirty: DirtyRetryState[] = dirtyRows.rows.map((row) => ({
     lane: row.lane,
     pending: Number(row.pending),

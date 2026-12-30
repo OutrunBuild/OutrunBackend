@@ -618,3 +618,52 @@ describe.skipIf(!databaseUrl)('claim store', () => {
     expect(rolledBack.rows[0]?.count).toBe('0');
   });
 });
+
+describe('listSolanaVoucherRowsForEvm voucher_id projection', () => {
+  it('reuses a.voucher_id lowercased and falls back to voucherIdFor when null', async () => {
+    const queries: string[] = [];
+    const pubkeyPresent = Buffer.alloc(32, 0x11);
+    const pubkeyMissing = Buffer.alloc(32, 0x22);
+    const storedUpper = `0x${'AB'.repeat(32)}`;
+    const db = {
+      query: async (sql: string) => {
+        queries.push(sql);
+        return {
+          rows: [
+            {
+              pool_id: '1',
+              solana_pubkey: pubkeyPresent,
+              base58_address: 'addr-present',
+              evm_address: FIXTURE_EVM_0,
+              created_at: '2026-01-01T00:00:00.000Z',
+              amount_usd: '10',
+              amount_wei: '10',
+              tier: 'T1',
+              protocols: [],
+              voucher_id: storedUpper,
+              voucher_tx_hash: null,
+            },
+            {
+              pool_id: '1',
+              solana_pubkey: pubkeyMissing,
+              base58_address: 'addr-missing',
+              evm_address: FIXTURE_EVM_0,
+              created_at: '2026-01-01T00:00:00.000Z',
+              amount_usd: '20',
+              amount_wei: '20',
+              tier: 'T2',
+              protocols: [],
+              voucher_id: null,
+              voucher_tx_hash: null,
+            },
+          ],
+        };
+      },
+    };
+
+    const rows = await listSolanaVoucherRowsForEvm(db as never, 'testnet', FIXTURE_EVM_0, 1n);
+    expect((queries[0] ?? '').split('FROM')[0]).toMatch(/\ba\.voucher_id\b/);
+    expect(rows[0]?.voucherId).toBe(storedUpper.toLowerCase());
+    expect(rows[1]?.voucherId).toBe(voucherIdFor(1n, `0x${pubkeyMissing.toString('hex')}` as Hex));
+  });
+});

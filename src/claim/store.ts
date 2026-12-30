@@ -978,6 +978,7 @@ export async function listSolanaVoucherRowsForEvm(
        a.amount_wei,
        a.tier,
        a.protocols,
+       a.voucher_id,
        v.tx_hash AS voucher_tx_hash
      FROM solana_binding b
      JOIN claim_solana_allocation a
@@ -997,6 +998,11 @@ export async function listSolanaVoucherRowsForEvm(
     const record = row as Record<string, unknown>;
     const poolId = BigInt(String(record.pool_id));
     const solanaPubkeyHex = toBytesHex(record.solana_pubkey);
+    const rawVoucherId = record.voucher_id;
+    const voucherId =
+      typeof rawVoucherId === 'string' && rawVoucherId.length > 0
+        ? (rawVoucherId.toLowerCase() as Hex)
+        : voucherIdFor(poolId, solanaPubkeyHex);
     return {
       poolId,
       solanaPubkeyHex,
@@ -1007,7 +1013,7 @@ export async function listSolanaVoucherRowsForEvm(
       amountWei: BigInt(String(record.amount_wei)),
       tier: String(record.tier),
       protocols: (record.protocols as string[] | null) ?? [],
-      voucherId: voucherIdFor(poolId, solanaPubkeyHex),
+      voucherId,
       txHash:
         record.voucher_tx_hash === null || record.voucher_tx_hash === undefined
           ? null
