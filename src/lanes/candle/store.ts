@@ -65,7 +65,13 @@ export async function advanceCandleSyncState(
            ELSE candle_sync_state.last_log_index
          END,
          last_swap_ts = GREATEST(candle_sync_state.last_swap_ts, EXCLUDED.last_swap_ts),
-         updated_at = now()`,
+         updated_at = now()
+     WHERE EXCLUDED.last_block_number > candle_sync_state.last_block_number
+        OR (
+          EXCLUDED.last_block_number = candle_sync_state.last_block_number
+          AND EXCLUDED.last_log_index > candle_sync_state.last_log_index
+        )
+        OR EXCLUDED.last_swap_ts > candle_sync_state.last_swap_ts`,
     [chainId, cursor.lastBlockNumber.toString(), cursor.lastLogIndex, cursor.lastSwapTs.toString()],
   );
 }
@@ -179,7 +185,6 @@ export async function upsertMinuteCandles(
   let written = 0;
   for (const batch of chunked(buckets, CANDLE_BATCH_ROWS)) {
     signal?.throwIfAborted();
-    if (pacer !== undefined) await pacer.pace(batch.length, signal);
     const params: unknown[] = [];
     const tuples = batch.map((row) => {
       params.push(
@@ -228,7 +233,9 @@ export async function upsertMinuteCandles(
           OR verse_candle_1m.last_swap_key  IS DISTINCT FROM EXCLUDED.last_swap_key`,
       params,
     );
-    written += res.rowCount ?? 0;
+    const rowCount = res.rowCount ?? 0;
+    written += rowCount;
+    if (pacer !== undefined && rowCount > 0) await pacer.pace(rowCount, signal);
   }
   return written;
 }
@@ -249,11 +256,12 @@ export async function rollupHourCandles(
   targets: readonly HourRollupTarget[],
   pacer?: Pacer,
   signal?: AbortSignal,
+  options?: { pruneEmptyHours?: boolean },
 ): Promise<number> {
+  const pruneEmptyHours = options?.pruneEmptyHours ?? true;
   let written = 0;
   for (const batch of chunked(targets, CANDLE_BATCH_ROWS)) {
     signal?.throwIfAborted();
-    if (pacer !== undefined) await pacer.pace(batch.length, signal);
     const params: unknown[] = [];
     const tuples = batch.map((t) => {
       params.push(t.chainId, t.verseId, t.hourStart.toString());
@@ -315,25 +323,32 @@ export async function rollupHourCandles(
           OR verse_candle_1h.last_swap_key  IS DISTINCT FROM EXCLUDED.last_swap_key`,
       params,
     );
-    written += res.rowCount ?? 0;
-    await query(
-      db,
-      `WITH targets(chain_id, verse_id, hour_start) AS (VALUES ${tuples.join(', ')})
-       DELETE FROM verse_candle_1h h
-       USING targets t
-       WHERE h.chain_id = t.chain_id
-         AND h.verse_id = t.verse_id
-         AND h.bucket_start = t.hour_start
-         AND NOT EXISTS (
-           SELECT 1
-           FROM verse_candle_1m c
-           WHERE c.chain_id = t.chain_id
-             AND c.verse_id = t.verse_id
-             AND c.bucket_start >= t.hour_start
-             AND c.bucket_start < t.hour_start + INTERVAL '1 hour'
-         )`,
-      params,
-    );
+    const upsertCount = res.rowCount ?? 0;
+    written += upsertCount;
+    let deleteCount = 0;
+    if (pruneEmptyHours) {
+      const deleted = await query(
+        db,
+        `WITH targets(chain_id, verse_id, hour_start) AS (VALUES ${tuples.join(', ')})
+         DELETE FROM verse_candle_1h h
+         USING targets t
+         WHERE h.chain_id = t.chain_id
+           AND h.verse_id = t.verse_id
+           AND h.bucket_start = t.hour_start
+           AND NOT EXISTS (
+             SELECT 1
+             FROM verse_candle_1m c
+             WHERE c.chain_id = t.chain_id
+               AND c.verse_id = t.verse_id
+               AND c.bucket_start >= t.hour_start
+               AND c.bucket_start < t.hour_start + INTERVAL '1 hour'
+           )`,
+        params,
+      );
+      deleteCount = deleted.rowCount ?? 0;
+    }
+    const billed = upsertCount + deleteCount;
+    if (pacer !== undefined && billed > 0) await pacer.pace(billed, signal);
   }
   return written;
 }
