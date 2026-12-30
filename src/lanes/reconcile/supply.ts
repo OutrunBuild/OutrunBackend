@@ -10,6 +10,46 @@ import { SUPPLY_PAGE_SQL } from './sql.ts';
 import { fail } from './state.ts';
 import type { ChainReportState, ReconcileDeps, SupplyPageRow } from './types.ts';
 
+// One atomic statement commits the page's supply writes and price nudges
+// together, so a failure rolls the whole page back for the next daily pass
+// instead of leaving supply updated without its recompute. Locking
+// verse_metrics in ascending verse_id order (and ordering the dirty upsert
+// the same way) keeps lock order aligned with other ordered batch writers;
+// against unordered writers, a deadlock still relies on queryWithRetry's
+// single 40P01 retry (and aborts the chain pass if it recurs).
+// The upsert mirrors enqueueOrReviveDirty: a fresh invalidation, and
+// attempts reset only at the cap.
+const SUPPLY_BATCH_UPDATE_SQL = `
+  WITH input AS (
+    SELECT verse_id, local_supply
+    FROM unnest($2::numeric[], $3::numeric[]) AS v(verse_id, local_supply)
+  ),
+  locked AS (
+    SELECT m.verse_id
+    FROM verse_metrics m
+    WHERE m.chain_id = $1::int
+      AND m.verse_id = ANY($2::numeric[])
+    ORDER BY m.verse_id ASC
+    FOR NO KEY UPDATE
+  ),
+  updated AS (
+    UPDATE verse_metrics m
+    SET local_supply = i.local_supply, updated_at = now()
+    FROM input i
+    JOIN locked l ON l.verse_id = i.verse_id
+    WHERE m.chain_id = $1::int AND m.verse_id = i.verse_id
+    RETURNING m.verse_id
+  )
+  INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+  SELECT $1::int, updated.verse_id, 'price', 0, now()
+  FROM updated
+  ORDER BY updated.verse_id ASC
+  ON CONFLICT (chain_id, verse_id, lane) DO UPDATE
+  SET invalidated_at = now(),
+      attempts = CASE WHEN dirty.attempts >= $4::int THEN 0 ELSE dirty.attempts END,
+      next_attempt_at = CASE WHEN dirty.attempts >= $4::int THEN now() ELSE dirty.next_attempt_at END
+  RETURNING verse_id::text`;
+
 // ---------------------------------------------------------------------------
 // Daily totalSupply re-read
 // ---------------------------------------------------------------------------
@@ -56,35 +96,30 @@ export async function refreshSupplies(
       return;
     }
     await readPacer.pace(verseIds.length, deps.signal);
-    let updated = 0;
+    const updates: { verseId: bigint; verseIdText: string; supply: string }[] = [];
     for (const row of page.rows) {
       const value = read.get(row.verse_id);
       if (value === undefined || value === null) continue;
       if (row.local_supply !== null && BigInt(row.local_supply) === value) continue;
-      // The supply write and its price nudge must not diverge: one statement
-      // commits both, so a failure leaves the row stale for the next daily
-      // pass instead of updating supply without its recompute. The upsert
-      // mirrors enqueueOrReviveDirty: a fresh invalidation, and attempts reset
-      // only at the cap.
-      await query(
-        deps.pool,
-        `WITH updated AS (
-           UPDATE verse_metrics
-           SET local_supply = $3::numeric, updated_at = now()
-           WHERE chain_id = $1 AND verse_id = $2::numeric
-           RETURNING verse_id
-         )
-         INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
-         SELECT $1::int, updated.verse_id, 'price', 0, now()
-         FROM updated
-         ON CONFLICT (chain_id, verse_id, lane) DO UPDATE
-         SET invalidated_at = now(),
-             attempts = CASE WHEN dirty.attempts >= $4::int THEN 0 ELSE dirty.attempts END,
-             next_attempt_at = CASE WHEN dirty.attempts >= $4::int THEN now() ELSE dirty.next_attempt_at END`,
-        [chainId, row.verse_id, value.toString(), DIRTY_MAX_ATTEMPTS],
+      updates.push({
+        verseId: BigInt(row.verse_id),
+        verseIdText: row.verse_id,
+        supply: value.toString(),
+      });
+    }
+    let updated = 0;
+    if (updates.length > 0) {
+      updates.sort((left, right) =>
+        left.verseId < right.verseId ? -1 : left.verseId > right.verseId ? 1 : 0,
       );
-      state.supplyUpdated += 1;
-      updated += 1;
+      const result = await query<{ verse_id: string }>(deps.pool, SUPPLY_BATCH_UPDATE_SQL, [
+        chainId,
+        updates.map((item) => item.verseIdText),
+        updates.map((item) => item.supply),
+        DIRTY_MAX_ATTEMPTS,
+      ]);
+      updated = result.rows.length;
+      state.supplyUpdated += updated;
     }
     await writePacer.pace(updated, deps.signal);
     cursor = page.rows[page.rows.length - 1]!.verse_id;
