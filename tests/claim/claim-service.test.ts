@@ -38,6 +38,7 @@ import {
   cleanupDir,
   createHarness,
   createProductionSnapshotDir,
+  deferred,
   encodeBase58,
   fixtureAccount,
   merkleClaimedLog,
@@ -647,6 +648,192 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       );
       expect(config.solana.status).toBe('unavailable');
       expect(config.claimChains.find((chain) => chain.chainId === 84532)?.status).toBe('active');
+    });
+
+    it('coalesces concurrent getConfig reads when cache is enabled and disabled', async () => {
+      const pool = getPool();
+      const waitForCondition = async (predicate: () => boolean): Promise<void> => {
+        const deadline = Date.now() + 3000;
+        while (!predicate()) {
+          if (Date.now() > deadline) throw new Error('timed out waiting for RPC');
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+      };
+
+      const cached = await createHarness(pool, { startupCacheMs: 60_000 });
+      const cachedGate = deferred<void>();
+      cached.chains.ethereum.setGate('readDistributorPaused', cachedGate.promise);
+      cached.chains.base.setGate('readDistributorPaused', cachedGate.promise);
+      const cachedCalls = Array.from({ length: 5 }, () => cached.service.getConfig());
+      await waitForCondition(
+        () =>
+          cached.chains.ethereum.count('readDistributorPaused') === 1 &&
+          cached.chains.base.count('readDistributorPaused') === 1,
+      );
+      cachedGate.resolve();
+      const cachedResults = await Promise.all(cachedCalls);
+      for (const result of cachedResults) expect(result).toEqual(cachedResults[0]);
+      expect(cached.chains.ethereum.count('readCampaign')).toBe(1);
+      expect(cached.chains.ethereum.count('readVoucherPool')).toBe(1);
+      expect(cached.chains.ethereum.count('readDistributorPaused')).toBe(1);
+      expect(cached.chains.base.count('readCampaign')).toBe(1);
+      expect(cached.chains.base.count('readDistributorPaused')).toBe(1);
+
+      await cached.service.getConfig();
+      expect(cached.chains.ethereum.count('readCampaign')).toBe(1);
+      expect(cached.chains.base.count('readCampaign')).toBe(1);
+
+      const uncached = await createHarness(pool, { startupCacheMs: 0 });
+      const uncachedGate = deferred<void>();
+      uncached.chains.ethereum.setGate('readDistributorPaused', uncachedGate.promise);
+      uncached.chains.base.setGate('readDistributorPaused', uncachedGate.promise);
+      const uncachedCalls = Array.from({ length: 5 }, () => uncached.service.getConfig());
+      await waitForCondition(
+        () =>
+          uncached.chains.ethereum.count('readDistributorPaused') === 1 &&
+          uncached.chains.base.count('readDistributorPaused') === 1,
+      );
+      uncachedGate.resolve();
+      const uncachedResults = await Promise.all(uncachedCalls);
+      for (const result of uncachedResults) expect(result).toEqual(uncachedResults[0]);
+      expect(uncached.chains.ethereum.count('readCampaign')).toBe(1);
+      expect(uncached.chains.ethereum.count('readVoucherPool')).toBe(1);
+      expect(uncached.chains.ethereum.count('readDistributorPaused')).toBe(1);
+      expect(uncached.chains.base.count('readCampaign')).toBe(1);
+      expect(uncached.chains.base.count('readDistributorPaused')).toBe(1);
+
+      await uncached.service.getConfig();
+      expect(uncached.chains.ethereum.count('readCampaign')).toBe(2);
+      expect(uncached.chains.ethereum.count('readVoucherPool')).toBe(2);
+      expect(uncached.chains.ethereum.count('readDistributorPaused')).toBe(2);
+      expect(uncached.chains.base.count('readCampaign')).toBe(2);
+      expect(uncached.chains.base.count('readDistributorPaused')).toBe(2);
+    });
+
+    it('prevents invalidated in-flight getConfig reads from overwriting cache and forces fresh reads', async () => {
+      const pool = getPool();
+      const waitForCondition = async (predicate: () => boolean): Promise<void> => {
+        const deadline = Date.now() + 3000;
+        while (!predicate()) {
+          if (Date.now() > deadline) throw new Error('timed out waiting for RPC');
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+      };
+
+      const harness = await createHarness(pool, { startupCacheMs: 60_000 });
+      const staleGate = deferred<void>();
+      harness.chains.ethereum.setGate('readCampaign', staleGate.promise);
+      const staleCall = harness.service.getConfig();
+      await waitForCondition(
+        () =>
+          harness.chains.ethereum.count('readCampaign') === 1 &&
+          harness.chains.ethereum.count('readDistributorPaused') === 1 &&
+          harness.chains.ethereum.count('readVoucherPool') === 1,
+      );
+
+      await harness.service.activateSnapshot({ approvedBy: 'ops', approvalRef: 'ref-1' });
+      harness.chains.ethereum.distributorPaused = true;
+      harness.chains.ethereum.setGate('readCampaign', null);
+
+      const freshCall = await harness.service.getConfig();
+      expect(freshCall.claimChains.find((chain) => chain.chainId === 11155111)?.status).toBe(
+        'paused',
+      );
+      expect(freshCall.solana.status).toBe('paused');
+      expect(harness.chains.ethereum.count('readCampaign')).toBe(2);
+
+      staleGate.resolve();
+      const staleResult = await staleCall;
+      expect(staleResult.claimChains.find((chain) => chain.chainId === 11155111)?.status).toBe(
+        'active',
+      );
+
+      const afterStale = await harness.service.getConfig();
+      expect(afterStale.claimChains.find((chain) => chain.chainId === 11155111)?.status).toBe(
+        'paused',
+      );
+      expect(harness.chains.ethereum.count('readCampaign')).toBe(2);
+
+      const secondGate = deferred<void>();
+      await harness.service.activateSnapshot({ approvedBy: 'ops', approvalRef: 'ref-2' });
+      harness.chains.ethereum.distributorPaused = false;
+      harness.chains.ethereum.setGate('readCampaign', secondGate.promise);
+      const orphanedCall = harness.service.getConfig();
+      await waitForCondition(
+        () =>
+          harness.chains.ethereum.count('readCampaign') === 3 &&
+          harness.chains.ethereum.count('readDistributorPaused') === 3,
+      );
+
+      await harness.service.activateSnapshot({ approvedBy: 'ops', approvalRef: 'ref-3' });
+      harness.chains.ethereum.distributorPaused = true;
+      harness.chains.ethereum.setGate('readCampaign', null);
+      secondGate.resolve();
+      const orphanedResult = await orphanedCall;
+      expect(orphanedResult.claimChains.find((chain) => chain.chainId === 11155111)?.status).toBe(
+        'active',
+      );
+
+      const reloaded = await harness.service.getConfig();
+      expect(reloaded.claimChains.find((chain) => chain.chainId === 11155111)?.status).toBe(
+        'paused',
+      );
+      expect(harness.chains.ethereum.count('readCampaign')).toBe(4);
+    });
+
+    it('clears in-flight getConfig on rejection without caching or unhandled rejections', async () => {
+      const pool = getPool();
+      const waitForCondition = async (predicate: () => boolean): Promise<void> => {
+        const deadline = Date.now() + 3000;
+        while (!predicate()) {
+          if (Date.now() > deadline) throw new Error('timed out waiting for RPC');
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+      };
+
+      const harness = await createHarness(pool, { startupCacheMs: 60_000 });
+      const originalAppDomain = harness.config.appDomain;
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        Object.defineProperty(harness.config, 'appDomain', {
+          configurable: true,
+          enumerable: true,
+          get: () => {
+            throw new Error('config build failure');
+          },
+        });
+        const gate = deferred<void>();
+        harness.chains.ethereum.setGate('readDistributorPaused', gate.promise);
+        const pending = Array.from({ length: 3 }, () => harness.service.getConfig());
+        await waitForCondition(() => harness.chains.ethereum.count('readDistributorPaused') === 1);
+        gate.resolve();
+        const settled = await Promise.allSettled(pending);
+        expect(settled).toHaveLength(3);
+        for (const outcome of settled) {
+          expect(outcome.status).toBe('rejected');
+          expect((outcome as PromiseRejectedResult).reason).toMatchObject({
+            message: 'config build failure',
+          });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(unhandled).toEqual([]);
+
+        Object.defineProperty(harness.config, 'appDomain', {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: originalAppDomain,
+        });
+        const recovered = await harness.service.getConfig();
+        expect(recovered.appDomain).toBe(originalAppDomain);
+        expect(harness.chains.ethereum.count('readDistributorPaused')).toBe(2);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
     });
 
     it('validates chain configuration and reports every startup issue family', async () => {
