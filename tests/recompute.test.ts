@@ -12,13 +12,18 @@ import { fileURLToPath } from 'node:url';
 import { pino } from 'pino';
 import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { loadConfig } from '../src/config.ts';
-import { createDirtyStore } from '../src/ingest/dirty.ts';
+import { createDirtyStore, type DirtyRow, type DirtyStore } from '../src/ingest/dirty.ts';
 import { createGraphReader, type GraphReader } from '../src/ingest/graph.ts';
 import { createWatermarkStore } from '../src/ingest/watermark.ts';
-import { createRecomputeServer, RECOMPUTE_PORT, type RecomputeDeps } from '../src/recompute.ts';
+import {
+  createRecomputeServer,
+  RECOMPUTE_PORT,
+  scopedDirtyStore,
+  type RecomputeDeps,
+} from '../src/recompute.ts';
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 const CHAIN_A = 421614;
@@ -37,6 +42,100 @@ const silentLogger = pino({ enabled: false });
 describe('RECOMPUTE_PORT', () => {
   it('pins the loopback endpoint port at 4176', () => {
     expect(RECOMPUTE_PORT).toBe(4176);
+  });
+});
+
+describe('scopedDirtyStore', () => {
+  const targetRow: DirtyRow = {
+    chainId: CHAIN_A,
+    verseId: 7n,
+    lane: 'structure',
+    attempts: 2,
+    nextAttemptAt: new Date(1_000),
+    lastError: 'prior failure',
+  };
+
+  function mockBase(overrides: Partial<DirtyStore> = {}) {
+    const takeDirty = vi.fn<DirtyStore['takeDirty']>(async () => []);
+    const getDirty = vi.fn<NonNullable<DirtyStore['getDirty']>>(async () => targetRow);
+    const base: DirtyStore = {
+      enqueueDirty: vi.fn(async () => {}),
+      takeDirty,
+      getDirty,
+      markDirtyFailed: vi.fn(async () => {}),
+      clearDirty: vi.fn(async () => {}),
+      invalidateDirty: vi.fn(async () => 0),
+      ...overrides,
+    };
+    return { base, takeDirty, getDirty };
+  }
+
+  it('returns [] for a non-positive limit without querying the backing store', async () => {
+    const { base, takeDirty, getDirty } = mockBase();
+    const scoped = scopedDirtyStore(base, CHAIN_A, 7n);
+    expect(await scoped.takeDirty('structure', 0)).toEqual([]);
+    expect(await scoped.takeDirty('structure', -1)).toEqual([]);
+    expect(getDirty).not.toHaveBeenCalled();
+    expect(takeDirty).not.toHaveBeenCalled();
+  });
+
+  it('uses getDirty for the target primary key and preserves retry state', async () => {
+    const { base, takeDirty, getDirty } = mockBase();
+    const scoped = scopedDirtyStore(base, CHAIN_A, 7n);
+    expect(await scoped.takeDirty('structure', 500)).toEqual([targetRow]);
+    expect(getDirty).toHaveBeenCalledWith(CHAIN_A, 7n, 'structure');
+    expect(takeDirty).not.toHaveBeenCalled();
+  });
+
+  it('returns a forced row when getDirty returns null or the chain is excluded', async () => {
+    const nullGetDirty = vi.fn<NonNullable<DirtyStore['getDirty']>>(async () => null);
+    const { base, takeDirty } = mockBase({ getDirty: nullGetDirty });
+    const scoped = scopedDirtyStore(base, CHAIN_A, 7n);
+    const forced = {
+      chainId: CHAIN_A,
+      verseId: 7n,
+      lane: 'structure' as const,
+      attempts: 0,
+      nextAttemptAt: new Date(0),
+      lastError: null,
+    };
+    expect(await scoped.takeDirty('structure', 500)).toEqual([forced]);
+    expect(nullGetDirty).toHaveBeenCalledTimes(1);
+    expect(takeDirty).not.toHaveBeenCalled();
+
+    const excludedMock = mockBase();
+    const excluded = scopedDirtyStore(excludedMock.base, CHAIN_A, 7n);
+    expect(await excluded.takeDirty('structure', 500, { excludeChainIds: [CHAIN_A] })).toEqual([
+      forced,
+    ]);
+    expect(excludedMock.getDirty).not.toHaveBeenCalled();
+    expect(excludedMock.takeDirty).not.toHaveBeenCalled();
+  });
+
+  it('falls back to takeDirty when getDirty is absent', async () => {
+    const otherRow: DirtyRow = { ...targetRow, verseId: 99n };
+    const takeDirty = vi.fn<DirtyStore['takeDirty']>(async () => [otherRow, targetRow]);
+    const { base } = mockBase({ getDirty: undefined, takeDirty });
+    const scoped = scopedDirtyStore(base, CHAIN_A, 7n);
+    expect(await scoped.takeDirty('structure', 500)).toEqual([targetRow]);
+    expect(takeDirty).toHaveBeenCalledWith('structure', 500, undefined);
+
+    const miss = vi.fn<DirtyStore['takeDirty']>(async () => [otherRow]);
+    const scopedMiss = scopedDirtyStore(
+      mockBase({ getDirty: undefined, takeDirty: miss }).base,
+      CHAIN_A,
+      7n,
+    );
+    expect(await scopedMiss.takeDirty('structure', 500)).toEqual([
+      {
+        chainId: CHAIN_A,
+        verseId: 7n,
+        lane: 'structure',
+        attempts: 0,
+        nextAttemptAt: new Date(0),
+        lastError: null,
+      },
+    ]);
   });
 });
 
@@ -412,6 +511,70 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
       'SELECT count(*)::text AS count FROM threshold_state',
     );
     expect(marker.rows[0]?.count).toBe('0');
+  });
+
+  it('uses single-row dirty lookups and skips readWatermark when 500+ dirty rows exist', async () => {
+    const world = await setupWorld([
+      fakeVerse({ verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18, leverage: 4n * E18 }),
+    ]);
+    await world.pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at, last_error)
+       SELECT $1, g::numeric, l, 0, now() - interval '1 hour', 'seed error'
+       FROM generate_series(1001, 1500) AS g
+       CROSS JOIN (VALUES ('structure'), ('price')) AS lanes(l)`,
+      [CHAIN_A],
+    );
+    await world.pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at, last_error)
+       VALUES ($1, 7, 'structure', 2, now() - interval '1 second', 'old struct err')`,
+      [CHAIN_A],
+    );
+
+    const dirtyRowCounts: number[] = [];
+    const origQuery = world.pool.query.bind(world.pool);
+    const querySpy = vi.spyOn(world.pool, 'query').mockImplementation((async (
+      textOrConfig: string | { text: string },
+      values?: unknown[],
+    ) => {
+      const res = await origQuery(textOrConfig as never, values as never);
+      const sql = typeof textOrConfig === 'string' ? textOrConfig : textOrConfig.text;
+      if (sql.includes('SELECT') && sql.includes('FROM dirty')) {
+        dirtyRowCounts.push(res.rowCount ?? res.rows.length);
+      }
+      return res;
+    }) as typeof world.pool.query);
+    const readWatermarkSpy = vi.spyOn(world.deps.structure.watermark, 'readWatermark');
+
+    const response = await world.post({ chainId: CHAIN_A, verseId: '7' });
+    querySpy.mockRestore();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(dirtyRowCounts).toEqual([1, 1]);
+    expect(readWatermarkSpy).not.toHaveBeenCalled();
+    expect(await metricsRow(world.pool, 7n)).toMatchObject({
+      size_uasset: (14n * E18).toString(),
+      market_cap_uasset: 35_000_000_000_000_000_000n.toString(),
+    });
+  });
+
+  it('recomputes a verse whose dirty rows are backed off or exhausted', async () => {
+    const world = await setupWorld([
+      fakeVerse({ verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+      fakeVerse({ verseId: 8n, ts: 1_700_000_200n, normal: 3n * E18 }),
+    ]);
+    await world.pool.query(
+      `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at, last_error)
+       VALUES ($1, 7, 'structure', 2, now() + interval '1 hour', 'backoff'),
+              ($1, 7, 'price', 2, now() + interval '1 hour', 'backoff'),
+              ($1, 8, 'structure', 5, now() - interval '1 second', 'exhausted'),
+              ($1, 8, 'price', 5, now() - interval '1 second', 'exhausted')`,
+      [CHAIN_A],
+    );
+
+    expect((await world.post({ chainId: CHAIN_A, verseId: '7' })).status).toBe(200);
+    expect((await world.post({ chainId: CHAIN_A, verseId: '8' })).status).toBe(200);
+    expect(await metricsRow(world.pool, 7n)).toMatchObject({ size_uasset: (10n * E18).toString() });
+    expect(await metricsRow(world.pool, 8n)).toMatchObject({ size_uasset: (3n * E18).toString() });
   });
 
   it('rejects a wrong or missing token with 401 and writes nothing', async () => {

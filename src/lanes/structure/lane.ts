@@ -87,20 +87,22 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
   }
   let written = await drainDirty(ctx);
   let scanned = 0;
-  for (const chainId of chains) {
-    if (ctx.notReady.has(chainId)) continue;
-    try {
-      const result = await scanChain(ctx, chainId);
-      scanned += result.scanned;
-      written += result.written;
-    } catch (error) {
-      if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-      // Each fully written page advances the watermark; a failed page leaves
-      // the bookmark there, so the next round resumes from that page.
-      log.error(
-        { chainId, error: errorMessage(error) },
-        'structure scan failed for chain; watermark kept at the last written page',
-      );
+  if (deps.scanChanges !== false) {
+    for (const chainId of chains) {
+      if (ctx.notReady.has(chainId)) continue;
+      try {
+        const result = await scanChain(ctx, chainId);
+        scanned += result.scanned;
+        written += result.written;
+      } catch (error) {
+        if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+        // Each fully written page advances the watermark; a failed page leaves
+        // the bookmark there, so the next round resumes from that page.
+        log.error(
+          { chainId, error: errorMessage(error) },
+          'structure scan failed for chain; watermark kept at the last written page',
+        );
+      }
     }
   }
   return notReady.length > 0 ? { scanned, written, notReady } : { scanned, written };

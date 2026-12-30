@@ -56,6 +56,12 @@ export type DirtyStore = {
     limit: number,
     options?: { excludeChainIds?: readonly number[] },
   ): Promise<DirtyRow[]>;
+  /**
+   * Due row for one `(chain_id, verse_id, lane)` primary key: attempts below
+   * the cap and backoff elapsed, or null when missing, backed off, or
+   * exhausted.
+   */
+  getDirty?(chainId: number, verseId: bigint, lane: DirtyLane): Promise<DirtyRow | null>;
   /** Report failure: attempts += 1, exponential backoff, record the error. */
   markDirtyFailed(rows: readonly DirtyRow[], error: string): Promise<void>;
   /**
@@ -191,6 +197,17 @@ export function createDirtyStore(
         [lane, DIRTY_MAX_ATTEMPTS, limit, [...(options?.excludeChainIds ?? [])]],
       );
       return rows.map(toDirtyRow);
+    },
+
+    async getDirty(chainId, verseId, lane) {
+      const { rows } = await pool.query<DirtySelectRow>(
+        `SELECT chain_id, verse_id, lane, attempts, next_attempt_at, last_error
+         FROM dirty
+         WHERE chain_id = $1::int AND verse_id = $2::numeric AND lane = $3::text
+           AND attempts < $4 AND next_attempt_at <= now()`,
+        [chainId, verseId.toString(), lane, DIRTY_MAX_ATTEMPTS],
+      );
+      return rows[0] === undefined ? null : toDirtyRow(rows[0]);
     },
 
     async markDirtyFailed(rows, error) {
