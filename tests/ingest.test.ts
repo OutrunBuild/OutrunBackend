@@ -486,6 +486,81 @@ describe('createGraphReader / fetchChangedVerses', () => {
   });
 });
 
+describe('createGraphReader / fetchVerseIds', () => {
+  const dataset = buildDataset();
+  const sortedIds = [...dataset].sort(byKeyset).map((row) => row.id);
+  let graph: FakeGraph;
+
+  beforeAll(async () => {
+    graph = await startFakeGraph(keysetHandler(dataset));
+  });
+
+  afterAll(async () => {
+    await graph.close();
+  });
+
+  it('walks 1500 rows with tie groups selecting only id, verseId, and lastActivityAt', async () => {
+    const reader = createGraphReader(loadConfig(envPointingAt(graph.url)));
+    const collected: string[] = [];
+    const pageLengths: number[] = [];
+    let huge: unknown = null;
+
+    for await (const page of reader.fetchVerseIds!(421614, 0n, '')) {
+      pageLengths.push(page.verses.length);
+      expect(page.headBlock).toBe(424242n);
+      for (const row of page.verses) {
+        expect(Object.keys(row).sort()).toEqual(['chainId', 'id', 'lastActivityAt', 'verseId']);
+        collected.push(row.id);
+        if (row.verseId > 1n << 199n) huge = row;
+      }
+    }
+
+    expect(pageLengths).toEqual([999, 3, 498]);
+    expect(graph.requests).toHaveLength(3);
+    expect(collected).toEqual(sortedIds);
+    expect(huge).toEqual({
+      id: `421614-${((1n << 200n) + 7n).toString()}`,
+      chainId: 421614,
+      verseId: (1n << 200n) + 7n,
+      lastActivityAt: BigInt(dataset[1499]!.lastActivityAt),
+    });
+    for (const request of graph.requests) {
+      expect(request.query).toContain('ChangedVerseIds');
+      const block = /verses\([^)]*\)\s*\{([^}]*)\}/.exec(request.query);
+      expect(block?.[1]?.trim().split(/\s+/)).toEqual(['id', 'verseId', 'lastActivityAt']);
+    }
+  });
+
+  it('rejects a tie page that is not id-ordered', async () => {
+    const rows: FakeVerse[] = [
+      { ...buildDataset()[0]!, id: '421614-10', verseId: '10', lastActivityAt: '100' },
+      { ...buildDataset()[0]!, id: '421614-9', verseId: '9', lastActivityAt: '100' },
+    ];
+    const unordered = await startFakeGraph((variables, query) => ({
+      body: {
+        data: {
+          verses: (variables.ts === undefined ? rows : [...rows].reverse()).map((row) =>
+            pickRequested(query, row),
+          ),
+          _meta: { block: { number: '1' } },
+        },
+      },
+    }));
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(unordered.url)));
+      await expect(
+        (async () => {
+          for await (const _page of reader.fetchVerseIds!(421614, 0n, '', 2)) {
+            // drain
+          }
+        })(),
+      ).rejects.toThrow(/not id-ordered/);
+    } finally {
+      await unordered.close();
+    }
+  });
+});
+
 describe('createGraphReader / fetchVersesByIds', () => {
   const dataset = buildDataset();
   let graph: FakeGraph;

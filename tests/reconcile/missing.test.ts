@@ -336,4 +336,114 @@ describe.skipIf(!databaseUrl)('reconcile lane: missing rows', () => {
       await world.pool.end();
     }
   });
+
+  it('skips fetchVersesByIds when the slim walk finds no missing rows', async () => {
+    const rows = [31n, 32n].map((verseId) =>
+      verse({ chainId: CHAIN_A, verseId, landed: [CHAIN_A] }),
+    );
+    const world = await setupWorld(rows, { sampleSize: 0, omniLimit: 0, runIntervalMs: 0 });
+    try {
+      for (const row of rows) {
+        await insertFromVerse(pool, row);
+      }
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 0, mismatched: 0, errors: 0, partial: false });
+      expect(world.fake.walks).toContain(CHAIN_A);
+      expect(world.fake.batches).toEqual([]);
+      const chain = (await reconcileNote(pool))?.chains.find((entry) => entry.chainId === CHAIN_A);
+      expect(chain?.graphRows).toBe(2);
+      expect(chain?.missing).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('fetches full rows via fetchVersesByIds only for missing ids and keeps graphRows', async () => {
+    const present = verse({ chainId: CHAIN_A, verseId: 41n, landed: [CHAIN_A] });
+    const missingA = verse({
+      chainId: CHAIN_A,
+      verseId: 42n,
+      normal: 9n * E18,
+      landed: [CHAIN_A],
+      ts: 1_700_000_010n,
+    });
+    const missingB = verse({
+      chainId: CHAIN_A,
+      verseId: 43n,
+      normal: 11n * E18,
+      landed: [CHAIN_A],
+      ts: 1_700_000_020n,
+    });
+    const world = await setupWorld([present, missingA, missingB], {
+      sampleSize: 0,
+      omniLimit: 0,
+      runIntervalMs: 0,
+    });
+    try {
+      await insertFromVerse(pool, present);
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 2, mismatched: 0, errors: 0, partial: false });
+      expect(world.fake.batches).toEqual([{ chainId: CHAIN_A, verseIds: ['42', '43'] }]);
+      expect((await storedRow(pool, CHAIN_A, 42n))?.genesis_raised).toBe((9n * E18).toString());
+      expect((await storedRow(pool, CHAIN_A, 43n))?.genesis_raised).toBe((11n * E18).toString());
+      const chain = (await reconcileNote(pool))?.chains.find((entry) => entry.chainId === CHAIN_A);
+      expect(chain?.graphRows).toBe(3);
+      expect(chain?.missing).toBe(2);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('skips missing ids omitted by fetchVersesByIds without failing the page', async () => {
+    const warnings: { verseId?: string; msg?: string }[] = [];
+    const logger = pino(
+      { level: 'warn' },
+      new Writable({
+        write(chunk, _encoding, callback) {
+          warnings.push(JSON.parse(chunk.toString()) as { verseId?: string; msg?: string });
+          callback();
+        },
+      }),
+    );
+    const returned = verse({ chainId: CHAIN_A, verseId: 51n, normal: 5n * E18, landed: [CHAIN_A] });
+    const vanished = verse({ chainId: CHAIN_A, verseId: 52n, normal: 6n * E18, landed: [CHAIN_A] });
+    const world = await setupWorld([returned, vanished], {
+      sampleSize: 0,
+      omniLimit: 0,
+      runIntervalMs: 0,
+      logger,
+    });
+    try {
+      const underlying = world.fake.reader.fetchVersesByIds.bind(world.fake.reader);
+      world.fake.reader.fetchVersesByIds = async (chainId, verseIds, signal) => {
+        const page = await underlying(chainId, verseIds, signal);
+        return {
+          verses: page.verses.filter((row) => row.verseId !== 52n),
+          headBlock: page.headBlock,
+        };
+      };
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 1, mismatched: 0, errors: 0, partial: false });
+      expect((await storedRow(pool, CHAIN_A, 51n))?.genesis_raised).toBe((5n * E18).toString());
+      expect(await storedRow(pool, CHAIN_A, 52n)).toBeUndefined();
+      expect(warnings.some((entry) => entry.verseId === '52')).toBe(true);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('falls back to fetchChangedVerses when fetchVerseIds is omitted', async () => {
+    const missing = verse({ chainId: CHAIN_A, verseId: 61n, normal: 8n * E18, landed: [CHAIN_A] });
+    const world = await setupWorld([missing], { sampleSize: 0, omniLimit: 0, runIntervalMs: 0 });
+    try {
+      delete world.fake.reader.fetchVerseIds;
+      const result = await world.run();
+      expect(result).toMatchObject({ fixed: 1, mismatched: 0, errors: 0, partial: false });
+      expect(world.fake.walks).toContain(CHAIN_A);
+      expect(world.fake.batches).toEqual([]);
+      expect((await storedRow(pool, CHAIN_A, 61n))?.genesis_raised).toBe((8n * E18).toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
 });

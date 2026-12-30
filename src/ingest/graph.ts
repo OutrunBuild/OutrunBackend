@@ -66,6 +66,21 @@ export type VersePage = {
   headBlock: bigint;
 };
 
+/** Minimal identity and keyset cursor row for missing-row scans. */
+export type VerseIdRow = {
+  /** Graph entity id "{chainId}-{verseId}" — the keyset cursor component. */
+  id: string;
+  chainId: number;
+  verseId: bigint;
+  lastActivityAt: bigint;
+};
+
+/** One GraphQL response: a page of slim verse ids plus that request's `_meta` head block. */
+export type VerseIdPage = {
+  verses: VerseIdRow[];
+  headBlock: bigint;
+};
+
 /**
  * One exclusive cursor per root: `seq_gt` of the last consumed event
  * (subgraph `seq = blockNumber × 1e6 + logIndex`). A single monotonic field
@@ -131,6 +146,18 @@ export type GraphReader = {
     limit?: number,
     signal?: AbortSignal,
   ): AsyncGenerator<VersePage, void, unknown>;
+  /**
+   * Optional slim keyset walk returning only `{ id, verseId, lastActivityAt }`.
+   * Shares the `(lastActivityAt, id)` pagination state machine with
+   * `fetchChangedVerses`. Callers fall back to `fetchChangedVerses` when absent.
+   */
+  fetchVerseIds?(
+    chainId: number,
+    since: bigint,
+    afterId: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): AsyncGenerator<VerseIdPage, void, unknown>;
   /** Batch read by verse id (`verseId_in`), chunked at the Graph row cap. */
   fetchVersesByIds(
     chainId: number,
@@ -164,54 +191,70 @@ const VERSE_FIELDS = `
     omnichainIds
     lastActivityAt`;
 
-const CHANGED_VERSES_START_QUERY = `query ChangedVersesStart($since: BigInt!, $first: Int!) {
+const VERSE_ID_FIELDS = `
+    id
+    verseId
+    lastActivityAt`;
+
+type ChangedVersesQueries = {
+  start: string;
+  tie: string;
+  tieOpen: string;
+  after: string;
+};
+
+function changedVersesQueries(namePrefix: string, fields: string): ChangedVersesQueries {
+  return {
+    start: `query ${namePrefix}Start($since: BigInt!, $first: Int!) {
   verses(
     where: { lastActivityAt_gte: $since }
     first: $first
     orderBy: lastActivityAt
     orderDirection: asc
-  ) {${VERSE_FIELDS}}
+  ) {${fields}}
   _meta { block { number } }
-}`;
-
-// Drain one timestamp group in id order. graph-node does not promise an order
-// between rows that share the ordered field, so this query must order by `id`
-// explicitly: `id_gt` is a safe cursor only when the page is id-ordered. An
-// empty `afterId` starts at the group's beginning, which the walk uses after
-// holding back the last group of an activity-ordered page.
-const CHANGED_VERSES_TIE_QUERY = `query ChangedVersesTie($ts: BigInt!, $afterId: ID!, $first: Int!) {
+}`,
+    // Drain one timestamp group in id order. graph-node does not promise an order
+    // between rows that share the ordered field, so this query must order by `id`
+    // explicitly: `id_gt` is a safe cursor only when the page is id-ordered. An
+    // empty `afterId` starts at the group's beginning, which the walk uses after
+    // holding back the last group of an activity-ordered page.
+    tie: `query ${namePrefix}Tie($ts: BigInt!, $afterId: ID!, $first: Int!) {
   verses(
     where: { lastActivityAt_gte: $ts, lastActivityAt_lte: $ts, id_gt: $afterId }
     first: $first
     orderBy: id
     orderDirection: asc
-  ) {${VERSE_FIELDS}}
+  ) {${fields}}
   _meta { block { number } }
-}`;
-
-// The first page of a held-back group has no id cursor yet. A dedicated
-// document avoids relying on how the endpoint treats an empty `ID` filter.
-const CHANGED_VERSES_TIE_OPEN_QUERY = `query ChangedVersesTieOpen($ts: BigInt!, $first: Int!) {
+}`,
+    // The first page of a held-back group has no id cursor yet. A dedicated
+    // document avoids relying on how the endpoint treats an empty `ID` filter.
+    tieOpen: `query ${namePrefix}TieOpen($ts: BigInt!, $first: Int!) {
   verses(
     where: { lastActivityAt_gte: $ts, lastActivityAt_lte: $ts }
     first: $first
     orderBy: id
     orderDirection: asc
-  ) {${VERSE_FIELDS}}
+  ) {${fields}}
   _meta { block { number } }
-}`;
-
-// Advance to strictly later activity. No id filter: the whole next group is
-// in scope regardless of its ids.
-const CHANGED_VERSES_AFTER_QUERY = `query ChangedVersesAfter($afterTs: BigInt!, $first: Int!) {
+}`,
+    // Advance to strictly later activity. No id filter: the whole next group is
+    // in scope regardless of its ids.
+    after: `query ${namePrefix}After($afterTs: BigInt!, $first: Int!) {
   verses(
     where: { lastActivityAt_gt: $afterTs }
     first: $first
     orderBy: lastActivityAt
     orderDirection: asc
-  ) {${VERSE_FIELDS}}
+  ) {${fields}}
   _meta { block { number } }
-}`;
+}`,
+  };
+}
+
+const CHANGED_VERSES_QUERIES = changedVersesQueries('ChangedVerses', VERSE_FIELDS);
+const CHANGED_VERSE_IDS_QUERIES = changedVersesQueries('ChangedVerseIds', VERSE_ID_FIELDS);
 
 const VERSES_BY_IDS_QUERY = `query VersesByIds($ids: [BigInt!]!, $first: Int!) {
   verses(
@@ -274,9 +317,13 @@ type TreasuryEventPayload = {
   seq: string;
 };
 
-type GraphVersePayload = {
+type GraphVerseIdPayload = {
   id: string;
   verseId: string;
+  lastActivityAt: string;
+};
+
+type GraphVersePayload = GraphVerseIdPayload & {
   uAsset: string;
   stage: string;
   flashGenesis: boolean;
@@ -290,7 +337,6 @@ type GraphVersePayload = {
   unlockTime: string;
   registeredAtTimestamp: string;
   omnichainIds: string[];
-  lastActivityAt: string;
 };
 
 type GraphResponseBody = {
@@ -430,13 +476,13 @@ function metaBlockNumber(value: string | number | undefined): bigint | null {
   return null;
 }
 
-async function execute(
+async function execute<TPayload extends GraphVerseIdPayload = GraphVersePayload>(
   config: Config,
   chainId: number,
   query: string,
   variables: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<{ verses: GraphVersePayload[]; headBlock: bigint }> {
+): Promise<{ verses: TPayload[]; headBlock: bigint }> {
   const data = await executeRaw(config, chainId, query, variables, graphErrorOf, signal);
   const meta = data?._meta as { block?: { number?: string | number } } | undefined;
   const head = metaBlockNumber(meta?.block?.number);
@@ -450,7 +496,7 @@ async function execute(
     );
   }
   return {
-    verses: (data?.verses ?? []) as GraphVersePayload[],
+    verses: (data?.verses ?? []) as TPayload[],
     headBlock: head,
   };
 }
@@ -460,6 +506,15 @@ async function execute(
  * scoped to one subgraph, so the request already says which chain the rows belong
  * to, and a response never has to carry it (the payload type has no `chainId`).
  */
+function decodeVerseId(payload: GraphVerseIdPayload, chainId: number): VerseIdRow {
+  return {
+    id: payload.id,
+    chainId,
+    verseId: BigInt(payload.verseId),
+    lastActivityAt: BigInt(payload.lastActivityAt),
+  };
+}
+
 function decodeVerse(payload: GraphVersePayload, chainId: number): VerseRow {
   return {
     id: payload.id,
@@ -528,117 +583,158 @@ async function fetchTreasuryHeadPage(
   return { block, deployment };
 }
 
-export function createGraphReader(config: Config): GraphReader & TreasuryEventReader {
-  return {
-    async *fetchChangedVerses(chainId, since, afterId, limit = GRAPH_PAGE_MAX, signal) {
-      const first = Math.min(limit, GRAPH_PAGE_MAX);
-      // Three cursor modes: `start` (first page, no id filter), `tie` (one
-      // timestamp group, id_gt inside it) and `after` (strictly later activity,
-      // no id filter). A full page always hands over to `tie` at its last
-      // (ts, id), so a page boundary inside a group is drained by id next.
-      let mode: 'start' | 'tie' | 'after' = afterId === '' ? 'start' : 'tie';
-      let tieTs = since;
-      let tieId = afterId;
-      let afterTs = since;
-      while (true) {
-        let query: string;
-        let variables: Record<string, unknown>;
-        if (mode === 'start') {
-          query = CHANGED_VERSES_START_QUERY;
-          variables = { since: since.toString(), first };
-        } else if (mode === 'tie') {
-          if (tieId === '') {
-            query = CHANGED_VERSES_TIE_OPEN_QUERY;
-            variables = { ts: tieTs.toString(), first };
-          } else {
-            query = CHANGED_VERSES_TIE_QUERY;
-            variables = { ts: tieTs.toString(), afterId: tieId, first };
-          }
-        } else {
-          query = CHANGED_VERSES_AFTER_QUERY;
-          variables = { afterTs: afterTs.toString(), first };
-        }
-        const { verses, headBlock } = await execute(config, chainId, query, variables, signal);
+async function* walkChangedVerses<TPayload extends GraphVerseIdPayload, TRow>(
+  config: Config,
+  chainId: number,
+  since: bigint,
+  afterId: string,
+  limit: number,
+  queries: ChangedVersesQueries,
+  decode: (payload: TPayload, chainId: number) => TRow,
+  signal?: AbortSignal,
+): AsyncGenerator<{ verses: TRow[]; headBlock: bigint }, void, unknown> {
+  const first = Math.min(limit, GRAPH_PAGE_MAX);
+  // Three cursor modes: `start` (first page, no id filter), `tie` (one
+  // timestamp group, id_gt inside it) and `after` (strictly later activity,
+  // no id filter). A full page always hands over to `tie` at its last
+  // (ts, id), so a page boundary inside a group is drained by id next.
+  let mode: 'start' | 'tie' | 'after' = afterId === '' ? 'start' : 'tie';
+  let tieTs = since;
+  let tieId = afterId;
+  let afterTs = since;
+  while (true) {
+    let query: string;
+    let variables: Record<string, unknown>;
+    if (mode === 'start') {
+      query = queries.start;
+      variables = { since: since.toString(), first };
+    } else if (mode === 'tie') {
+      if (tieId === '') {
+        query = queries.tieOpen;
+        variables = { ts: tieTs.toString(), first };
+      } else {
+        query = queries.tie;
+        variables = { ts: tieTs.toString(), afterId: tieId, first };
+      }
+    } else {
+      query = queries.after;
+      variables = { afterTs: afterTs.toString(), first };
+    }
+    const { verses, headBlock } = await execute<TPayload>(
+      config,
+      chainId,
+      query,
+      variables,
+      signal,
+    );
 
-        if (verses.length === 0) {
-          // An exhausted tie group is not the end of the walk: rows with a
-          // later timestamp still follow. An empty open-tie page is different:
-          // the activity page held that group back, so losing it would drop
-          // rows; fail loudly instead.
-          if (mode === 'tie') {
-            if (tieId === '') {
-              throw new GraphError(
-                `subgraph for chain ${chainId} returned an empty tie-open page for a held timestamp group`,
-                chainId,
-              );
-            }
-            afterTs = tieTs;
-            mode = 'after';
-            continue;
-          }
-          return;
-        }
-
-        const last = verses[verses.length - 1]!;
-        const lastTs = BigInt(last.lastActivityAt);
-        if (mode === 'after' && lastTs <= afterTs) {
+    if (verses.length === 0) {
+      // An exhausted tie group is not the end of the walk: rows with a
+      // later timestamp still follow. An empty open-tie page is different:
+      // the activity page held that group back, so losing it would drop
+      // rows; fail loudly instead.
+      if (mode === 'tie') {
+        if (tieId === '') {
           throw new GraphError(
-            `subgraph for chain ${chainId} returned an activity page that does not advance the timestamp cursor`,
+            `subgraph for chain ${chainId} returned an empty tie-open page for a held timestamp group`,
             chainId,
           );
         }
-
-        // The tie query is id-ordered, so its cursor is safe. A tie page is
-        // yielded as-is: a short page drains the group, a full one advances by
-        // the last id.
-        if (mode === 'tie') {
-          // `id_gt` is only a safe cursor when the whole page is id-ordered.
-          // Validate every row, not just the last one: an endpoint that ignored
-          // orderBy would otherwise let the next cursor skip a smaller id.
-          let previousId = tieId;
-          for (const payload of verses) {
-            if (BigInt(payload.lastActivityAt) !== tieTs) {
-              throw new GraphError(
-                `subgraph for chain ${chainId} returned a tie page outside the cursor's timestamp group`,
-                chainId,
-              );
-            }
-            if (payload.id <= previousId) {
-              throw new GraphError(
-                `subgraph for chain ${chainId} returned a tie page that is not id-ordered`,
-                chainId,
-              );
-            }
-            previousId = payload.id;
-          }
-          yield { verses: verses.map((payload) => decodeVerse(payload, chainId)), headBlock };
-          if (verses.length < first) {
-            afterTs = tieTs;
-            mode = 'after';
-            continue;
-          }
-          tieId = last.id;
-          continue;
-        }
-
-        if (verses.length < first) {
-          yield { verses: verses.map((payload) => decodeVerse(payload, chainId)), headBlock };
-          return;
-        }
-
-        // A full activity-ordered page can end inside a timestamp group, and
-        // graph-node does not guarantee an order between equal timestamps.
-        // Hold the last group back and re-read it from the beginning in id
-        // order, so no row can be hidden behind an id cursor that the page's
-        // arbitrary tie order did not reach.
-        const before = verses.filter((payload) => BigInt(payload.lastActivityAt) < lastTs);
-        if (before.length > 0) {
-          yield { verses: before.map((payload) => decodeVerse(payload, chainId)), headBlock };
-        }
-        tieTs = lastTs;
-        tieId = '';
-        mode = 'tie';
+        afterTs = tieTs;
+        mode = 'after';
+        continue;
       }
+      return;
+    }
+
+    const last = verses[verses.length - 1]!;
+    const lastTs = BigInt(last.lastActivityAt);
+    if (mode === 'after' && lastTs <= afterTs) {
+      throw new GraphError(
+        `subgraph for chain ${chainId} returned an activity page that does not advance the timestamp cursor`,
+        chainId,
+      );
+    }
+
+    // The tie query is id-ordered, so its cursor is safe. A tie page is
+    // yielded as-is: a short page drains the group, a full one advances by
+    // the last id.
+    if (mode === 'tie') {
+      // `id_gt` is only a safe cursor when the whole page is id-ordered.
+      // Validate every row, not just the last one: an endpoint that ignored
+      // orderBy would otherwise let the next cursor skip a smaller id.
+      let previousId = tieId;
+      for (const payload of verses) {
+        if (BigInt(payload.lastActivityAt) !== tieTs) {
+          throw new GraphError(
+            `subgraph for chain ${chainId} returned a tie page outside the cursor's timestamp group`,
+            chainId,
+          );
+        }
+        if (payload.id <= previousId) {
+          throw new GraphError(
+            `subgraph for chain ${chainId} returned a tie page that is not id-ordered`,
+            chainId,
+          );
+        }
+        previousId = payload.id;
+      }
+      yield { verses: verses.map((payload) => decode(payload, chainId)), headBlock };
+      if (verses.length < first) {
+        afterTs = tieTs;
+        mode = 'after';
+        continue;
+      }
+      tieId = last.id;
+      continue;
+    }
+
+    if (verses.length < first) {
+      yield { verses: verses.map((payload) => decode(payload, chainId)), headBlock };
+      return;
+    }
+
+    // A full activity-ordered page can end inside a timestamp group, and
+    // graph-node does not guarantee an order between equal timestamps.
+    // Hold the last group back and re-read it from the beginning in id
+    // order, so no row can be hidden behind an id cursor that the page's
+    // arbitrary tie order did not reach.
+    const before = verses.filter((payload) => BigInt(payload.lastActivityAt) < lastTs);
+    if (before.length > 0) {
+      yield { verses: before.map((payload) => decode(payload, chainId)), headBlock };
+    }
+    tieTs = lastTs;
+    tieId = '';
+    mode = 'tie';
+  }
+}
+
+export function createGraphReader(config: Config): GraphReader & TreasuryEventReader {
+  return {
+    fetchChangedVerses(chainId, since, afterId, limit = GRAPH_PAGE_MAX, signal) {
+      return walkChangedVerses(
+        config,
+        chainId,
+        since,
+        afterId,
+        limit,
+        CHANGED_VERSES_QUERIES,
+        decodeVerse,
+        signal,
+      );
+    },
+
+    fetchVerseIds(chainId, since, afterId, limit = GRAPH_PAGE_MAX, signal) {
+      return walkChangedVerses(
+        config,
+        chainId,
+        since,
+        afterId,
+        limit,
+        CHANGED_VERSE_IDS_QUERIES,
+        decodeVerseId,
+        signal,
+      );
     },
 
     async fetchVersesByIds(chainId, verseIds, signal) {

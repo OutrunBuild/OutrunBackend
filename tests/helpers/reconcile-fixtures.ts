@@ -18,7 +18,7 @@ import type { Address } from 'viem';
 
 import { loadConfig } from '../../src/config.ts';
 import { createDirtyStore } from '../../src/ingest/dirty.ts';
-import type { GraphReader, VersePage, VerseRow } from '../../src/ingest/graph.ts';
+import type { GraphReader, VerseIdPage, VersePage, VerseRow } from '../../src/ingest/graph.ts';
 import type { HourBucket } from '../../src/ingest/hour-buckets.ts';
 import type { StructureLanePorts } from '../../src/lanes/structure.ts';
 import type { TreasuryGovernorReader } from '../../src/lanes/treasury.ts';
@@ -88,6 +88,23 @@ function createFakeReader(
       const rows = (rowsByChain.get(chainId) ?? []).filter(
         (row) => row.lastActivityAt >= since && row.id > afterId,
       );
+      if (rows.length > 0) yield { verses: rows, headBlock: 1n };
+    },
+    async *fetchVerseIds(
+      chainId: number,
+      since: bigint,
+      afterId: string,
+    ): AsyncGenerator<VerseIdPage, void, unknown> {
+      walks.push(chainId);
+      if (failChains.has(chainId)) throw new Error(`graph walk failed for ${chainId}`);
+      const rows = (rowsByChain.get(chainId) ?? [])
+        .filter((row) => row.lastActivityAt >= since && row.id > afterId)
+        .map(({ id, chainId: rowChainId, verseId, lastActivityAt }) => ({
+          id,
+          chainId: rowChainId,
+          verseId,
+          lastActivityAt,
+        }));
       if (rows.length > 0) yield { verses: rows, headBlock: 1n };
     },
     async fetchVersesByIds(chainId: number, verseIds: readonly bigint[]): Promise<VersePage> {
@@ -671,6 +688,7 @@ export type ReconcileNote = {
   partialChains: number[];
   chains: Array<{
     chainId: number;
+    graphRows: number;
     missing: number;
     sampled: number;
     graphMissing: number;
