@@ -409,7 +409,7 @@ describe.skipIf(!databaseUrl)(
         gate.release();
         const status = await starting;
         expect(status.started).toBe(false);
-        expect(Object.values(status.lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0]);
+        expect(Object.values(status.lanes).map((lane) => lane.runs)).toEqual([0, 0, 0, 0, 0, 0]);
       } finally {
         gate.release();
         await worker.stop();

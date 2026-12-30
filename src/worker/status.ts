@@ -2,6 +2,7 @@ import type { Client } from 'pg';
 import type { Logger } from 'pino';
 
 import {
+  CANDLE_LANE_ID,
   PRICE_LANE_ID,
   ROLLUP_LANE_ID,
   STRUCTURE_LANE_ID,
@@ -142,6 +143,7 @@ export function emptyLaneStatuses(): Record<LaneName, LaneStatus> {
     rollup: emptyLaneStatus(),
     treasury: emptyLaneStatus(),
     reconcile: emptyLaneStatus(),
+    candle: emptyLaneStatus(),
   };
 }
 
@@ -151,6 +153,7 @@ const LANE_HEARTBEAT_IDS: Partial<Record<LaneName, string>> = {
   structure: STRUCTURE_LANE_ID,
   price: PRICE_LANE_ID,
   rollup: ROLLUP_LANE_ID,
+  candle: CANDLE_LANE_ID,
 };
 
 export function status(runtime: WorkerRuntime): WorkerStatus {
@@ -165,6 +168,7 @@ export function status(runtime: WorkerRuntime): WorkerStatus {
       rollup: { ...runtime.lanes.rollup },
       treasury: { ...runtime.lanes.treasury },
       reconcile: { ...runtime.lanes.reconcile },
+      candle: { ...runtime.lanes.candle },
     },
   };
 }

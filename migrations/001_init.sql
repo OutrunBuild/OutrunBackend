@@ -605,8 +605,64 @@ CREATE TRIGGER claim_solana_allocation_active_immutable
   BEFORE INSERT OR UPDATE OR DELETE ON claim_solana_allocation
   FOR EACH ROW EXECUTE FUNCTION claim_reject_active_solana_allocation_mutation();
 
+-- Main-pool OHLCV candle store (1m rolling 30d window + 1h permanent archive)
+-- and per-chain incremental swap cursor for the single-writer candle lane.
+
+CREATE TABLE verse_candle_1m (
+  chain_id        integer          NOT NULL,
+  verse_id        numeric(78,0)    NOT NULL,
+  bucket_start    timestamptz      NOT NULL,
+  open_price      double precision NOT NULL,
+  high_price      double precision NOT NULL,
+  low_price       double precision NOT NULL,
+  close_price     double precision NOT NULL,
+  volume_uasset   numeric(78,0)    NOT NULL,
+  uasset_decimals smallint         NOT NULL DEFAULT 18,
+  swap_count      integer          NOT NULL,
+  first_swap_key  bigint           NOT NULL,
+  last_swap_key   bigint           NOT NULL,
+  PRIMARY KEY (chain_id, verse_id, bucket_start)
+) WITH (
+  autovacuum_vacuum_scale_factor = 0.02,
+  autovacuum_vacuum_threshold = 1000,
+  autovacuum_analyze_scale_factor = 0.01
+);
+
+CREATE INDEX verse_candle_1m_ts ON verse_candle_1m (bucket_start);
+
+CREATE TABLE verse_candle_1h (
+  chain_id        integer          NOT NULL,
+  verse_id        numeric(78,0)    NOT NULL,
+  bucket_start    timestamptz      NOT NULL,
+  open_price      double precision NOT NULL,
+  high_price      double precision NOT NULL,
+  low_price       double precision NOT NULL,
+  close_price     double precision NOT NULL,
+  volume_uasset   numeric(78,0)    NOT NULL,
+  uasset_decimals smallint         NOT NULL DEFAULT 18,
+  swap_count      integer          NOT NULL,
+  first_swap_key  bigint           NOT NULL,
+  last_swap_key   bigint           NOT NULL,
+  PRIMARY KEY (chain_id, verse_id, bucket_start)
+) WITH (
+  autovacuum_vacuum_scale_factor = 0.02,
+  autovacuum_vacuum_threshold = 1000,
+  autovacuum_analyze_scale_factor = 0.01
+);
+
+CREATE TABLE candle_sync_state (
+  chain_id           integer     PRIMARY KEY,
+  last_block_number  bigint      NOT NULL DEFAULT 0,
+  last_log_index     integer     NOT NULL DEFAULT -1,
+  last_swap_ts       bigint      NOT NULL DEFAULT 0,
+  updated_at         timestamptz NOT NULL DEFAULT now()
+);
+
 -- Down migration
 DROP TABLE IF EXISTS
+  candle_sync_state,
+  verse_candle_1h,
+  verse_candle_1m,
   claim_reorg_audit,
   claim_finalized_checkpoint,
   claim_authorization,

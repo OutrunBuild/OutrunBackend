@@ -12,7 +12,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const LANES = ['price', 'structure', 'rollup', 'treasury', 'reconcile'] as const;
+const LANES = ['price', 'structure', 'rollup', 'treasury', 'reconcile', 'candle'] as const;
 type Lane = (typeof LANES)[number];
 
 const LANE_SET: ReadonlySet<string> = new Set(LANES);

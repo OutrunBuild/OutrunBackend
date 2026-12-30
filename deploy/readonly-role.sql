@@ -18,4 +18,12 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'outrun_ro')\gexec
 
 SELECT format('GRANT CONNECT ON DATABASE %I TO outrun_ro', current_database())\gexec
 GRANT USAGE ON SCHEMA public TO outrun_ro;
-GRANT SELECT ON verse_metrics, verse_totals, sync_state, service_heartbeat TO outrun_ro;
+GRANT SELECT ON
+  verse_metrics,
+  verse_totals,
+  sync_state,
+  service_heartbeat,
+  verse_candle_1m,
+  verse_candle_1h,
+  candle_sync_state
+TO outrun_ro;

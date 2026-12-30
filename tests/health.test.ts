@@ -392,6 +392,7 @@ describe.skipIf(!databaseUrl)('health report', () => {
       'rollup',
       'treasury',
       'reconcile',
+      'candle',
     ]);
     expect(report.lanes.find((lane) => lane.lane === 'structure')).toMatchObject({
       stale: false,

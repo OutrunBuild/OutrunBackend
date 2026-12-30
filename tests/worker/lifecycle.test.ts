@@ -87,7 +87,7 @@ describe.skipIf(!databaseUrl)('worker main loop: lifecycle', () => {
       // already on its way in.
       expect(worker.status().started).toBe(false);
       expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([
-        0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
       ]);
       const holders = await pool.query(
         `SELECT 1 FROM pg_locks
@@ -185,7 +185,7 @@ describe.skipIf(!databaseUrl)('worker main loop: lifecycle', () => {
       await new Promise((resolve) => setTimeout(resolve, 1_200));
       expect(worker.status().started).toBe(false);
       expect(Object.values(worker.status().lanes).map((lane) => lane.runs)).toEqual([
-        0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
       ]);
       const beats = await pool.query<{ id: string }>(
         'SELECT id FROM service_heartbeat ORDER BY id',
