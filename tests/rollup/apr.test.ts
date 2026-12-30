@@ -208,7 +208,7 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
       // first sweep (two Graph pages), not to the hourly change set. A full
       // walk would need two pages here and fail the count below.
       for (let i = 0; i < 1_500; i += 1) {
-        const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
+        const vault = `0x${(0x1000 + i).toString(16).padStart(40, '0')}`;
         world.graphA.vaults.push(
           vaultRow({
             chainId: CHAIN_A,
@@ -666,7 +666,7 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
         CHAIN_A,
       ]);
       for (let i = 0; i < 1_500; i += 1) {
-        const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
+        const vault = `0x${(0x1000 + i).toString(16).padStart(40, '0')}`;
         world.graphA.vaults.push(
           vaultRow({
             chainId: CHAIN_A,
@@ -891,7 +891,7 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
     try {
       // Two Graph pages: 1,000 + 500 vaults with no verse mapping.
       for (let i = 0; i < 1_500; i += 1) {
-        const vault = `0x${(i + 1).toString(16).padStart(40, '0')}`;
+        const vault = `0x${(0x1000 + i).toString(16).padStart(40, '0')}`;
         world.graphA.vaults.push(
           vaultRow({
             chainId: CHAIN_A,

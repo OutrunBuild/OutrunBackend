@@ -96,6 +96,8 @@ const hexAddress = z
   .regex(/^0x[0-9a-fA-F]{40}$/, 'not a hook address')
   .transform((value) => value.toLowerCase() as EvmAddress);
 
+const MAX_UINT256 = (1n << 256n) - 1n;
+
 const decimalBigInt = (label: string, positive = false) =>
   z
     .union([
@@ -108,6 +110,7 @@ const decimalBigInt = (label: string, positive = false) =>
       z.bigint().refine((value) => value >= 0n, `${label} must be a non-negative integer`),
     ])
     .transform((value) => BigInt(value))
+    .refine((value) => value <= MAX_UINT256, `${label} must be a uint256`)
     .refine((value) => !positive || value > 0n, `${label} must be positive`);
 
 const chainJsonSchema = z.object({
@@ -200,8 +203,8 @@ export function parseClaimChainsConfig(
 function parseChainsJsonValue(env: Record<string, string | undefined>): unknown | null {
   const raw = env.CLAIM_CHAINS_JSON?.trim();
   if (raw === undefined || raw.length === 0) return null;
-  const text = existsSync(raw) ? readFileSync(raw, 'utf8') : raw;
   try {
+    const text = existsSync(raw) ? readFileSync(raw, 'utf8') : raw;
     return JSON.parse(text) as unknown;
   } catch {
     throw new ClaimConfigError('CLAIM_CHAINS_JSON is not valid JSON or a readable file path');
@@ -223,7 +226,7 @@ function parseBigIntEnv(
 ): bigint {
   const raw = env[key]?.trim();
   if (raw === undefined || raw.length === 0) return fallback;
-  if (!/^[0-9]{1,78}$/.test(raw))
+  if (!/^[0-9]{1,78}$/.test(raw) || BigInt(raw) > MAX_UINT256)
     throw new ClaimConfigError(`${key} must be a uint256 decimal string`);
   return BigInt(raw);
 }
@@ -234,7 +237,7 @@ function parseOptionalBigIntEnv(
 ): bigint | undefined {
   const raw = env[key]?.trim();
   if (raw === undefined || raw.length === 0) return undefined;
-  if (!/^[0-9]{1,78}$/.test(raw)) {
+  if (!/^[0-9]{1,78}$/.test(raw) || BigInt(raw) > MAX_UINT256) {
     throw new ClaimConfigError(`${key} must be a uint256 decimal string`);
   }
   return BigInt(raw);
@@ -457,11 +460,19 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
   }
   const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
   const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
-  if (!/^[0-9]{1,78}$/.test(campaignIdRaw) || BigInt(campaignIdRaw) <= 0n) {
+  if (
+    !/^[0-9]{1,78}$/.test(campaignIdRaw) ||
+    BigInt(campaignIdRaw) <= 0n ||
+    BigInt(campaignIdRaw) > MAX_UINT256
+  ) {
     throw new ClaimConfigError('CLAIM_CAMPAIGN_ID must be a positive uint256');
   }
   const poolIdRaw = env.CLAIM_POOL_ID?.trim() ?? '1';
-  if (!/^[0-9]{1,78}$/.test(poolIdRaw) || BigInt(poolIdRaw) <= 0n) {
+  if (
+    !/^[0-9]{1,78}$/.test(poolIdRaw) ||
+    BigInt(poolIdRaw) <= 0n ||
+    BigInt(poolIdRaw) > MAX_UINT256
+  ) {
     throw new ClaimConfigError('CLAIM_POOL_ID must be a positive uint256');
   }
   const poolId = BigInt(poolIdRaw);

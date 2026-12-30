@@ -176,7 +176,12 @@ async function reconcileChain(
     if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
     fail(state, log, 'reconcile supply refresh failed; chain report is partial', error);
   }
-  await reconcileHourBuckets(deps, log, chainId, readPacer, writePacer, state);
+  try {
+    await reconcileHourBuckets(deps, log, chainId, readPacer, writePacer, state);
+  } catch (error) {
+    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+    fail(state, log, 'reconcile hour-bucket repair failed; chain report is partial', error);
+  }
   let treasuryConcluded = true;
   try {
     treasuryConcluded = await queueMissingTreasury(deps, log, candidates, state);
@@ -190,6 +195,7 @@ async function reconcileChain(
   // permanently gone (subgraph redeploy/reorg), reported, and the rotation
   // moves past it. A clean comparison resets the counter.
   let holdWindow = compared;
+  let holdCapReached = false;
   if (compared && state.graphMissing > 0) {
     sampleHoldRounds += 1;
     if (sampleHoldRounds < RECONCILE_SAMPLE_HOLD_ROUNDS) {
@@ -200,20 +206,33 @@ async function reconcileChain(
       );
       holdWindow = false;
     } else {
-      fail(
-        state,
-        log,
-        `reconcile comparison incomplete: ${state.graphMissing} row(s) missing from the Graph; window advanced after ${RECONCILE_SAMPLE_HOLD_ROUNDS} held rounds`,
-      );
-      sampleHoldRounds = 0;
+      holdCapReached = true;
     }
   } else if (compared) {
     sampleHoldRounds = 0;
   }
   // A partial governor read leaves some rows unexamined; advancing the window
   // would skip them until the rotation wraps (coverageDays). Hold the window,
-  // matching the threshold-failure contract above.
-  if (holdWindow && treasuryConcluded) sampleCursor = nextSampleCursor;
+  // matching the threshold-failure contract above. The hold budget is spent
+  // only when the window actually advances.
+  if (holdWindow && treasuryConcluded) {
+    sampleCursor = nextSampleCursor;
+    if (holdCapReached) {
+      sampleHoldRounds = 0;
+      fail(
+        state,
+        log,
+        `reconcile comparison incomplete: ${state.graphMissing} row(s) missing from the Graph; window advanced after ${RECONCILE_SAMPLE_HOLD_ROUNDS} held rounds`,
+      );
+    }
+  } else if (holdCapReached) {
+    sampleHoldRounds = RECONCILE_SAMPLE_HOLD_ROUNDS;
+    fail(
+      state,
+      log,
+      `reconcile comparison incomplete: ${state.graphMissing} row(s) missing from the Graph; window held at the ${RECONCILE_SAMPLE_HOLD_ROUNDS}-round cap because the treasury scan did not conclude`,
+    );
+  }
   state.nextSampleHoldRounds = sampleHoldRounds;
 
   let omniCursor = cursor.omni;

@@ -265,11 +265,20 @@ describe.skipIf(!databaseUrl)('rollup lane: volume', () => {
         });
       }
       const original = world.pool.query.bind(world.pool);
+      const volumeWriteParams: number[] = [];
+      let failedBatch = false;
       vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
-        if (String(text).includes('AS v(verse_id, volume)') && (params?.length ?? 0) > 2) {
-          return Promise.reject(
-            Object.assign(new Error('invalid input syntax for type numeric'), { code: '22P02' }),
-          );
+        if (String(text).includes('AS v(verse_id, volume)')) {
+          volumeWriteParams.push(params?.length ?? 0);
+          // Fail the first (batched) write once; the per-verse fallback retries
+          // must then succeed. Pin the parameter shapes so a batch-shape change
+          // fails loudly instead of bypassing the fallback branch.
+          if (!failedBatch) {
+            failedBatch = true;
+            return Promise.reject(
+              Object.assign(new Error('invalid input syntax for type numeric'), { code: '22P02' }),
+            );
+          }
         }
         return original(text as never, params as never);
       }) as typeof world.pool.query);
@@ -277,6 +286,9 @@ describe.skipIf(!databaseUrl)('rollup lane: volume', () => {
       const result = await world.run();
       expect(result.written).toBe(3);
       expect((await metricRow(world.pool, 11n, CHAIN_A))?.volume_uasset_24h).toBe('5');
+      // One batched attempt (three verses x two params) followed by one write
+      // per verse (two params each).
+      expect(volumeWriteParams).toEqual([6, 2, 2, 2]);
     } finally {
       await world.pool.end();
     }

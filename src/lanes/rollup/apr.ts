@@ -402,5 +402,6 @@ export async function applyAprDecay(
   } catch (error) {
     if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
     log.error({ error: errorMessage(error) }, 'rollup lane APR decay failed');
+    throw error;
   }
 }

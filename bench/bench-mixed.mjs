@@ -29,14 +29,9 @@ import { runRollupLane } from '../src/lanes/rollup.ts';
 import { runStructureLane } from '../src/lanes/structure.ts';
 import { chainMarketCap, storedLeverageDebt, sumMarketCap } from '../src/metrics/derive.ts';
 import { createSharedWritePacer } from '../src/pacing.ts';
-import { DATABASE_URL, RANK_SQL, quantiles } from './common.mjs';
+import { DATABASE_URL, RANK_SQL, quantiles, requireDestructive } from './common.mjs';
 
-if (process.env.BENCH_ALLOW_DESTRUCTIVE !== '1') {
-  console.error(
-    'bench-mixed zeroes stored volumes and truncates APR state: set BENCH_ALLOW_DESTRUCTIVE=1',
-  );
-  process.exit(1);
-}
+requireDestructive('bench-mixed zeroes stored volumes and truncates APR state');
 
 const RATE = Number(process.env.RATE ?? 2000);
 const CANDIDATES = Number(process.env.CANDIDATES ?? 50000);
@@ -612,7 +607,9 @@ async function main() {
   const workloadElapsed = (performance.now() - startedAt) / 1000;
 
   const consistency = await checkConsistency(pool, genesisIds.slice(0, CHECK_SAMPLE));
-  const structureBilled = result.structure.written * 3; // one row per payload statement
+  // The structure lane bills two row versions per written verse: the
+  // verse_metrics upsert and the verse_totals upsert.
+  const structureBilled = result.structure.written * 2;
   const rollupBilled = result.rollup.upsertedBuckets + result.rollup.written;
   const totalBilled = billedRows + structureBilled + rollupBilled;
 

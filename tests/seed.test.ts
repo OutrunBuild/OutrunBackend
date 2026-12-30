@@ -277,21 +277,23 @@ describe('seed CLI wiring', () => {
   });
 
   it('lets --allow-remote reach the connection layer', async () => {
-    const result = await runCliWith({ DATABASE_URL: 'postgres://seed-test.invalid/outrun' }, [
+    // A non-local host with an unparseable port fails in pg's connection layer
+    // without a DNS lookup: offline/resolver-restricted boxes stay deterministic.
+    const result = await runCliWith({ DATABASE_URL: 'postgres://db.example.com:notaport/outrun' }, [
       '--allow-remote',
     ]);
     expect(result.code).toBe(1);
-    expect(result.stdout).toContain('ENOTFOUND');
+    expect(result.stdout).toContain('Invalid URL');
     expect(result.stdout).not.toContain('not a local database');
   });
 
   it('lets SEED_ALLOW_REMOTE=1 reach the connection layer', async () => {
     const result = await runCliWith({
-      DATABASE_URL: 'postgres://seed-test.invalid/outrun',
+      DATABASE_URL: 'postgres://db.example.com:notaport/outrun',
       SEED_ALLOW_REMOTE: '1',
     });
     expect(result.code).toBe(1);
-    expect(result.stdout).toContain('ENOTFOUND');
+    expect(result.stdout).toContain('Invalid URL');
     expect(result.stdout).not.toContain('not a local database');
   });
 });

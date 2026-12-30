@@ -731,7 +731,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     chain: ClaimChainConfig,
     campaign: MerkleCampaignView,
     snapshot: SnapshotRow | null,
-    evmAddress: EvmAddress,
+    evmAddress: EvmAddress | null,
   ): Promise<StartupIssue[]> => {
     const issues: StartupIssue[] = [];
     if (campaign.credit !== chain.credit) {
@@ -748,7 +748,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         message: 'campaign requireSigner must be true',
       });
     }
-    if (campaign.signer !== evmAddress) {
+    if (evmAddress !== null && campaign.signer !== evmAddress) {
       issues.push({
         code: 'CONFIG_MISMATCH',
         chainId: chain.chainId,
@@ -791,7 +791,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   const validateChain = async (
     chain: ClaimChainConfig,
     snapshot: SnapshotRow | null,
-    addresses: { evmAddress: EvmAddress; voucherAddress: EvmAddress },
+    addresses: { evmAddress: EvmAddress; voucherAddress: EvmAddress } | null,
   ): Promise<StartupIssue[]> => {
     const issues: StartupIssue[] = [];
     const reader = readers.get(chain.chainId);
@@ -851,7 +851,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         });
       } else {
         issues.push(
-          ...(await checkCampaignConfig(chain, campaign, snapshot, addresses.evmAddress)),
+          ...(await checkCampaignConfig(chain, campaign, snapshot, addresses?.evmAddress ?? null)),
         );
       }
       let expectedMintCap = chain.capWei;
@@ -872,7 +872,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               message: 'VoucherPool credit does not match configured credit',
             });
           }
-          if (voucherPool.signer !== addresses.voucherAddress) {
+          if (addresses !== null && voucherPool.signer !== addresses.voucherAddress) {
             issues.push({
               code: 'CONFIG_MISMATCH',
               chainId: chain.chainId,
@@ -976,12 +976,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
     }
     const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
-    const fallbackAddresses = addresses ?? {
-      evmAddress: '0x0000000000000000000000000000000000000000' as EvmAddress,
-      voucherAddress: '0x0000000000000000000000000000000000000000' as EvmAddress,
-    };
+    // Chain validation runs without signer address comparisons when the signer
+    // is unavailable; a missing signer is already reported as SIGNER_UNAVAILABLE.
     const chainIssueGroups = await Promise.all(
-      trackedChains.map((chain) => validateChain(chain, snapshot, fallbackAddresses)),
+      trackedChains.map((chain) => validateChain(chain, snapshot, addresses)),
     );
     for (const chainIssues of chainIssueGroups) issues.push(...chainIssues);
     startupIssues = issues;
@@ -1180,8 +1178,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       const pausedFor = (chain: ClaimChainConfig): Promise<boolean> => {
         let promise = pausedByChain.get(chain.chainId);
         if (promise === undefined) {
-          const reader = requireReader(chain.chainId);
-          promise = Promise.resolve().then(() => reader.readDistributorPaused());
+          promise = Promise.resolve().then(() => {
+            const reader = requireReader(chain.chainId);
+            return reader.readDistributorPaused();
+          });
           promise.catch(() => {});
           pausedByChain.set(chain.chainId, promise);
         }
@@ -3365,10 +3365,11 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               chunks += 1;
             }
             if (retry) continue;
+            const reportedTo = processedTo < fromBlock ? fromBlock : processedTo;
             chainsResult.push({
               chainId: chain.chainId,
               fromBlock: fromBlock.toString(),
-              toBlock: processedTo.toString(),
+              toBlock: reportedTo.toString(),
               merkleEvents: merkleCount,
               voucherEvents: voucherCount,
             });

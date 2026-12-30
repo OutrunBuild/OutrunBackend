@@ -1,13 +1,22 @@
 // Shared helpers for the target-machine benchmarks.
 //
-// The scripts are destructive only to the bench database named by DATABASE_URL;
-// they never touch a production database on their own. The read probe uses the
-// partial index that serves the frontend's market-cap ranking:
+// The scripts target the bench database named by DATABASE_URL. Any script that
+// writes, truncates, or runs DDL on it must call requireDestructive first so a
+// mispointed connection string cannot mutate a shared database; the read probe
+// uses the partial index that serves the frontend's market-cap ranking:
 //   verse_totals_market_cap (raise_asset, market_cap_uasset DESC, verse_id DESC)
 //   WHERE market_cap_uasset IS NOT NULL
 import pg from 'pg';
 
 export const { Client, Pool } = pg;
+
+/** Refuse to run a mutating bench script without an explicit destructive opt-in. */
+export function requireDestructive(action) {
+  if (process.env.BENCH_ALLOW_DESTRUCTIVE !== '1') {
+    console.error(`${action}: set BENCH_ALLOW_DESTRUCTIVE=1`);
+    process.exit(1);
+  }
+}
 
 export const DATABASE_URL =
   process.env.DATABASE_URL ?? 'postgres:///outrun_bench?host=/var/run/postgresql';

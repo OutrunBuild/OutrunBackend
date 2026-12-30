@@ -10,6 +10,7 @@
 // re-select the same oldest rows forever. The persisted cursor advances every
 // round and wraps, which the rotation test pins down on a small table.
 import { createServer, type Server } from 'node:http';
+import { readFileSync } from 'node:fs';
 
 import { pino, type Logger } from 'pino';
 import { Pool } from 'pg';
@@ -27,17 +28,29 @@ import {
   type ReconcileDeps,
   type ReconcileResult,
 } from '../../src/lanes/reconcile.ts';
-import { readFileSync } from 'node:fs';
+import { progressOf, sizeOf, type FundraisingLegs } from '../../src/metrics/derive.ts';
+import { createRaiseAssetResolver } from '../../src/metrics/treasury-assets.ts';
 
 export const CHAIN_A = 421614;
 export const CHAIN_B = 84532;
 export const CHAIN_C = 11155111;
 // Follow config/chains.json (loadConfig reads the same file) so fixtures never drift from it.
-export const UUSD = (
-  JSON.parse(readFileSync(new URL('../../config/chains.json', import.meta.url), 'utf8')) as {
-    chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
-  }
-).chains[String(CHAIN_A)].treasuryWhitelist.find((t) => t.symbol === 'UUSD')!.address;
+const chainsConfig = JSON.parse(
+  readFileSync(new URL('../../config/chains.json', import.meta.url), 'utf8'),
+) as {
+  chains: Record<string, { treasuryWhitelist: { symbol: string; address: string }[] }>;
+};
+export const UUSD = chainsConfig.chains[String(CHAIN_A)].treasuryWhitelist.find(
+  (t) => t.symbol === 'UUSD',
+)!.address;
+const raiseAssetOf = createRaiseAssetResolver(
+  Object.fromEntries(
+    Object.entries(chainsConfig.chains).map(([chainId, chain]) => [
+      Number(chainId),
+      chain.treasuryWhitelist,
+    ]),
+  ),
+);
 export const GOVERNOR = '0x00000000000000000000000000000000000000e0' as Address;
 export const E18 = 10n ** 18n;
 export const DAY_MS = 24 * 60 * 60_000;
@@ -369,6 +382,13 @@ export type InsertOverrides = {
   localSupply?: bigint | null;
   size?: bigint;
   progress?: string | null;
+  /** Genesis threshold for progress_sort; absent leaves progress null as the lane does without a threshold. */
+  threshold?: bigint | null;
+  omniRaised?: bigint | null;
+  omniHolders?: number | null;
+  omniSupply?: bigint | null;
+  omniComplete?: boolean;
+  omniAsOf?: number | null;
   endsAt?: number;
   unlocksAt?: number;
   treasuryAssets?: Record<string, string>;
@@ -414,8 +434,12 @@ export async function insertRow(
   await pool.query(
     `INSERT INTO verse_totals (
        verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
-       treasury_assets, treasury_usd
-     ) VALUES ($1::numeric, $2, $3, $4::int[], $5::numeric, $6::jsonb, $7::numeric)
+       treasury_assets, treasury_usd,
+       omni_raised, omni_holders, omni_supply, omni_complete, omni_as_of
+     ) VALUES (
+       $1::numeric, $2, $3, $4::int[], $5::numeric, $6::jsonb, $7::numeric,
+       $8::numeric, $9::int, $10::numeric, $11, to_timestamp($12::double precision)
+     )
      ON CONFLICT (verse_id) DO UPDATE SET
        raise_asset = EXCLUDED.raise_asset,
        flash_genesis = EXCLUDED.flash_genesis,
@@ -427,7 +451,12 @@ export async function insertRow(
          WHEN EXCLUDED.treasury_assets = '{}'::jsonb THEN verse_totals.treasury_assets
          ELSE EXCLUDED.treasury_assets
        END,
-       treasury_usd = COALESCE(EXCLUDED.treasury_usd, verse_totals.treasury_usd)`,
+       treasury_usd = COALESCE(EXCLUDED.treasury_usd, verse_totals.treasury_usd),
+       omni_raised = EXCLUDED.omni_raised,
+       omni_holders = EXCLUDED.omni_holders,
+       omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
+       omni_complete = EXCLUDED.omni_complete,
+       omni_as_of = EXCLUDED.omni_as_of`,
     [
       verseId.toString(),
       overrides.raiseAsset ?? 'UUSD',
@@ -436,21 +465,105 @@ export async function insertRow(
       (overrides.size ?? defaultSize).toString(),
       JSON.stringify(overrides.treasuryAssets ?? {}),
       overrides.treasuryUsd ?? null,
+      overrides.omniRaised == null ? null : overrides.omniRaised.toString(),
+      overrides.omniHolders ?? null,
+      overrides.omniSupply == null ? null : overrides.omniSupply.toString(),
+      overrides.omniComplete ?? false,
+      overrides.omniAsOf ?? null,
     ],
   );
 }
 
-/** Seed the row exactly as the structure lane would have written it. */
+type SiblingRow = {
+  chain_id: number;
+  genesis_raised: string;
+  leverage_interest: string;
+  local_holders: number | null;
+  local_supply: string | null;
+  landed_chain_ids: number[];
+};
+
+/**
+ * Seed the row exactly as the structure lane would have written it: raise_asset
+ * resolves the Graph uAsset through the whitelist, the landed set comes from
+ * stored row presence (never the registration request set), and the omni_*
+ * aggregates cover the stored sibling rows this verse holds.
+ */
 export async function insertFromVerse(
   pool: Pool,
   graphRow: VerseRow,
   overrides: InsertOverrides = {},
 ): Promise<void> {
+  const verseIdStr = graphRow.verseId.toString();
+  const { rows: siblings } = await pool.query<SiblingRow>(
+    `SELECT m.chain_id, m.genesis_raised::text AS genesis_raised,
+            m.leverage_interest::text AS leverage_interest,
+            m.local_holders, m.local_supply::text AS local_supply,
+            COALESCE(t.landed_chain_ids, ARRAY[]::int[]) AS landed_chain_ids
+     FROM verse_metrics m
+     LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+     WHERE m.verse_id = $1::numeric AND m.chain_id <> $2`,
+    [verseIdStr, graphRow.chainId],
+  );
+  const siblingByChain = new Map(siblings.map((row) => [row.chain_id, row]));
+  const landed = new Set<number>([graphRow.chainId]);
+  for (const sibling of siblings) {
+    landed.add(sibling.chain_id);
+    for (const chainId of sibling.landed_chain_ids) landed.add(chainId);
+  }
+  const landedChains = overrides.landed ?? [...landed].sort((a, b) => a - b);
+  const complete = landedChains.every((chainId) => {
+    if (chainId === graphRow.chainId) return true;
+    const sibling = siblingByChain.get(chainId);
+    return sibling !== undefined && sibling.local_holders !== null;
+  });
+
+  const legs: FundraisingLegs = {
+    normal: graphRow.genesisRaised,
+    leverage: graphRow.leverageInterest,
+    leverageDebt: graphRow.leveragedDebt,
+    preorder: graphRow.preorderRaised,
+  };
+  let verseSize = sizeOf(legs);
+  let omniHolders = graphRow.participantCount;
+  const contributed: number[] = [graphRow.chainId];
+  const ownSupply = overrides.localSupply === null ? null : (overrides.localSupply ?? 0n);
+  let supplySum: bigint | null = ownSupply;
+  for (const chainId of landedChains) {
+    if (chainId === graphRow.chainId) continue;
+    const sibling = siblingByChain.get(chainId);
+    if (sibling === undefined) continue;
+    contributed.push(chainId);
+    verseSize += BigInt(sibling.genesis_raised) + BigInt(sibling.leverage_interest);
+    if (sibling.local_holders !== null) omniHolders += sibling.local_holders;
+    if (sibling.local_supply !== null) {
+      supplySum = (supplySum ?? 0n) + BigInt(sibling.local_supply);
+    }
+  }
+  const { rows: syncRows } = await pool.query<{ chain_id: number; last_activity_ts: string }>(
+    'SELECT chain_id, last_activity_ts FROM sync_state WHERE chain_id = ANY($1::int[])',
+    [contributed],
+  );
+  const syncTs = new Map(syncRows.map((row) => [row.chain_id, BigInt(row.last_activity_ts)]));
+  let omniAsOf: bigint | null = null;
+  for (const chainId of contributed) {
+    const ts = syncTs.get(chainId);
+    if (ts === undefined) {
+      omniAsOf = null;
+      break;
+    }
+    if (omniAsOf === null || ts < omniAsOf) omniAsOf = ts;
+  }
+  // Threshold reads are RPC data the Graph row does not carry: progress is
+  // null unless a caller supplies a threshold, as the lane writes without one.
+  const progress =
+    overrides.progress ?? progressOf(legs, overrides.threshold ?? null, graphRow.creditInterest);
+
   await insertRow(pool, graphRow.chainId, graphRow.verseId, {
     stage: graphRow.stage,
-    raiseAsset: 'UUSD',
+    raiseAsset: raiseAssetOf(graphRow.chainId, graphRow.uAsset) ?? graphRow.uAsset.toLowerCase(),
     flashGenesis: graphRow.flashGenesis,
-    landed: graphRow.omnichainIds.map((chainId) => Number(chainId)),
+    landed: landedChains,
     createdAt: Number(graphRow.registeredAtTimestamp),
     normal: graphRow.genesisRaised,
     leverage: graphRow.leverageInterest,
@@ -458,7 +571,13 @@ export async function insertFromVerse(
     debt: graphRow.leveragedDebt,
     preorder: graphRow.preorderRaised,
     holders: graphRow.participantCount,
-    size: graphRow.genesisRaised + graphRow.leverageInterest,
+    size: verseSize,
+    progress,
+    omniRaised: verseSize,
+    omniHolders,
+    omniSupply: supplySum,
+    omniComplete: complete,
+    omniAsOf: omniAsOf === null ? null : Number(omniAsOf),
     endsAt: Number(graphRow.endTime),
     unlocksAt: Number(graphRow.unlockTime),
     ...overrides,

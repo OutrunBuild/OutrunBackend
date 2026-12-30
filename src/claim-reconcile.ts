@@ -87,6 +87,7 @@ async function runWithAdvisoryLock(
   run: () => Promise<void>,
 ): Promise<void> {
   const client = await pool.connect();
+  let releaseError: Error | null = null;
   try {
     const lock = await client.query<{ locked: boolean }>(
       'SELECT pg_try_advisory_lock($1::bigint) AS locked',
@@ -99,10 +100,21 @@ async function runWithAdvisoryLock(
     try {
       await run();
     } finally {
-      await client.query('SELECT pg_advisory_unlock($1::bigint)', [RECONCILE_ADVISORY_LOCK_ID]);
+      try {
+        await client.query('SELECT pg_advisory_unlock($1::bigint)', [RECONCILE_ADVISORY_LOCK_ID]);
+      } catch (error) {
+        // A session lock left on a released connection stays held by the pool;
+        // release with the error so pg-pool destroys the connection instead.
+        releaseError = error instanceof Error ? error : new Error(errorMessageOf(error));
+        throw releaseError;
+      }
     }
   } finally {
-    client.release();
+    if (releaseError !== null) {
+      client.release(releaseError);
+    } else {
+      client.release();
+    }
   }
 }
 

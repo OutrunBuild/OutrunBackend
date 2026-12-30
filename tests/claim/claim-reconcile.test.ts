@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import { Client } from 'pg';
 import { describe, expect, it } from 'vitest';
 
 import { runClaimReconcile } from '../../src/claim-reconcile.ts';
@@ -64,9 +65,12 @@ describe.skipIf(!databaseUrl)('claim reconcile process', () => {
         'SELECT count(*)::int AS count FROM claim_sync_state',
       );
       expect(skipped.rows[0]?.count).toBe(0);
-
-      await client.query('SELECT pg_advisory_unlock($1::bigint)', [reconcileLockId]);
     } finally {
+      // Unlock before returning the client to the shared pool: a session-level
+      // advisory lock outlives the test otherwise.
+      await client
+        .query('SELECT pg_advisory_unlock($1::bigint)', [reconcileLockId])
+        .catch(() => {});
       client.release();
     }
 
@@ -79,7 +83,10 @@ describe.skipIf(!databaseUrl)('claim reconcile process', () => {
       { chain_id: 11155111, finalized_block: '100' },
     ]);
 
-    const checkClient = await pool.connect();
+    // A separate session proves the release: session advisory locks are
+    // reentrant for the same connection, so a pooled client could mask a leak.
+    const checkClient = new Client({ connectionString: databaseUrl });
+    await checkClient.connect();
     try {
       const released = await checkClient.query<{ locked: boolean }>(
         'SELECT pg_try_advisory_lock($1::bigint) AS locked',
@@ -88,7 +95,7 @@ describe.skipIf(!databaseUrl)('claim reconcile process', () => {
       expect(released.rows[0]?.locked).toBe(true);
       await checkClient.query('SELECT pg_advisory_unlock($1::bigint)', [reconcileLockId]);
     } finally {
-      checkClient.release();
+      await checkClient.end();
     }
   });
 });

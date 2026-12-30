@@ -4,8 +4,17 @@
 // their row-lock order stays consistent.
 //
 // Usage: node bench/bench-write-batch.mjs <verses> <batchVerses> <rate> <workers> <readers>
-import { Pool, DATABASE_URL, openReadPool, quantiles, startReadProbe } from './common.mjs';
+import {
+  Pool,
+  DATABASE_URL,
+  openReadPool,
+  quantiles,
+  requireDestructive,
+  startReadProbe,
+} from './common.mjs';
 import { createPacer } from '../src/pacing.ts';
+
+requireDestructive('bench-write-batch updates verse_metrics and upserts verse_totals');
 
 const verses = Number(process.argv[2] ?? 20000);
 const batchSize = Number(process.argv[3] ?? 100);

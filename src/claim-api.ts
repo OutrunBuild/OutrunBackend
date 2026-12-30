@@ -230,7 +230,9 @@ async function runServe(
 function readFlag(args: string[], name: string): string | null {
   const index = args.indexOf(name);
   if (index < 0) return null;
-  return args[index + 1] ?? null;
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith('--')) return null;
+  return value;
 }
 
 export interface ClaimCliDeps {
@@ -268,12 +270,17 @@ export async function runCli(
     await (deps.runServe !== undefined ? deps.runServe() : runServe(env, deps));
     return;
   }
-  const environment = env.CLAIM_ENVIRONMENT?.trim() || 'testnet';
+  const environmentRaw = env.CLAIM_ENVIRONMENT?.trim() || 'testnet';
+  if (environmentRaw !== 'testnet') {
+    throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
+  }
+  const environment = environmentRaw;
   if (command === 'import') {
     const dir = args[1];
     if (dir === undefined)
       throw new ClaimConfigError('usage: import <global-dir> [--environment testnet]');
     const envName = readFlag(args, '--environment') ?? environment;
+    if (envName !== 'testnet') throw new ClaimConfigError('import is testnet only');
     const snapshot = loadValidatedSnapshot(dir, 'production');
     const result = await withPool(
       env,

@@ -17,9 +17,10 @@ import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
-import { Client, Pool } from 'pg';
+import { Client, type Pool } from 'pg';
 
 import { parseChainsConfig } from './config.ts';
+import { createDatabasePool } from './db.ts';
 import { logger } from './logger.ts';
 
 export type SeedOptions = {
@@ -211,7 +212,7 @@ async function main(): Promise<void> {
     throw new Error('DATABASE_URL is required');
   }
   assertLocalDatabaseTarget(databaseUrl, allowRemote);
-  const pool = new Pool({ connectionString: databaseUrl });
+  const pool = createDatabasePool(databaseUrl);
   try {
     const result = await seed(pool, { synthetic });
     logger.info(result, 'synthetic rows seeded');

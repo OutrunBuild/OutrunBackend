@@ -190,11 +190,13 @@ function governorFailure(failure: SubgraphFailure): Error {
         `governor read for chain ${failure.chainId} failed: ${errorMessageOf(failure.cause)}`,
         true,
       );
-    case 'timeout':
+    case 'timeout': {
+      const status = failure.status === null ? '' : ` (HTTP ${failure.status})`;
       return new GovernorQueryError(
-        `governor read for chain ${failure.chainId} timed out after ${failure.timeoutMs}ms (HTTP ${failure.status})`,
+        `governor read for chain ${failure.chainId} timed out after ${failure.timeoutMs}ms${status}`,
         true,
       );
+    }
     case 'non-json':
       return new GovernorQueryError(
         `governor read for chain ${failure.chainId} returned non-JSON (HTTP ${failure.status})`,

@@ -56,7 +56,7 @@ type HourPayload = {
   volumeUAsset: string;
 };
 
-type HourData = { verseHourDatas?: HourPayload[] };
+type HourData = { verseHourDatas: HourPayload[] };
 
 async function execute(
   config: Config,
@@ -66,7 +66,13 @@ async function execute(
   signal?: AbortSignal,
 ): Promise<HourData> {
   const data = await executeRaw(config, chainId, query, variables, undefined, signal);
-  return (data ?? {}) as HourData;
+  const page = (data as HourData | undefined)?.verseHourDatas;
+  if (typeof data !== 'object' || data === null || !Array.isArray(page)) {
+    // A response without the root field cannot prove the hour range is empty:
+    // treating it as an empty page would advance the cursor past unread hours.
+    throw new GraphError(`subgraph for chain ${chainId} answered without verseHourDatas`, chainId);
+  }
+  return { verseHourDatas: page };
 }
 
 /**
@@ -92,7 +98,7 @@ async function fetchHourBuckets(
     };
     if (until !== undefined) variables.until = until.toString();
     const data = await execute(config, chainId, document, variables, signal);
-    const page = data.verseHourDatas ?? [];
+    const page = data.verseHourDatas;
     if (page.length === 0) return rows;
     for (const row of page) {
       rows.push({

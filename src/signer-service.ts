@@ -98,6 +98,8 @@ export async function buildSignerServiceRuntime(
   return { config, claimConfig, pool, server };
 }
 
+export const SIGNER_SHUTDOWN_GRACE_MS = 20_000;
+
 export async function runSignerService(
   env: Record<string, string | undefined> = process.env,
   log: Logger = logger,
@@ -110,13 +112,38 @@ export async function runSignerService(
   const shutdown = (): void => {
     if (shuttingDown !== null) return;
     shuttingDown = (async () => {
-      await runtime.server.close().catch((error: unknown) => {
+      let exitCode = 0;
+      const closePromise = runtime.server.close().catch((error: unknown) => {
         log.warn({ error: errorMessageOf(error) }, 'signer service close failed');
       });
-      await runtime.pool.end();
-    })().finally(() => {
-      process.exit(0);
-    });
+      const drained = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolve(false);
+        }, SIGNER_SHUTDOWN_GRACE_MS);
+        timer.unref?.();
+        void closePromise.then(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+      if (!drained) {
+        log.warn(
+          { graceMs: SIGNER_SHUTDOWN_GRACE_MS },
+          'signer service shutdown grace expired; forcing close',
+        );
+        runtime.server.forceClose();
+      }
+      await runtime.pool.end().catch((error: unknown) => {
+        exitCode = 1;
+        log.warn({ error: errorMessageOf(error) }, 'signer service database pool close failed');
+      });
+      process.exit(exitCode);
+    })();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

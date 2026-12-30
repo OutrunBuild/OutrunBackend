@@ -466,7 +466,11 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
                     (lookupDeadline - Math.floor(Date.now() / 1_000)) * 1_000 + 1_000,
                   );
                   entries.push({
-                    key: `lookup:${pathname}:${lookupSubject.toLowerCase()}:${lookupNonce.toLowerCase()}`,
+                    key: `lookup:${pathname}:${
+                      pathname === `${BASE_PATH}/solana/lookup`
+                        ? lookupSubject
+                        : lookupSubject.toLowerCase()
+                    }:${lookupNonce.toLowerCase()}`,
                     max: 1,
                     windowMs: ttlMs,
                   });

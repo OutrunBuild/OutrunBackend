@@ -26,9 +26,11 @@ export function useDbSuite(tables: readonly string[]): () => Pool {
     });
   });
 
-  beforeEach(async () => {
-    if (!databaseUrl) return;
-    await getPool().query(`TRUNCATE ${tables.join(', ')}`);
+  beforeEach((context) => {
+    // An empty DATABASE_URL_TEST skips every test the suite owns, so a suite
+    // that forgets describe.skipIf still reports skipped instead of failing.
+    if (!databaseUrl) context.skip('DATABASE_URL_TEST is empty');
+    return getPool().query(`TRUNCATE ${tables.join(', ')}`);
   });
 
   afterAll(async () => {

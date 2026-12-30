@@ -450,6 +450,15 @@ export function createRemoteClaimSigner(options: RemoteClaimSignerOptions): Clai
         isConnectionRefused(error),
       );
     }
+    if (!rawResult.ok) {
+      throw new SignerCallError(
+        'SIGNER_UNAVAILABLE',
+        'signer service rejected the request',
+        rawResult.status >= 400 && rawResult.status < 500,
+        { status: rawResult.status },
+        rawResult.status,
+      );
+    }
     let body: unknown;
     try {
       body = JSON.parse(rawResult.text) as unknown;
@@ -458,15 +467,6 @@ export function createRemoteClaimSigner(options: RemoteClaimSignerOptions): Clai
         'SIGNER_UNAVAILABLE',
         'signer service returned invalid JSON',
         false,
-      );
-    }
-    if (!rawResult.ok) {
-      throw new SignerCallError(
-        'SIGNER_UNAVAILABLE',
-        'signer service rejected the request',
-        rawResult.status >= 400 && rawResult.status < 500,
-        { status: rawResult.status },
-        rawResult.status,
       );
     }
     return body as T;

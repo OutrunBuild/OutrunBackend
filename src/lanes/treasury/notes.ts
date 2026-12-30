@@ -51,7 +51,11 @@ function parseLaneNote(note: string | null): TreasuryLaneNote {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return EMPTY_NOTE;
   const record = parsed as Record<string, unknown>;
   const unpricedAssets: Partial<Record<TreasurySymbol, number>> = {};
-  if (typeof record.unpricedAssets === 'object' && record.unpricedAssets !== null) {
+  if (
+    typeof record.unpricedAssets === 'object' &&
+    record.unpricedAssets !== null &&
+    !Array.isArray(record.unpricedAssets)
+  ) {
     for (const [symbol, count] of Object.entries(record.unpricedAssets)) {
       const value = optionalCount(count);
       if (value !== null && value > 0) unpricedAssets[symbol as TreasurySymbol] = value;

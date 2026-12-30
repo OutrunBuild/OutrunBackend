@@ -54,6 +54,8 @@ import {
   voucherClaimedLog,
 } from '../helpers/claim-fixtures.ts';
 
+const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
+
 function captureLogger(): Logger & { entries: Array<Record<string, unknown>> } {
   const entries: Array<Record<string, unknown>> = [];
   return {
@@ -193,7 +195,7 @@ function generateMtlsMaterial(): {
   };
 }
 
-describe('claim security hardening', () => {
+describe.skipIf(!databaseUrl)('claim security hardening', () => {
   const getPool = useDbSuite(CLAIM_TABLES);
 
   it('releases chain lease on definitive signer rejection and allows immediate chain switch', async () => {

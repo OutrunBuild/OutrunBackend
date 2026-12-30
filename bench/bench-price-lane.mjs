@@ -9,7 +9,14 @@
 // Usage: node bench/bench-price-lane.mjs <verses> <rate> <batchVerses> <readers> <durationSec>
 //   verses=0 runs only the read probe for durationSec (default 30).
 //   durationSec=0 runs exactly one lane round.
-import { Pool, DATABASE_URL, openReadPool, quantiles, startReadProbe } from './common.mjs';
+import {
+  Pool,
+  DATABASE_URL,
+  openReadPool,
+  quantiles,
+  requireDestructive,
+  startReadProbe,
+} from './common.mjs';
 import { loadConfig } from '../src/config.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
 import { runPriceLane } from '../src/lanes/price.ts';
@@ -20,6 +27,10 @@ const rate = Number(process.argv[3] ?? 5000);
 const batchSize = Number(process.argv[4] ?? 100);
 const readers = Number(process.argv[5] ?? 1);
 const durationSec = Number(process.argv[6] ?? 0);
+
+// verses=0 runs only the read probe (read-only pool); any other run executes
+// the real price lane and mutates verse data on DATABASE_URL.
+if (verses > 0) requireDestructive('bench-price-lane runs the real price lane');
 
 const pool = new Pool({
   connectionString: DATABASE_URL,

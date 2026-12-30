@@ -51,6 +51,15 @@ function logIntervalGrowth(
   );
 }
 
+async function countTotalsRows(deps: TreasuryLaneDeps): Promise<number> {
+  const counted = await queryLongOnce<{ rows: string }>(
+    deps.pool,
+    'SELECT count(*)::text AS rows FROM verse_totals',
+    [],
+  );
+  return Number(counted.rows[0]?.rows ?? 0);
+}
+
 export async function refreshValuation(
   deps: TreasuryLaneDeps,
   config: TreasuryLaneConfig,
@@ -79,6 +88,11 @@ export async function refreshValuation(
     const lastDurationMs = previous.lastDurationMs ?? 0;
     const intervalMs = Math.max(config.configuredIntervalMs, lastDurationMs * 2);
     logIntervalGrowth(config, previous.intervalMs, intervalMs, lastDurationMs);
+    // The budget is a derived contract value, never a placeholder: a note
+    // without it recomputes it from the current row count.
+    const budgetPerSecond =
+      previous.budgetPerSecond ??
+      treasuryBudgetPerSecond(await countTotalsRows(deps), config.targetCycleSeconds);
     const skipped: TreasuryRefreshResult = {
       candidates: 0,
       written: 0,
@@ -91,7 +105,7 @@ export async function refreshValuation(
       lastDurationMs,
       skipped: true,
       targetCycleSeconds: config.targetCycleSeconds,
-      budgetPerSecond: previous.budgetPerSecond ?? 0,
+      budgetPerSecond,
       measuredCycleSeconds: previous.measuredCycleSeconds,
       cursor: (previous.cursor ?? 0n).toString(),
     };
@@ -106,12 +120,7 @@ export async function refreshValuation(
 
   // The budget is derived from the table size once per pass; the round
   // covers budget × round seconds, so the rate stays constant as rows grow.
-  const counted = await queryLongOnce<{ rows: string }>(
-    deps.pool,
-    'SELECT count(*)::text AS rows FROM verse_totals',
-    [],
-  );
-  const rows = Number(counted.rows[0]?.rows ?? 0);
+  const rows = await countTotalsRows(deps);
   const budgetPerSecond = treasuryBudgetPerSecond(rows, config.targetCycleSeconds);
   const roundRows = Math.max(1, budgetPerSecond * config.roundSeconds);
   // One statement never spans more than maxWindowRows: a bigger round runs

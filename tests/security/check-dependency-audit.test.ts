@@ -333,14 +333,23 @@ describe('check-dependency-audit', () => {
   });
 
   it('judges the live clock by the same day boundary as --today', () => {
-    // On the revisit date itself a live run must agree with a --today replay of that date.
-    const today = utcDay(Date.now());
-    const acceptedOn = utcDay(Date.parse(`${today}T00:00:00Z`) - 30 * DAY_MS);
-    const result = gate(
-      audit(advisory({ ghsa: ADVISORY, module: 'left-pad' })),
-      registry(acceptance({ ghsa: ADVISORY, module: 'left-pad', acceptedOn, revisitBy: today })),
-      [],
-    );
+    // On the revisit date itself a live run must agree with a --today replay of
+    // that date. A UTC midnight between building the fixture and the child's
+    // live clock flips the entry to expired, so retry with the new day.
+    const runOnDay = (today: string) => {
+      const acceptedOn = utcDay(Date.parse(`${today}T00:00:00Z`) - 30 * DAY_MS);
+      return gate(
+        audit(advisory({ ghsa: ADVISORY, module: 'left-pad' })),
+        registry(acceptance({ ghsa: ADVISORY, module: 'left-pad', acceptedOn, revisitBy: today })),
+        [],
+      );
+    };
+    let today = utcDay(Date.now());
+    let result = runOnDay(today);
+    if (result.status !== 0 && utcDay(Date.now()) !== today) {
+      today = utcDay(Date.now());
+      result = runOnDay(today);
+    }
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('accepted: 1');
   });
@@ -375,7 +384,10 @@ describe('check-dependency-audit', () => {
   });
 
   it('validates the shipped acceptance registry on its own', () => {
-    const result = run(['--registry-only', '--today', TODAY]);
+    // The shipped registry evolves with the repository, so it is checked against
+    // the live clock rather than a fixed past date that would reject any newer
+    // legitimate acceptance.
+    const result = run(['--registry-only']);
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('accepted-advisories.json');
   });

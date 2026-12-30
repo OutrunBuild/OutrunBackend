@@ -155,18 +155,20 @@ export class FakePriceGraph {
 
 export const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
+export type PriceWorldDeps = PriceLaneDeps & { clock?: () => bigint };
+
 export type World = {
   pool: Pool;
   graphA: FakePriceGraph;
   graphB: FakePriceGraph;
   graphC: FakePriceGraph;
-  deps: PriceLaneDeps;
+  deps: PriceWorldDeps;
   run: () => Promise<PriceLaneResult>;
 };
 
 export const openServers: Array<{ close: () => Promise<void> }> = [];
 
-export async function setupWorld(): Promise<World> {
+export async function setupWorld(options: { clock?: () => bigint } = {}): Promise<World> {
   const graphA = await FakePriceGraph.start();
   const graphB = await FakePriceGraph.start();
   const graphC = await FakePriceGraph.start();
@@ -180,12 +182,13 @@ export async function setupWorld(): Promise<World> {
     SUBGRAPH_URL_84532: graphB.url,
     SUBGRAPH_URL_11155111: graphC.url,
   });
-  const deps: PriceLaneDeps = {
+  const deps: PriceWorldDeps = {
     pool,
     config,
     reader: createPriceGraphReader(config),
     dirty: createDirtyStore(pool),
     logger: silentLogger,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   };
   return { pool, graphA, graphB, graphC, deps, run: () => runPriceLane(deps) };
 }

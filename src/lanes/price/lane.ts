@@ -52,6 +52,11 @@ import type { PriceLaneDeps, PriceLaneResult } from './types.ts';
 // Lane
 // ---------------------------------------------------------------------------
 
+export type PriceLaneDepsWithClock = PriceLaneDeps & {
+  /** Epoch seconds; tests pin the hour boundary. Defaults to the wall clock. */
+  clock?: () => bigint;
+};
+
 /**
  * One price-lane round: the current + last complete hour's activity buckets
  * per chain plus dirty(price), processed in batches. The round is bounded by
@@ -63,7 +68,7 @@ import type { PriceLaneDeps, PriceLaneResult } from './types.ts';
  * take: takeDirty is a plain SELECT (it does not claim rows), so an unsettled
  * row would be handed out again.
  */
-export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult> {
+export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceLaneResult> {
   const log = deps.logger ?? defaultLogger;
   deps.signal?.throwIfAborted();
   const pacer = deps.pacer ?? createSharedWritePacer(deps.writeRate ?? deps.config.writeRate);
@@ -75,7 +80,7 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
   // the local `verse_volume_hour` write for the rollup lane. A persisted
   // cursor fills the older 25h history once after a start/downtime in bounded
   // chunks; the steady state reads only the window.
-  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  const nowSec = deps.clock === undefined ? BigInt(Math.floor(Date.now() / 1000)) : deps.clock();
   const hourStart = (nowSec / HOUR_SECONDS) * HOUR_SECONDS;
   const lastCompletedHour = hourStart - HOUR_SECONDS;
   const windowSince = hourStart - PRICE_WINDOW_SECONDS;
@@ -221,8 +226,10 @@ export async function runPriceLane(deps: PriceLaneDeps): Promise<PriceLaneResult
     }
 
     // A short batch means the queue is drained; the budget keeps one round
-    // from running into the next tick.
-    if (dirtyRows.length < DIRTY_BATCH_ROWS) break;
+    // from running into the next tick. A full batch of already-attempted rows
+    // would otherwise spin without making progress.
+    if (taken.length < DIRTY_BATCH_ROWS) break;
+    if (dirtyRows.length === 0) break;
     if (Date.now() - startedAt >= budgetMs) break;
   }
   return { scanned, written, staleKept };

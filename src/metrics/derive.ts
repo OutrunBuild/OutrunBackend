@@ -68,10 +68,11 @@ export function realFundsOf(legs: FundraisingLegs, credit: bigint): bigint {
   return legs.normal + (legs.leverage - credit);
 }
 
-/** Genesis progress = realFunds / threshold × 100, unclamped (>100 stays).
- *  Threshold missing or ≤ 0 → null; a real zero (no real funds) is 0, not null.
- *  Truncates at 6 decimals via the single integer division, saturates at numeric(18,6)'s
- *  maximum, and returns the exact decimal text the column expects (six fractional digits). */
+/** Genesis progress = realFunds / threshold × 100, unclamped (>100 and negative
+ *  real funds both stay). Threshold missing or ≤ 0 → null; a real zero (no real
+ *  funds) is 0, not null. Truncates at 6 decimals via the single integer division,
+ *  saturates at numeric(18,6)'s maximum magnitude, and returns the exact decimal
+ *  text the column expects (six fractional digits, one leading minus sign). */
 export function progressOf(
   legs: FundraisingLegs,
   threshold: bigint | null,
@@ -80,10 +81,17 @@ export function progressOf(
   if (threshold === null || threshold <= 0n) return null;
   const real = realFundsOf(legs, credit);
   const scaled = (real * 100n * PROGRESS_SCALE) / threshold;
-  const bounded = scaled > PROGRESS_MAX_SCALED ? PROGRESS_MAX_SCALED : scaled;
-  const whole = bounded / PROGRESS_SCALE;
-  const fraction = (bounded % PROGRESS_SCALE).toString().padStart(6, '0');
-  return `${whole}.${fraction}`;
+  const bounded =
+    scaled > PROGRESS_MAX_SCALED
+      ? PROGRESS_MAX_SCALED
+      : scaled < -PROGRESS_MAX_SCALED
+        ? -PROGRESS_MAX_SCALED
+        : scaled;
+  const negative = bounded < 0n;
+  const magnitude = negative ? -bounded : bounded;
+  const whole = magnitude / PROGRESS_SCALE;
+  const fraction = (magnitude % PROGRESS_SCALE).toString().padStart(6, '0');
+  return `${negative ? '-' : ''}${whole}.${fraction}`;
 }
 
 /** The leverageDebt leg of a stored verse_metrics row. `leverage_debt` is NULL when the

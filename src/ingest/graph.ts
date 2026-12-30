@@ -302,7 +302,7 @@ type GraphResponseBody = {
 export type SubgraphFailure =
   | { kind: 'unconfigured'; chainId: number }
   | { kind: 'transport'; chainId: number; cause: unknown }
-  | { kind: 'timeout'; chainId: number; status: number; timeoutMs: number }
+  | { kind: 'timeout'; chainId: number; status: number | null; timeoutMs: number }
   | { kind: 'non-json'; chainId: number; status: number }
   | { kind: 'http'; chainId: number; status: number }
   | { kind: 'graphql'; chainId: number; errors: readonly { message: string }[] };
@@ -322,11 +322,13 @@ function graphErrorOf(failure: SubgraphFailure): Error {
         `subgraph request to chain ${failure.chainId} failed: ${errorMessageOf(failure.cause)}`,
         failure.chainId,
       );
-    case 'timeout':
+    case 'timeout': {
+      const status = failure.status === null ? '' : ` (HTTP ${failure.status})`;
       return new GraphError(
-        `subgraph for chain ${failure.chainId} timed out after ${failure.timeoutMs}ms (HTTP ${failure.status})`,
+        `subgraph for chain ${failure.chainId} timed out after ${failure.timeoutMs}ms${status}`,
         failure.chainId,
       );
+    }
     case 'non-json':
       return new GraphError(
         `subgraph for chain ${failure.chainId} returned non-JSON (HTTP ${failure.status})`,
@@ -385,7 +387,7 @@ export async function executeRaw(
       throw makeError({
         kind: 'timeout',
         chainId,
-        status: 0,
+        status: null,
         timeoutMs: config.graphRequestTimeoutMs,
       });
     }

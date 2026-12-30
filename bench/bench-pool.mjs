@@ -5,7 +5,7 @@
 // query would.
 //
 // Usage: node bench/bench-pool.mjs [max...]   (default: 4 8)
-// Env: HELD=4 (long queries held against both pools), PROBES=5, HOLD_MS=2000
+// Env: HELD=4 (max long queries held per pool), PROBES=5, HOLD_MS=2000
 import { createDatabasePool } from '../src/db.ts';
 import { DATABASE_URL, quantiles } from './common.mjs';
 
@@ -54,8 +54,9 @@ async function run(max, held) {
 
 const report = [];
 for (const max of MAXES) {
-  // The realistic overlap: a handful of long scans, not saturation.
-  report.push(await run(max, HELD));
+  // The realistic overlap: a handful of long scans, always leaving at least
+  // one client free so it cannot collapse into the saturation round.
+  report.push(await run(max, Math.min(HELD, max - 1)));
   // Saturation: every client is held; the 1 s deadline is the only escape.
   report.push(await run(max, max));
 }

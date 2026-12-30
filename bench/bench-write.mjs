@@ -3,8 +3,17 @@
 // each statement in its own transaction. A read probe runs concurrently.
 //
 // Usage: node bench/bench-write.mjs <verses> <rate> <workers> <readers>
-import { Pool, DATABASE_URL, openReadPool, quantiles, startReadProbe } from './common.mjs';
+import {
+  Pool,
+  DATABASE_URL,
+  openReadPool,
+  quantiles,
+  requireDestructive,
+  startReadProbe,
+} from './common.mjs';
 import { createPacer } from '../src/pacing.ts';
+
+requireDestructive('bench-write updates verse_metrics and upserts verse_totals');
 
 const verses = Number(process.argv[2] ?? 2000);
 const rate = Number(process.argv[3] ?? 500);

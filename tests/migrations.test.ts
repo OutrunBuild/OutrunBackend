@@ -308,8 +308,13 @@ async function explainAnalyze(pool: Pool, sql: string): Promise<ExplainNode[]> {
 describe('migrations/001_init baseline', () => {
   let pool: Pool;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     pool = new Pool({ connectionString: databaseUrl });
+    if (!databaseUrl) return;
+    // Every test here owns the schema: start from the fully migrated baseline
+    // so a single-test run (`-t`) does not depend on the first test's reset.
+    await pool.query('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public');
+    await migrate('up');
   });
 
   afterAll(async () => {
@@ -631,6 +636,7 @@ describe('migrations/001_init baseline', () => {
   });
 
   itDb('is repeatable in both directions', async () => {
+    await pool.query('DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public');
     const applied = await migrate('up');
     expect(applied.map((migration) => migration.name)).toEqual(migrationNames);
     expect(await migrate('up')).toEqual([]);

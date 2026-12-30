@@ -13,7 +13,9 @@ import { createDatabasePool, queryLong } from '../src/db.ts';
 import { createDirtyStore } from '../src/ingest/dirty.ts';
 import { runReconcile } from '../src/lanes/reconcile.ts';
 import { runRollupLane } from '../src/lanes/rollup.ts';
-import { DATABASE_URL } from './common.mjs';
+import { DATABASE_URL, requireDestructive } from './common.mjs';
+
+requireDestructive('bench-buckets truncates the bench bucket/dirty tables');
 
 const H = Number(process.env.H ?? 50000);
 const RATE = Number(process.env.RATE ?? 2000);
@@ -21,12 +23,6 @@ const CHANGE_EVERY = Number(process.env.CHANGE_EVERY ?? 10000);
 const READ_RATE = Number(process.env.READ_RATE ?? 1_000_000);
 const RECONCILE_SAMPLE = Number(process.env.RECONCILE_SAMPLE ?? 100);
 const CHAIN = 421614;
-if (process.env.BENCH_ALLOW_DESTRUCTIVE !== '1') {
-  console.error(
-    'refusing to truncate the bench bucket/dirty tables: set BENCH_ALLOW_DESTRUCTIVE=1',
-  );
-  process.exit(1);
-}
 
 const config = loadConfig({
   DATABASE_URL,

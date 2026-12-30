@@ -617,7 +617,16 @@ The browser never receives the Claim API URL, service token, or bearer token.
   voucher chain remains queryable and reconciled. `CLAIM_ETHEREUM_ENABLED` and
   `CLAIM_BASE_ENABLED` toggle the default testnet chains; `CLAIM_CHAINS_JSON`
   is mutually exclusive with the dedicated chain env keys and rejects mixed
-  configuration.
+  configuration. The default testnet chains read
+  `CLAIM_CAMPAIGN_CAP_WEI` (default `160000000000000000000`),
+  `CLAIM_SOLANA_POOL_CAP_WEI` (default `25000000000000000000`),
+  `CLAIM_SOLANA_MAX_CLAIM_WEI` (default `300000000000000000000`),
+  `CLAIM_POOL_ID` (default `1`), `CLAIM_START_TIME` (default `0`), and
+  `CLAIM_END_TIME` (default `0`); these must equal the on-chain
+  campaign/VoucherPool values or startup validation reports `CONFIG_MISMATCH`.
+  Offline `activate` falls back to `CLAIM_APPROVED_BY` and
+  `CLAIM_APPROVAL_REF` when the flags are omitted, and offline `import`,
+  `seed-fixture`, and `activate` accept only the `testnet` environment.
 - Every tracked chain requires an explicit `startBlock`; configuration without
   it fails to load. Reconciliation scans `eth_getLogs` in adaptive chunks
   starting at `CLAIM_LOG_BLOCK_RANGE` (default 2000 blocks, minimum 100), halves
@@ -768,7 +777,9 @@ The browser never receives the Claim API URL, service token, or bearer token.
   authorize a duplicate claim. Reconcile failures log redacted metadata and
   distinguish RPC failures from database errors. Claim API shutdown drains
   in-flight HTTP requests up to `CLAIM_SHUTDOWN_GRACE_MS` before forcing sockets
-  closed, then ends its pool.
+  closed, then ends its pool. Signer Service shutdown drains in-flight HTTP
+  requests for up to 20 seconds before forcing sockets closed, then ends its
+  pool and exits non-zero if the pool fails to close.
 
 `pnpm claim-api` runs the server; `pnpm signer-service` runs the independent
 signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm claim-api import

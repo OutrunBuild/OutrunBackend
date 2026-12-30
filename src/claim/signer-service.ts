@@ -740,6 +740,15 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
       respond(404, {
         error: { code: 'NOT_FOUND', message: 'signer service route not found' },
       });
+    } catch (error) {
+      log?.error({ error: errorMessageOf(error) }, 'signer service request failed');
+      if (!res.headersSent) {
+        respond(503, {
+          error: { code: 'SIGNER_UNAVAILABLE', message: 'signer service request failed' },
+        });
+      } else {
+        res.destroy();
+      }
     } finally {
       log?.info(
         {
@@ -763,7 +772,7 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
     void handle(req, res).catch((error: unknown) => {
       log?.error({ error: errorMessageOf(error) }, 'signer service request failed');
       if (!res.headersSent) {
-        sendJson(res, 500, {
+        sendJson(res, 503, {
           error: { code: 'SIGNER_UNAVAILABLE', message: 'signer service request failed' },
         });
       } else {
