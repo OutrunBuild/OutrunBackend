@@ -13,6 +13,7 @@ import {
   type TreasuryPriceSnapshot,
 } from '../../src/metrics/treasury-assets.ts';
 import { createTreasuryLane } from '../../src/lanes/treasury.ts';
+import { TREASURY_PASS_SQL } from '../../src/lanes/treasury/valuation.ts';
 import { TREASURY_LANE_ID } from '../../src/health/records.ts';
 import {
   CHAIN_A,
@@ -655,6 +656,166 @@ describe.skipIf(!databaseUrl)('treasury lane: revaluation', () => {
     } finally {
       await world.pool.end();
     }
+  });
+
+  it('selects the lowest landed chain with a positive price, skips unlisted chains, and skips orphan totals rows', async () => {
+    const customWhitelist = {
+      [CHAIN_A]: buildWhitelist(CHAIN_A, [UUSD_ENTRY, UBNB_ENTRY]),
+      [CHAIN_B]: buildWhitelist(CHAIN_B, [UUSD_ENTRY, UETH_ENTRY]),
+      [CHAIN_C]: buildWhitelist(CHAIN_C, [UUSD_ENTRY, UETH_ENTRY, UBNB_ENTRY]),
+    };
+    const priceTable: Record<number, TreasuryFeedPrices> = {
+      [CHAIN_A]: { ETH: 9999n * USD_SCALE, BNB: 0n },
+      [CHAIN_B]: { ETH: 2100n * USD_SCALE, BNB: 500n * USD_SCALE },
+      [CHAIN_C]: { ETH: 2900n * USD_SCALE, BNB: 650n * USD_SCALE },
+    };
+    const world = setupWorld(priceTable, customWhitelist);
+    try {
+      // Verse 80: UETH is not listed on CHAIN_A (9999), so CHAIN_B (2100) wins over CHAIN_C (2900);
+      // UBNB is 0 on CHAIN_A and unlisted on CHAIN_B (500), so CHAIN_C (650) wins.
+      for (const chainId of [CHAIN_A, CHAIN_B, CHAIN_C]) {
+        await seedRow(pool, {
+          verseId: 80n,
+          chainId,
+          landed: [CHAIN_A, CHAIN_B, CHAIN_C],
+          assets: {
+            UETH: (1n * 10n ** 18n).toString(),
+            UBNB: (1n * 10n ** 18n).toString(),
+          },
+        });
+      }
+      // Verse 81: non-empty treasury_assets without any verse_metrics row must be skipped.
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, treasury_assets)
+         VALUES ('81'::numeric, 'UUSD', ARRAY[$1::int], '{"UUSD":"1000000000000000000"}'::jsonb)`,
+        [CHAIN_A],
+      );
+      // Verse 82: CHAIN_B is only in verse_metrics (missing from landed_chain_ids), so its price (2100) beats CHAIN_C (2900).
+      await seedRow(pool, {
+        verseId: 82n,
+        chainId: CHAIN_B,
+        landed: [CHAIN_C],
+        assets: { UETH: (1n * 10n ** 18n).toString() },
+      });
+      await seedRow(pool, {
+        verseId: 82n,
+        chainId: CHAIN_C,
+        landed: [CHAIN_C],
+      });
+      // Verse 83: non-positive price on every listing chain resolves to NULL.
+      await seedRow(pool, {
+        verseId: 83n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UBNB: (1n * 10n ** 18n).toString() },
+      });
+
+      const result = await world.lane.refreshValuation();
+      expect(result).toMatchObject({
+        candidates: 3,
+        written: 2,
+        unpricedAssets: { UBNB: 1 },
+      });
+      expect((await treasuryRow(pool, 80n))?.treasury_usd).toBe('2750.000000');
+      expect((await treasuryRow(pool, 81n))?.treasury_usd).toBeNull();
+      expect((await treasuryRow(pool, 82n))?.treasury_usd).toBe('2100.000000');
+      expect((await treasuryRow(pool, 83n))?.treasury_usd).toBeNull();
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('matches original SQL semantics for null decimals and cross-chain symbol specs', async () => {
+    await seedRow(pool, {
+      verseId: 90n,
+      chainId: CHAIN_A,
+      landed: [CHAIN_A],
+      assets: { UUSD: '100' },
+    });
+    await seedRow(pool, {
+      verseId: 91n,
+      chainId: CHAIN_A,
+      landed: [CHAIN_A],
+      assets: { UETH: '100' },
+    });
+    // Verse 92: CHAIN_A lists UETH with decimals 18 and null price, CHAIN_B lists UETH with
+    // decimals 6 and a positive price; both verse_assets rows resolve CHAIN_B's price.
+    await seedRow(pool, {
+      verseId: 92n,
+      chainId: CHAIN_A,
+      landed: [CHAIN_A, CHAIN_B],
+      assets: { UETH: '1000000000000000000' },
+    });
+    await seedRow(pool, {
+      verseId: 92n,
+      chainId: CHAIN_B,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    // Pre-populate non-null USD to assert null-decimals transitions write NULL.
+    await pool.query(
+      `UPDATE verse_totals SET treasury_usd = 42 WHERE verse_id IN ('90'::numeric, '91'::numeric)`,
+    );
+
+    const now = (
+      await pool.query<{ now: string }>(
+        `SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now`,
+      )
+    ).rows[0]!.now;
+
+    const nullDecimalsResult = await pool.query<{
+      candidates: string;
+      unpriced: Record<string, number>;
+      written: string;
+    }>(TREASURY_PASS_SQL, [
+      JSON.stringify({
+        [CHAIN_A]: { ETH: '200000000000', BNB: null },
+        [CHAIN_B]: { ETH: '250000000000', BNB: null },
+      }),
+      JSON.stringify({
+        [CHAIN_A]: [
+          { symbol: 'UUSD', decimals: null, family: 'uusd' },
+          { symbol: 'UETH', decimals: null, family: 'native' },
+        ],
+        [CHAIN_B]: [],
+      }),
+      '0',
+      '10',
+      300,
+      now,
+    ]);
+    expect(nullDecimalsResult.rows[0]).toMatchObject({
+      candidates: '3',
+      unpriced: { UUSD: 1, UETH: 2 },
+      written: '2',
+    });
+    expect((await treasuryRow(pool, 90n))?.treasury_usd).toBeNull();
+    expect((await treasuryRow(pool, 91n))?.treasury_usd).toBeNull();
+
+    const divergentResult = await pool.query<{
+      candidates: string;
+      unpriced: Record<string, number>;
+      written: string;
+    }>(TREASURY_PASS_SQL, [
+      JSON.stringify({
+        [CHAIN_A]: { ETH: null, BNB: null },
+        [CHAIN_B]: { ETH: '200000000000', BNB: null },
+      }),
+      JSON.stringify({
+        [CHAIN_A]: [{ symbol: 'UETH', decimals: 18, family: 'native' }],
+        [CHAIN_B]: [{ symbol: 'UETH', decimals: 6, family: 'native' }],
+      }),
+      '92',
+      '10',
+      300,
+      now,
+    ]);
+    expect(divergentResult.rows[0]).toMatchObject({
+      candidates: '1',
+      unpriced: {},
+      written: '1',
+    });
+    // 1e18 * 2000e8 / (1e18 * 100) = 2000e6 + 1e18 * 2000e8 / (1e6 * 100) = 2_000_000_000_000_000e6
+    expect((await treasuryRow(pool, 92n))?.treasury_usd).toBe('2000000000002000.000000');
   });
 });
 
