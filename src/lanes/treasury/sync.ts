@@ -1,6 +1,6 @@
 // Balance reads: the lane's only RPC surface. One multicall per verse against
 // the whitelisted tokens held by that verse's governor, plus the batch form the
-// dirty drain uses (one governor query per chain for the whole set).
+// dirty drain uses (one governor query per chain scoped to verses landed on it).
 import type { Address } from 'viem';
 
 import { chunked } from '../../chunk.ts';
@@ -243,19 +243,26 @@ export async function syncBalancesBatch(
     byVerse.set(row.verse_id, list);
   }
 
-  // One governor query per chain that actually has a candidate verse in
-  // this batch (usually one or two), instead of one per verse: three HTTP
-  // requests for a 500-verse batch become ~1–3, not 500.
-  const neededChains = new Set<number>();
-  for (const rows of byVerse.values()) {
+  // One governor query per chain that actually has a candidate verse in this
+  // batch, passing only the verses landed on that chain in `unique` order.
+  const idsByChain = new Map<number, bigint[]>();
+  for (const verseId of unique) {
+    const rows = byVerse.get(verseId.toString());
+    if (rows === undefined || rows.length === 0) continue;
     for (const chainId of landedChains(rows)) {
-      if ((deps.whitelist[chainId]?.length ?? 0) > 0) neededChains.add(chainId);
+      if ((deps.whitelist[chainId]?.length ?? 0) === 0) continue;
+      let ids = idsByChain.get(chainId);
+      if (ids === undefined) {
+        ids = [];
+        idsByChain.set(chainId, ids);
+      }
+      ids.push(verseId);
     }
   }
   const governed = new Map<number, Map<string, Address | null>>();
-  for (const chainId of [...neededChains].sort((a, b) => a - b)) {
+  for (const [chainId, ids] of [...idsByChain.entries()].sort((a, b) => a[0] - b[0])) {
     deps.signal?.throwIfAborted();
-    const batch = await deps.governors.resolveGovernors(chainId, unique, deps.signal);
+    const batch = await deps.governors.resolveGovernors(chainId, ids, deps.signal);
     if (batch.failed > 0) {
       throw new Error(
         `treasury governor batch on chain ${chainId} failed (${batch.failed} page/row failure(s))${
