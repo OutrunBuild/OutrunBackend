@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   buildClaimRuntime,
+  ensureVoucherIdsBackfilled,
   parseShutdownGraceMs,
   parseStartupCacheMs,
   runCli,
@@ -801,5 +802,50 @@ describe('buildClaimRuntime and CLI', () => {
       ).rejects.toThrow(ClaimConfigError);
       expect(createPool).not.toHaveBeenCalled();
     }
+  });
+});
+
+describe('ensureVoucherIdsBackfilled', () => {
+  it('checks missing voucher ids once when none are missing', async () => {
+    const calls: string[] = [];
+    const pool = {
+      query: async (sql: string) => {
+        calls.push(sql);
+        return { rows: [{ count: '0' }] };
+      },
+    } as unknown as Pool;
+    await ensureVoucherIdsBackfilled(pool);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('count(*)::text AS count FROM claim_solana_allocation');
+  });
+
+  it('backfills and recounts when missing voucher ids exist', async () => {
+    const calls: string[] = [];
+    let countCalls = 0;
+    const pool = {
+      query: async (sql: string) => {
+        calls.push(sql);
+        if (sql.includes('count(*)::text AS count')) {
+          countCalls += 1;
+          return { rows: [{ count: countCalls === 1 ? '1' : '0' }] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    await ensureVoucherIdsBackfilled(pool);
+    expect(countCalls).toBe(2);
+    expect(calls.some((sql) => sql.includes('LIMIT $1'))).toBe(true);
+  });
+
+  it('throws when rows still lack voucher_id after backfill', async () => {
+    const pool = {
+      query: async (sql: string) => {
+        if (sql.includes('count(*)::text AS count')) {
+          return { rows: [{ count: '1' }] };
+        }
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    await expect(ensureVoucherIdsBackfilled(pool)).rejects.toThrow(ClaimConfigError);
   });
 });

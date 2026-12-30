@@ -665,4 +665,51 @@ describe('health liveness mode', () => {
     expect(queries.some((query) => query.includes('FROM verse_metrics GROUP BY'))).toBe(true);
     expect(queries.some((query) => query.includes('FROM verse_totals'))).toBe(true);
   });
+
+  function wavePool(): {
+    pool: Pool;
+    stats: () => { total: number; waves: number; maxConcurrent: number };
+  } {
+    let active = 0;
+    let maxConcurrent = 0;
+    let waves = 0;
+    let total = 0;
+    const pool = {
+      query: async () => {
+        total += 1;
+        if (active === 0) waves += 1;
+        active += 1;
+        if (active > maxConcurrent) maxConcurrent = active;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active -= 1;
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    return { pool, stats: () => ({ total, waves, maxConcurrent }) };
+  }
+
+  it('dispatches all independent queries in a single wave', async () => {
+    const live = wavePool();
+    await health({ pool: live.pool, config: { chains: [CHAIN_A] }, includeDataQuality: false });
+    expect(live.stats()).toEqual({ total: 3, waves: 1, maxConcurrent: 3 });
+
+    const full = wavePool();
+    await health({ pool: full.pool, config: { chains: [CHAIN_A] } });
+    expect(full.stats()).toEqual({ total: 5, waves: 1, maxConcurrent: 5 });
+  });
+
+  it('propagates query rejection without hanging', async () => {
+    const pool = {
+      query: async (text: string) => {
+        if (text.includes('FROM sync_state')) {
+          throw new Error('sync_state unavailable');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    await expect(health({ pool, config: { chains: [CHAIN_A] } })).rejects.toThrow(
+      'sync_state unavailable',
+    );
+  });
 });
