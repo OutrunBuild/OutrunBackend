@@ -1,11 +1,14 @@
 import { Pool } from 'pg';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type DirtyRef } from '../../src/ingest/dirty.ts';
+import { LANDED_DIVERGENT_SQL } from '../../src/lanes/reconcile/sql.ts';
 import {
   CHAIN_A,
   CHAIN_B,
   E18,
   databaseUrl,
+  explainPlan,
+  flattenPlan,
   insertRow,
   dirtyRows,
   reconcileNote,
@@ -301,6 +304,111 @@ describe.skipIf(!databaseUrl)('reconcile lane: omni', () => {
     } finally {
       await world.pool.end();
     }
+  });
+
+  it('handles landed-set divergence edge cases without a correlated subplan', async () => {
+    const queryDivergent = async (client: { query: Pool['query'] } = pool): Promise<number> => {
+      const { rows } = await client.query<{ divergent: number }>(LANDED_DIVERGENT_SQL);
+      return rows[0]?.divergent ?? -1;
+    };
+
+    // Empty tables
+    expect(await queryDivergent()).toBe(0);
+
+    // verse_totals exists with '{}' and no verse_metrics rows -> clean
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids)
+       VALUES ('40', 'UUSD', '{}'::int[])`,
+    );
+    expect(await queryDivergent()).toBe(0);
+
+    // verse_totals exists with non-empty set and no verse_metrics rows -> divergent
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids)
+       VALUES ('41', 'UUSD', ARRAY[$1::int])`,
+      [CHAIN_A],
+    );
+    expect(await queryDivergent()).toBe(1);
+
+    // Unsorted landed_chain_ids (CHAIN_A > CHAIN_B) -> divergent
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids)
+       VALUES ('42', 'UUSD', ARRAY[$1::int, $2::int])`,
+      [CHAIN_A, CHAIN_B],
+    );
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('42', $1, 'genesis'), ('42', $2, 'genesis')`,
+      [CHAIN_B, CHAIN_A],
+    );
+    expect(await queryDivergent()).toBe(2);
+
+    // Duplicate landed_chain_ids -> divergent
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids)
+       VALUES ('43', 'UUSD', ARRAY[$1::int, $1::int])`,
+      [CHAIN_B],
+    );
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('43', $1, 'genesis')`,
+      [CHAIN_B],
+    );
+    expect(await queryDivergent()).toBe(3);
+
+    // Sorted unique landed_chain_ids -> clean
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids)
+       VALUES ('44', 'UUSD', ARRAY[$1::int, $2::int])`,
+      [CHAIN_B, CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('44', $1, 'genesis'), ('44', $2, 'genesis')`,
+      [CHAIN_B, CHAIN_A],
+    );
+    expect(await queryDivergent()).toBe(3);
+
+    // Orphan verse_metrics without verse_totals row -> ignored
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+       VALUES ('45', $1, 'genesis')`,
+      [CHAIN_A],
+    );
+    expect(await queryDivergent()).toBe(3);
+
+    // Nullable landed_chain_ids set to NULL (with and without metrics) -> divergent
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('ALTER TABLE verse_totals ALTER COLUMN landed_chain_ids DROP NOT NULL');
+      await client.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids)
+         VALUES ('46', 'UUSD', NULL), ('47', 'UUSD', NULL)`,
+      );
+      await client.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage)
+         VALUES ('47', $1, 'genesis')`,
+        [CHAIN_A],
+      );
+      expect(await queryDivergent(client)).toBe(5);
+    } finally {
+      await client.query('ROLLBACK').catch(() => {});
+      client.release();
+    }
+
+    const plan = await explainPlan(pool, LANDED_DIVERGENT_SQL, []);
+    const serializedPlan = JSON.stringify(plan);
+    expect(serializedPlan).not.toContain('Subplan Name');
+    expect(serializedPlan).not.toContain('SubPlan');
+    expect(serializedPlan).not.toContain('InitPlan');
+    const nodes = flattenPlan(plan);
+    expect(
+      nodes.some((node) => node['Node Type'] === 'Hash Join' || node['Node Type'] === 'Merge Join'),
+    ).toBe(true);
+    expect(nodes.filter((node) => node['Node Type'] === 'Aggregate').length).toBeGreaterThanOrEqual(
+      2,
+    );
   });
 
   it('advances the omni cursor through a short window and wraps only on an empty one', async () => {

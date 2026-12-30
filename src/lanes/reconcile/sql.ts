@@ -75,9 +75,12 @@ export const OMNI_PENDING_SQL = `
 export const LANDED_DIVERGENT_SQL = `
   SELECT count(*)::int AS divergent
   FROM verse_totals t
-  WHERE t.landed_chain_ids IS DISTINCT FROM
-    (SELECT ARRAY(SELECT m.chain_id FROM verse_metrics m
-                  WHERE m.verse_id = t.verse_id ORDER BY m.chain_id))`;
+  LEFT JOIN (
+    SELECT m.verse_id, array_agg(m.chain_id ORDER BY m.chain_id) AS chain_ids
+    FROM verse_metrics m
+    GROUP BY m.verse_id
+  ) agg ON agg.verse_id = t.verse_id
+  WHERE t.landed_chain_ids IS DISTINCT FROM COALESCE(agg.chain_ids, '{}'::int[])`;
 
 // Exported for the plan-regression test: the cursor always exists (-1 starts
 // before every non-negative verse id), so the PK range is usable on page one.
