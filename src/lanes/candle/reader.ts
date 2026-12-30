@@ -86,13 +86,30 @@ type VersesMetaBody = {
 
 /** Max pages per lane round so one catch-up tick stays bounded and never stalls shutdown. */
 const MAX_PAGES_PER_ROUND = 20;
+const MAX_POOL_META_CACHE_ENTRIES = 100_000;
 
 export function createCandleGraphReader(
   config: Config,
   whitelist: Config['treasuryWhitelist'] = config.treasuryWhitelist,
 ): CandleGraphReader {
-  // Positive-only cache keyed by "${chainId}:${poolId}"; misses stay uncached so fail-closed guards re-query.
+  // Bounded positive-only LRU cache keyed by "${chainId}:${poolId}"; misses and null startPriceX96 stay uncached.
   const metaCache = new Map<string, CandlePoolMeta>();
+  const readCachedMeta = (key: string): CandlePoolMeta | undefined => {
+    const cached = metaCache.get(key);
+    if (cached === undefined) return undefined;
+    metaCache.delete(key);
+    metaCache.set(key, cached);
+    return cached;
+  };
+  const writeCachedMeta = (key: string, meta: CandlePoolMeta): void => {
+    metaCache.delete(key);
+    metaCache.set(key, meta);
+    while (metaCache.size > MAX_POOL_META_CACHE_ENTRIES) {
+      const oldest = metaCache.keys().next().value;
+      if (oldest === undefined) break;
+      metaCache.delete(oldest);
+    }
+  };
 
   return {
     async fetchMainPoolSwaps(chainId, fromTimestampSec, signal) {
@@ -161,7 +178,7 @@ export function createCandleGraphReader(
       const uniquePools = [...new Set(poolIds.map((id) => id.toLowerCase()))];
       const uncachedPools: string[] = [];
       for (const poolId of uniquePools) {
-        const cached = metaCache.get(`${chainId}:${poolId}`);
+        const cached = readCachedMeta(`${chainId}:${poolId}`);
         if (cached !== undefined) {
           out.set(poolId, cached);
         } else {
@@ -190,7 +207,7 @@ export function createCandleGraphReader(
       }
 
       const uniqueVerses = [
-        ...new Set(rawPools.flatMap((pool) => (pool.verseId === null ? [] : [pool.verseId]))),
+        ...new Set(rawPools.flatMap((pool) => (pool.verseId == null ? [] : [pool.verseId]))),
       ];
       if (uniqueVerses.length === 0) return out;
 
@@ -214,7 +231,7 @@ export function createCandleGraphReader(
       }
 
       for (const pool of rawPools) {
-        if (pool.verseId === null) continue;
+        if (pool.verseId == null) continue;
         const uAsset = uAssetByVerse.get(pool.verseId);
         if (uAsset === undefined) continue;
         const resolvedUAssetDecimals = resolveUAssetDecimals(whitelist, chainId, uAsset);
@@ -226,11 +243,13 @@ export function createCandleGraphReader(
           currency0: pool.currency0.toLowerCase(),
           currency1: pool.currency1.toLowerCase(),
           uAsset,
-          startPriceX96: pool.startPriceX96 === null ? null : BigInt(pool.startPriceX96),
+          startPriceX96: pool.startPriceX96 == null ? null : BigInt(pool.startPriceX96),
           memecoinDecimals: 18,
           uAssetDecimals: resolvedUAssetDecimals,
         };
-        metaCache.set(`${chainId}:${poolId}`, meta);
+        if (meta.startPriceX96 !== null) {
+          writeCachedMeta(`${chainId}:${poolId}`, meta);
+        }
         out.set(poolId, meta);
       }
       return out;

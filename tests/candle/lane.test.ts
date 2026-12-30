@@ -219,10 +219,13 @@ describe('candle math', () => {
     const poolB = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
     const poolC = '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
     const poolD = '0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd';
+    const poolE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 
     const calls: Array<{ op: string; chainUrl: string; vars: Record<string, unknown> }> = [];
     let poolCState: 'missing' | 'unknown_uasset' | 'ready' = 'missing';
     let failPoolD = true;
+    let failVerseD = false;
+    let poolEStartPrice: string | null = null;
 
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
@@ -271,6 +274,14 @@ describe('candle math', () => {
               currency1: knownUAsset,
               startPriceX96: Q96.toString(),
             });
+          } else if (id === poolE) {
+            pools.push({
+              poolId: poolE,
+              verseId: '5',
+              currency0: MEMECOIN,
+              currency1: knownUAsset,
+              startPriceX96: poolEStartPrice,
+            });
           }
         }
         return new Response(JSON.stringify({ data: { pools } }), { status: 200 });
@@ -278,6 +289,9 @@ describe('candle math', () => {
       if (body.query.includes('CandleVersesMeta')) {
         calls.push({ op: 'verses', chainUrl, vars: body.variables });
         const requested = body.variables.verseIds as string[];
+        if (failVerseD && requested.includes('4')) {
+          return new Response('verse boom', { status: 500 });
+        }
         const verses = requested.map((verseId) => ({
           verseId,
           uAsset:
@@ -338,8 +352,26 @@ describe('candle math', () => {
       calls.length = 0;
       await expect(reader.fetchPoolMetas(84532, [poolD], [4n])).rejects.toThrow();
       failPoolD = false;
+      failVerseD = true;
+      await expect(reader.fetchPoolMetas(84532, [poolD], [4n])).rejects.toThrow();
+      failVerseD = false;
       const afterError = await reader.fetchPoolMetas(84532, [poolD], [4n]);
       expect([...afterError.keys()]).toEqual([poolD]);
+
+      calls.length = 0;
+      const nullStart = await reader.fetchPoolMetas(84532, [poolE], [5n]);
+      expect(nullStart.get(poolE)?.startPriceX96).toBeNull();
+      expect(calls.map((entry) => entry.op)).toEqual(['pools', 'verses']);
+
+      calls.length = 0;
+      poolEStartPrice = Q96.toString();
+      const hydratedStart = await reader.fetchPoolMetas(84532, [poolE], [5n]);
+      expect(hydratedStart.get(poolE)?.startPriceX96).toBe(Q96);
+      expect(calls.map((entry) => entry.op)).toEqual(['pools', 'verses']);
+
+      calls.length = 0;
+      await reader.fetchPoolMetas(84532, [poolE], [5n]);
+      expect(calls).toHaveLength(0);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -612,8 +644,10 @@ describe.skipIf(!databaseUrl)('candle lane db integration', () => {
         )
       ).rows[0]!;
 
+    await pool.query(
+      "UPDATE candle_sync_state SET updated_at = now() - INTERVAL '1 minute' WHERE chain_id = 84532",
+    );
     const initial = await readUpdatedAt();
-    await new Promise((resolve) => setTimeout(resolve, 20));
     await advanceCandleSyncState(pool, 84532, {
       lastBlockNumber: 100n,
       lastLogIndex: 5,
@@ -732,9 +766,11 @@ describe.skipIf(!databaseUrl)('candle lane db integration', () => {
     await runCandleLane({ pool: spiedPool, config, reader, pacer, nowSeconds: () => 10_000n });
     expect(paceBills).toEqual([2, 1]);
     expect(sqlStatements.some((sql) => sql.includes('DELETE FROM verse_candle_1h'))).toBe(false);
+    await pool.query(
+      "UPDATE candle_sync_state SET updated_at = now() - INTERVAL '1 minute' WHERE chain_id = 84532",
+    );
     const cursorAfterCold = await readUpdatedAt();
 
-    await new Promise((resolve) => setTimeout(resolve, 20));
     paceBills.length = 0;
     sqlStatements.length = 0;
     await runCandleLane({ pool: spiedPool, config, reader, pacer, nowSeconds: () => 10_000n });
@@ -766,5 +802,35 @@ describe.skipIf(!databaseUrl)('candle lane db integration', () => {
     expect(directRolled).toBe(0);
     expect(paceBills).toEqual([1]);
     expect((await pool.query('SELECT 1 FROM verse_candle_1h')).rowCount).toBe(0);
+
+    await pool.query(
+      `INSERT INTO verse_candle_1m (
+         chain_id, verse_id, bucket_start,
+         open_price, high_price, low_price, close_price,
+         volume_uasset, uasset_decimals, swap_count, first_swap_key, last_swap_key
+       ) VALUES (84532, 7, TIMESTAMPTZ 'epoch' + 7200 * INTERVAL '1 second', 1, 2, 1, 2, 50, 18, 1, 10, 10)`,
+    );
+    await pool.query(
+      `INSERT INTO verse_candle_1h (
+         chain_id, verse_id, bucket_start,
+         open_price, high_price, low_price, close_price,
+         volume_uasset, uasset_decimals, swap_count, first_swap_key, last_swap_key
+       ) VALUES (84532, 7, TIMESTAMPTZ 'epoch' + 10800 * INTERVAL '1 second', 1, 1, 1, 1, 100, 18, 1, 1, 1)`,
+    );
+    paceBills.length = 0;
+    const mixedRolled = await rollupHourCandles(
+      pool,
+      [
+        { chainId: 84532, verseId: '7', hourStart: 7200n },
+        { chainId: 84532, verseId: '7', hourStart: 10800n },
+      ],
+      pacer,
+    );
+    expect(mixedRolled).toBe(1);
+    expect(paceBills).toEqual([2]);
+    const remainingHours = await pool.query<{ bucket_sec: string }>(
+      'SELECT EXTRACT(EPOCH FROM bucket_start)::bigint::text AS bucket_sec FROM verse_candle_1h ORDER BY bucket_start',
+    );
+    expect(remainingHours.rows.map((row) => row.bucket_sec)).toEqual(['7200']);
   });
 });
