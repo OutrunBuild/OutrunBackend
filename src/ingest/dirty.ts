@@ -282,6 +282,13 @@ export function createDirtyStore(
         seen.add(key);
         return true;
       });
+      // Lock rows in primary-key order so concurrent batch upserts do not
+      // acquire overlapping locks in opposite directions across chunks.
+      unique.sort((left, right) => {
+        if (left.chainId !== right.chainId) return left.chainId - right.chainId;
+        if (left.verseId !== right.verseId) return left.verseId < right.verseId ? -1 : 1;
+        return left.lane < right.lane ? -1 : left.lane > right.lane ? 1 : 0;
+      });
       // 1000 refs × 3 params keeps every statement well under the Postgres
       // parameter cap and bounds the VALUES list even at a 9k-ref page cap.
       for (let offset = 0; offset < unique.length; offset += 1_000) {

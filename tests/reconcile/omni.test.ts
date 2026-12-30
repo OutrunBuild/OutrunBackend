@@ -332,4 +332,44 @@ describe.skipIf(!databaseUrl)('reconcile lane: omni', () => {
       await world.pool.end();
     }
   });
+
+  it('uses requeueDirtyBatch fallback and holds omni cursor without inflating omniQueued on failure', async () => {
+    let invalidateCalls = 0;
+    let enqueueCalls = 0;
+    const world = await setupWorld([], {
+      sampleSize: 0,
+      omniLimit: 10,
+      runIntervalMs: 0,
+      wrapDirty: (dirty) => ({
+        enqueueOrReviveDirty: undefined,
+        invalidateDirty: async (refs: readonly DirtyRef[]) => {
+          invalidateCalls += 1;
+          return dirty.invalidateDirty(refs);
+        },
+        enqueueDirty: async (chainId, verseId, lane) => {
+          enqueueCalls += 1;
+          if (enqueueCalls === 2) throw new Error('synthetic omni enqueue failure');
+          await dirty.enqueueDirty(chainId, verseId, lane);
+        },
+      }),
+    });
+    try {
+      for (const verseId of [60n, 61n]) {
+        await insertRow(pool, CHAIN_A, verseId, {
+          landed: [CHAIN_A],
+          normal: 5n * E18,
+          size: 5n * E18,
+        });
+      }
+
+      const result = await world.run();
+      expect(result).toMatchObject({ partial: true, errors: 1 });
+      expect(invalidateCalls).toBe(1);
+      const note = await reconcileNote(pool);
+      expect(note?.omniQueued).toBe(0);
+      expect(note?.cursors[String(CHAIN_A)]?.omniVerseId).toBe('0');
+    } finally {
+      await world.pool.end();
+    }
+  });
 });

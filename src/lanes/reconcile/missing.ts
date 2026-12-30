@@ -2,7 +2,7 @@ import type { Logger } from 'pino';
 import type { Address } from 'viem';
 
 import { queryLong, queryWithRetry as query } from '../../db.ts';
-import { requeueDirty, type DirtyRef } from '../../ingest/dirty.ts';
+import { requeueDirty, requeueDirtyBatch, type DirtyRef } from '../../ingest/dirty.ts';
 import { GRAPH_PAGE_MAX, type VerseRow } from '../../ingest/graph.ts';
 import { progressOf, type FundraisingLegs } from '../../metrics/derive.ts';
 import type { RaiseAssetResolver } from '../../metrics/treasury-assets.ts';
@@ -205,8 +205,9 @@ export async function repairMissingRows(
  * A failed page is counted once and leaves only that page's ids unresolved;
  * the pages that already resolved still feed the enqueue pass, so a transient
  * page failure cannot drop the whole chain's repairs for a rotation cycle.
- * The boolean result is whether every governor conclusion completed; false
- * holds the sample cursor so the same window is retried next round.
+ * The boolean result is whether every governor conclusion and enqueue
+ * completed; false holds the sample cursor so the same window is retried next
+ * round.
  */
 export async function queueMissingTreasury(
   deps: ReconcileDeps,
@@ -258,19 +259,24 @@ export async function queueMissingTreasury(
     }
   }
 
+  const refs: DirtyRef[] = [];
   for (const { verseId, chains } of missing) {
     for (const chainId of chains) {
       const resolved = resolvedByChain.get(chainId);
       if (resolved === undefined) continue;
       const governor = resolved.get(verseId.toString()) ?? null;
       if (governor === null) continue;
-      try {
-        await requeueDirty(deps.dirty, chainId, verseId, 'treasury');
-        state.treasuryQueued += 1;
-      } catch (error) {
-        fail(state, log, 'reconcile treasury enqueue failed', error);
-      }
+      refs.push({ chainId, verseId, lane: 'treasury' });
       break;
+    }
+  }
+  if (refs.length > 0) {
+    try {
+      await requeueDirtyBatch(deps.dirty, refs);
+      state.treasuryQueued += refs.length;
+    } catch (error) {
+      concluded = false;
+      fail(state, log, 'reconcile treasury enqueue failed; window not advanced', error);
     }
   }
   return concluded;
@@ -309,23 +315,17 @@ export async function queueOmniPending(
   }
   // The window can hold tens of thousands of rows; the store's batch upsert
   // chunks at 1000, so one call replaces one round trip per row. A store that
-  // only exposes the primitive calls keeps the per-row path.
+  // only exposes the primitive calls falls back to a batch invalidation plus
+  // per-row enqueue.
   if (rows.length > 0) {
     try {
-      if (deps.dirty.enqueueOrReviveDirty !== undefined) {
-        const refs: DirtyRef[] = rows.map((row) => ({
-          chainId,
-          verseId: BigInt(row.verse_id),
-          lane: 'structure',
-        }));
-        await deps.dirty.enqueueOrReviveDirty(refs);
-        state.omniQueued += refs.length;
-      } else {
-        for (const row of rows) {
-          await requeueDirty(deps.dirty, chainId, BigInt(row.verse_id), 'structure');
-          state.omniQueued += 1;
-        }
-      }
+      const refs: DirtyRef[] = rows.map((row) => ({
+        chainId,
+        verseId: BigInt(row.verse_id),
+        lane: 'structure',
+      }));
+      await requeueDirtyBatch(deps.dirty, refs);
+      state.omniQueued += refs.length;
     } catch (error) {
       fail(state, log, 'reconcile omni enqueue failed; cursor not advanced', error);
       return cursor;
