@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { Pool } from 'pg';
 import { pino } from 'pino';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -1234,6 +1235,83 @@ describe('rollup graph reader: yieldVault -> verseId cache', () => {
     await writeAprPage(CHAIN_A, dupVaults, true);
 
     expect(calls).toEqual([[VAULT_1]]);
+  });
+
+  it('merges concurrent cold-start lookups on the same chain into one cache map', async () => {
+    const { graphA, config } = await startReaderPair();
+    graphA.vaultedVerses.push(vaulted(CHAIN_A, 41n, VAULT_1), vaulted(CHAIN_A, 42n, VAULT_2));
+    const reader = createRollupGraphReader(config);
+
+    const [first, second] = await Promise.all([
+      reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1]),
+      reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_2]),
+    ]);
+    expect(first.get(VAULT_1)).toBe(41n);
+    expect(second.get(VAULT_2)).toBe(42n);
+    expect(mapRequests(graphA)).toHaveLength(2);
+
+    graphA.requests.length = 0;
+    const combined = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_1, VAULT_2]);
+    expect(combined.get(VAULT_1)).toBe(41n);
+    expect(combined.get(VAULT_2)).toBe(42n);
+    expect(mapRequests(graphA)).toHaveLength(0);
+  });
+
+  it('ignores null yieldVault rows and unrequested vaults from the response', async () => {
+    const requests: string[][] = [];
+    let respondWith = (requested: string[]) => [
+      { verseId: '51', yieldVault: null as string | null },
+      { verseId: '52', yieldVault: VAULT_2 as string | null },
+      ...(requested.includes(VAULT_1)
+        ? [{ verseId: '53', yieldVault: VAULT_1 as string | null }]
+        : []),
+    ];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          variables: { vaults: string[] };
+        };
+        requests.push(body.variables.vaults);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ data: { verses: respondWith(body.variables.vaults) } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('fake graph server did not return an ephemeral port');
+    }
+    openServers.push({
+      close: () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((error) => (error === undefined ? resolve() : reject(error))),
+        ),
+    });
+    const url = `http://127.0.0.1:${address.port}/graphql`;
+    const config = loadConfig({
+      DATABASE_URL: 'postgres:///unused',
+      RECOMPUTE_TOKEN: 'test-token',
+      SUBGRAPH_URL_421614: url,
+      SUBGRAPH_URL_84532: url,
+      SUBGRAPH_URL_11155111: url,
+    });
+    const reader = createRollupGraphReader(config);
+
+    const first = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_3]);
+    expect(first.size).toBe(0);
+    expect(requests).toEqual([[VAULT_3]]);
+
+    respondWith = () => [{ verseId: '52', yieldVault: VAULT_2 }];
+    const unrequestedLater = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_2]);
+    expect(unrequestedLater.get(VAULT_2)).toBe(52n);
+    expect(requests).toEqual([[VAULT_3], [VAULT_2]]);
+
+    respondWith = () => [{ verseId: '51', yieldVault: VAULT_3 }];
+    const nullLater = await reader.fetchVerseIdsByVault(CHAIN_A, [VAULT_3]);
+    expect(nullLater.get(VAULT_3)).toBe(51n);
+    expect(requests).toEqual([[VAULT_3], [VAULT_2], [VAULT_3]]);
   });
 });
 

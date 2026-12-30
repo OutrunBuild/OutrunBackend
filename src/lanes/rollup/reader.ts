@@ -62,6 +62,9 @@ const VERSE_IDS_BY_VAULT_QUERY = `query RollupVerseIdsByVault($vaults: [Bytes!]!
   }
 }`;
 
+/** Per-chain FIFO cap for cached immutable yieldVault -> verseId entries. */
+const MAX_VAULT_VERSE_CACHE_ENTRIES = 100_000;
+
 function toVault(row: VaultPayload): RollupVault {
   return {
     id: row.id,
@@ -169,18 +172,26 @@ export function createRollupGraphReader(config: Config): RollupGraphReader {
         },
         signal,
       );
+      const missingSet = new Set(missing);
       const fetched: Array<[string, bigint]> = [];
       for (const row of data.verses ?? []) {
         if (row.yieldVault === null) continue;
-        fetched.push([row.yieldVault.toLowerCase(), BigInt(row.verseId)]);
+        const vaultKey = row.yieldVault.toLowerCase();
+        if (!missingSet.has(vaultKey)) continue;
+        fetched.push([vaultKey, BigInt(row.verseId)]);
       }
       if (fetched.length > 0) {
-        let chainCache = cached;
+        // Re-read after await so concurrent cold-start calls share one per-chain map.
+        let chainCache = verseIdsByChain.get(chainId);
         if (chainCache === undefined) {
           chainCache = new Map<string, bigint>();
           verseIdsByChain.set(chainId, chainCache);
         }
         for (const [vaultKey, verseId] of fetched) {
+          if (!chainCache.has(vaultKey) && chainCache.size >= MAX_VAULT_VERSE_CACHE_ENTRIES) {
+            const oldest = chainCache.keys().next().value;
+            if (oldest !== undefined) chainCache.delete(oldest);
+          }
           chainCache.set(vaultKey, verseId);
           out.set(vaultKey, verseId);
         }
