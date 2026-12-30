@@ -25,7 +25,6 @@ export async function recordPass(
   try {
     await recordTreasurySummary(deps.pool, {
       ...result,
-      skipped: result.skipped === true,
       previousRoundAt,
       priceSnapshotAgeSeconds,
     });

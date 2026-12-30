@@ -8,7 +8,6 @@ import type { Pacer } from '../../pacing.ts';
 
 /** One main pool as the lane needs it: token sides + last swap price. */
 export type PricePool = {
-  verseId: bigint;
   currency0: string;
   currency1: string;
   /** Null until the pool reports a price (initialized from startPriceX96). */

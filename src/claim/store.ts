@@ -199,7 +199,6 @@ function mapAllocation(row: Record<string, unknown>): AllocationRecord {
 function mapSolanaAllocation(row: Record<string, unknown>): SolanaAllocationRecord {
   return {
     environment: String(row.environment),
-    poolId: BigInt(String(row.pool_id)),
     solanaAddress: String(row.solana_address),
     solanaPubkey: row.solana_pubkey as Uint8Array,
     solanaPubkeyHex: toBytesHex(row.solana_pubkey),
@@ -207,8 +206,6 @@ function mapSolanaAllocation(row: Record<string, unknown>): SolanaAllocationReco
     amountWei: BigInt(String(row.amount_wei)),
     tier: String(row.tier),
     protocols: (row.protocols as string[] | null) ?? [],
-    claimChain: 'ethereum',
-    requiresEvmBinding: true,
   };
 }
 

@@ -10,15 +10,8 @@ import type { SortKeyColumn, VerseSortKeyColumn } from './snapshot.ts';
 export type HealthDeps = {
   pool: Pool;
   config: Pick<Config, 'chains'>;
-  /** Relative watermark lag window, seconds. */
-  lagSeconds?: number;
-  /** Heartbeat age at which the worker is considered dead, seconds. */
-  heartbeatStaleSeconds?: number;
-  /** Null-ratio alarm line, 0..1. */
-  nullRatioThreshold?: number;
   /** Skip the full-table null-ratio scans; liveness/alerting only. Default true. */
   includeDataQuality?: boolean;
-  now?: () => Date;
 };
 
 export type IndexerState = {

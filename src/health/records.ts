@@ -60,14 +60,8 @@ type TreasurySummaryInput = Pick<TreasuryRefreshResult, 'unpricedAssets'> &
   Partial<
     Pick<
       TreasuryRefreshResult,
-      | 'candidates'
-      | 'written'
-      | 'skippedStable'
-      | 'skippedUnchangedPrices'
-      | 'durationMs'
       | 'intervalMs'
       | 'lastDurationMs'
-      | 'skipped'
       | 'targetCycleSeconds'
       | 'budgetPerSecond'
       | 'measuredCycleSeconds'
@@ -89,14 +83,6 @@ export async function recordTreasurySummary(
     note: JSON.stringify({
       unpricedAssets: result.unpricedAssets,
       ...(result.priceHash === undefined ? {} : { priceHash: result.priceHash }),
-      ...(result.skipped === undefined ? {} : { skipped: result.skipped }),
-      ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
-      ...(result.written === undefined ? {} : { written: result.written }),
-      ...(result.skippedStable === undefined ? {} : { skippedStable: result.skippedStable }),
-      ...(result.skippedUnchangedPrices === undefined
-        ? {}
-        : { skippedUnchangedPrices: result.skippedUnchangedPrices }),
-      ...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
       ...(result.intervalMs === undefined ? {} : { intervalMs: result.intervalMs }),
       ...(result.lastDurationMs === undefined ? {} : { lastDurationMs: result.lastDurationMs }),
       ...(result.targetCycleSeconds === undefined

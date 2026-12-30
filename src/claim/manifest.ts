@@ -38,13 +38,10 @@ export interface SolanaAllocationRow {
   solanaAddress: string;
   solanaPubkey: Uint8Array;
   solanaPubkeyHex: Hex;
-  poolId: bigint;
   amountUsd: string;
   amountWei: bigint;
   tier: string;
   protocols: string[];
-  claimChain: string;
-  requiresEvmBinding: boolean;
 }
 
 export interface ValidatedSnapshot {
@@ -56,8 +53,6 @@ export interface ValidatedSnapshot {
   snapshotUtc: string;
   campaignId: bigint;
   solanaPoolId: bigint;
-  tokenSymbol: string;
-  decimals: number;
   merkleRoot: Hex;
   evmLeafCount: number;
   evmTotalWei: bigint;
@@ -428,13 +423,10 @@ export function loadValidatedSnapshot(
       solanaAddress,
       solanaPubkey: decoded.bytes,
       solanaPubkeyHex: decoded.hex,
-      poolId: solanaPoolId,
       amountUsd,
       amountWei,
       tier,
       protocols: protocolsRaw as string[],
-      claimChain: 'ethereum',
-      requiresEvmBinding: true,
     });
   }
   if (solanaAllocations.length !== solanaCount) {
@@ -476,8 +468,6 @@ export function loadValidatedSnapshot(
     snapshotUtc,
     campaignId,
     solanaPoolId,
-    tokenSymbol,
-    decimals: Number(decimals),
     merkleRoot,
     evmLeafCount,
     evmTotalWei: evmTotal,

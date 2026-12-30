@@ -49,7 +49,6 @@ export function createPriceGraphReader(config: Config): PriceGraphReader {
         );
         for (const pool of data?.pools ?? []) {
           out.set(pool.verseId, {
-            verseId: BigInt(pool.verseId),
             currency0: pool.currency0,
             currency1: pool.currency1,
             sqrtPriceX96: pool.lastSqrtPriceX96 === null ? null : BigInt(pool.lastSqrtPriceX96),

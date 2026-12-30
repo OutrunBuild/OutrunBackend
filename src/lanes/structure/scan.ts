@@ -96,7 +96,6 @@ export async function scanChain(
       ? 0n
       : watermark.lastActivityTs - STRUCTURE_LOOKBACK_SECONDS;
 
-  const batchSize = ctx.deps.batchSize ?? STRUCTURE_BATCH_ROWS;
   let scanned = 0;
   let written = 0;
   const walk = ctx.deps.reader.fetchChangedVerses(chainId, since, '', undefined, ctx.deps.signal);
@@ -108,7 +107,7 @@ export async function scanChain(
     // the safe watermark target.
     const sorted = [...page.verses].sort(byVerseId);
     const failures: VerseOutcome[] = [];
-    for (const chunk of chunked(sorted, batchSize)) {
+    for (const chunk of chunked(sorted, STRUCTURE_BATCH_ROWS)) {
       // A page must be whole before its watermark moves: cut short here, the
       // next round replays the page (writes are idempotent).
       ctx.deps.signal?.throwIfAborted();

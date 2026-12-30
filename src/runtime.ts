@@ -4,8 +4,7 @@
 // builds the viem ports the lanes need, and wires the real Graph readers. The
 // treasury price snapshot is a cached Chainlink read (src/prices/usd-snapshot.ts):
 // the 20-minute treasury pass only consumes the cache, so it still issues no
-// RPC. `prices` stays injectable for tests; production defaults to the family
-// snapshot mapped onto every chain.
+// RPC.
 import { readFileSync } from 'node:fs';
 
 import type { Pool } from 'pg';
@@ -92,10 +91,6 @@ export type Runtime = {
 };
 
 type RuntimeOptions = {
-  /** Override the ETH/BNB feed snapshot (×1e8), supplied by the host. */
-  prices?: () => TreasuryPriceSnapshot;
-  /** Override the Chainlink reader (tests inject a fake transport). */
-  usdSnapshot?: UsdSnapshotReader;
   logger?: Logger;
 };
 
@@ -300,9 +295,9 @@ export function createGraphGovernorReader(
 }
 
 /**
- * Build the process runtime. `prices` stays injectable so tests never touch the
- * network; production wires the cached Chainlink reader from the deployment
- * manifest. Every collaborator is the real one.
+ * Build the process runtime. Every collaborator is the real one: the cached
+ * Chainlink reader from the deployment manifest, the viem ports, and the Graph
+ * readers.
  */
 export function createRuntime(env: Env = process.env, options: RuntimeOptions = {}): Runtime {
   const log = options.logger ?? defaultLogger;
@@ -333,25 +328,22 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
   const nativeChain = laneChains.find((chain) => chain.chainId === NATIVE_FAMILY_CHAIN_ID);
   const nativeUsdFeed =
     nativeFeed !== undefined && nativeFeed !== null && isAddress(nativeFeed) ? nativeFeed : null;
-  const usdSnapshot =
-    options.usdSnapshot ??
-    createUsdSnapshotReader({
-      client:
-        nativeChain === undefined || nativeUsdFeed === null
-          ? null
-          : createOutrunClient(nativeChain.chainId, nativeChain.rpcUrls, {
-              name: 'ethereum-sepolia',
-              multicall3: false,
-            }),
-      nativeUsdFeed,
-      ttlMs: config.priceSnapshotTtlMs,
-      logger: log,
-    });
+  const usdSnapshot = createUsdSnapshotReader({
+    client:
+      nativeChain === undefined || nativeUsdFeed === null
+        ? null
+        : createOutrunClient(nativeChain.chainId, nativeChain.rpcUrls, {
+            name: 'ethereum-sepolia',
+            multicall3: false,
+          }),
+    nativeUsdFeed,
+    ttlMs: config.priceSnapshotTtlMs,
+    logger: log,
+  });
 
   log.info(
     {
       chains: laneChains.map((chain) => chain.chainId),
-      pricesInjected: options.prices !== undefined,
       nativeUsdFeed,
     },
     'runtime assembled',
@@ -375,8 +367,7 @@ export function createRuntime(env: Env = process.env, options: RuntimeOptions = 
     treasury: {
       balances: createViemTreasuryBalanceReader({ chains: rpcChains }),
       governors: createGraphGovernorReader(config),
-      prices:
-        options.prices ?? (() => toTreasuryPriceSnapshot(usdSnapshot.current(), config.chains)),
+      prices: () => toTreasuryPriceSnapshot(usdSnapshot.current(), config.chains),
       events: graphReader,
     },
   };

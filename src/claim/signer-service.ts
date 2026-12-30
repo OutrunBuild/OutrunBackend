@@ -209,9 +209,7 @@ interface SignerServiceDeps {
 export interface SignerServiceServer {
   start(port?: number, host?: string): Promise<number>;
   close(): Promise<void>;
-  forceClose(): void;
   address(): { address: string; port: number } | null;
-  handler(req: IncomingMessage, res: ServerResponse): Promise<void>;
 }
 
 function tokenMatches(header: string | string[] | undefined, expected: string): boolean {
@@ -819,14 +817,10 @@ export function createSignerServiceServer(deps: SignerServiceDeps): SignerServic
         });
       });
     },
-    forceClose() {
-      server.closeAllConnections();
-    },
     address() {
       const address = server.address();
       if (address === null || typeof address === 'string') return null;
       return { address: address.address, port: address.port };
     },
-    handler: handle,
   };
 }

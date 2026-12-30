@@ -58,8 +58,6 @@ export type StructureLaneDeps = {
   logger?: Logger;
   /** Rows per second cap; defaults to config.writeRate. */
   writeRate?: number;
-  /** Override the 500-row processing batch (tests). */
-  batchSize?: number;
   /**
    * Wall-clock budget for draining dirty(structure) this round (the worker
    * passes half the lane period). Absent or 0 keeps the single-batch

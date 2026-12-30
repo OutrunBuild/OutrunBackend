@@ -62,11 +62,7 @@ export type VerseSortKeyColumn = (typeof VERSE_SORT_KEY_COLUMNS)[number];
  * numbers here — only their null-ness is.
  */
 export async function health(deps: HealthDeps): Promise<HealthReport> {
-  const lagSeconds = deps.lagSeconds ?? DEFAULT_LAG_SECONDS;
-  const staleSeconds = deps.heartbeatStaleSeconds ?? DEFAULT_HEARTBEAT_STALE_SECONDS;
-  const nullThreshold = deps.nullRatioThreshold ?? NULL_RATIO_THRESHOLD;
-  const now = deps.now ?? (() => new Date());
-  const generatedAt = now();
+  const generatedAt = new Date();
   const includeDataQuality = deps.includeDataQuality ?? true;
 
   const heartbeats = await deps.pool.query<HeartbeatRow>(
@@ -81,7 +77,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     id: WORKER_HEARTBEAT_ID,
     beatAt,
     ageSeconds: beatAge,
-    stale: beatAge === null || beatAge > staleSeconds,
+    stale: beatAge === null || beatAge > DEFAULT_HEARTBEAT_STALE_SECONDS,
   };
 
   const readinessRow = heartbeats.rows.find((row) => row.id === INDEXER_READINESS_ID);
@@ -208,7 +204,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     // by more than the window has not ingested the same activity. An idle chain
     // (no new verses for a long time) can look lagging this way — the signal is
     // deliberately conservative; watermarkAgeSeconds carries the raw age.
-    const lagging = maxTs > 0n && maxTs - ts > BigInt(lagSeconds);
+    const lagging = maxTs > 0n && maxTs - ts > BigInt(DEFAULT_LAG_SECONDS);
     if (lagging) laggingChains.push(chainId);
     return {
       chainId,
@@ -240,7 +236,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
       for (const column of SORT_KEY_COLUMNS) {
         const nulls = Number(row[`null_${column}`] ?? 0);
         const nullRatio = nulls / rows;
-        if (nulls > 0 && nullRatio > nullThreshold) {
+        if (nulls > 0 && nullRatio > NULL_RATIO_THRESHOLD) {
           sortKeyNullRatios.push({ chainId: Number(row.chain_id), column, rows, nulls, nullRatio });
         }
       }
@@ -257,7 +253,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
       for (const column of VERSE_SORT_KEY_COLUMNS) {
         const nulls = Number(verseRatioRows.rows[0]?.[`null_${column}`] ?? 0);
         const nullRatio = nulls / verseRows;
-        if (nulls > 0 && nullRatio > nullThreshold) {
+        if (nulls > 0 && nullRatio > NULL_RATIO_THRESHOLD) {
           verseSortKeyNullRatios.push({ column, rows: verseRows, nulls, nullRatio });
         }
       }
