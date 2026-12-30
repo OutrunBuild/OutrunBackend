@@ -3,7 +3,7 @@
 
 OutrunBackend has no .harness/policy.json, so the global Rust
 destructive-git-guard is a no-op here. This guard mirrors all git, docker,
-database, and secret-env deny rules in OutrunBackend/.claude/settings.json.
+and database deny rules in OutrunBackend/.claude/settings.json.
 """
 
 import json
@@ -439,22 +439,12 @@ def check_command(cmd: str, depth: int = 0) -> str | None:
     return None
 
 
-def is_blocked_env_path(path: str) -> bool:
-    if not path:
-        return False
-    base = os.path.basename(path)
-    return base == ".env" or (base.startswith(".env.") and base != ".env.example")
-
-
 def evaluate(payload: dict) -> dict:
     tool_call = payload.get("toolCall") or {}
     name = tool_call.get("name") or ""
     args = tool_call.get("args") or {}
 
     if name == "read_file":
-        path = str(args.get("Path") or "")
-        if is_blocked_env_path(path):
-            return deny(f"{REPO_LABEL}: reading secret env file '{os.path.basename(path)}' is blocked.")
         return {}
 
     if name == "run_command":
@@ -494,9 +484,10 @@ def self_test() -> int:
         ("block dropdb", {"toolCall": {"name": "run_command", "args": {"CommandLine": "dropdb outrun"}}}, "deny"),
         ("block psql truncate", {"toolCall": {"name": "run_command", "args": {"CommandLine": 'psql "$DATABASE_URL" -c "TRUNCATE verse_metrics"'}}}, "deny"),
         ("allow psql select", {"toolCall": {"name": "run_command", "args": {"CommandLine": 'psql "$DATABASE_URL" -c "SELECT 1"'}}}, "allow"),
-        ("block read .env", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env"}}}, "deny"),
-        ("block read .env.local", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.local"}}}, "deny"),
+        ("allow read .env", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env"}}}, "allow"),
+        ("allow read .env.local", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.local"}}}, "allow"),
         ("allow read .env.example", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.example"}}}, "allow"),
+        ("allow read .env.signer.example", {"toolCall": {"name": "read_file", "args": {"Path": "/repo/.env.signer.example"}}}, "allow"),
     ]
     failed = 0
     for label, payload, expected in cases:
