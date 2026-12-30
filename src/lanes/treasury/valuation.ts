@@ -199,26 +199,26 @@ export function treasuryBudgetPerSecond(rows: number, targetCycleSeconds: number
  */
 const VALUATION_WINDOW_CTES = `
   WITH page AS (
-    SELECT verse_id, treasury_assets, treasury_as_of
+    SELECT verse_id, treasury_assets, treasury_as_of, landed_chain_ids
     FROM verse_totals
     WHERE verse_id >= $3::numeric
     ORDER BY verse_id
     LIMIT ($4::bigint + 1)
   ),
   window_page AS (
-    SELECT verse_id, treasury_assets, treasury_as_of FROM page ORDER BY verse_id LIMIT $4::bigint
+    SELECT verse_id, treasury_assets, treasury_as_of, landed_chain_ids
+    FROM page ORDER BY verse_id LIMIT $4::bigint
   ),
   candidate_verses AS (
-    SELECT w.verse_id, w.treasury_assets, w.treasury_as_of
+    SELECT w.verse_id, w.treasury_assets, w.treasury_as_of, w.landed_chain_ids
     FROM window_page w
     WHERE w.treasury_assets <> '{}'::jsonb
       AND EXISTS (SELECT 1 FROM verse_metrics m WHERE m.verse_id = w.verse_id)
   ),
   verse_rows AS (
-    SELECT DISTINCT ON (m.verse_id) m.verse_id, m.chain_id, t.landed_chain_ids
+    SELECT DISTINCT ON (m.verse_id) m.verse_id, m.chain_id, c.landed_chain_ids
     FROM verse_metrics m
     JOIN candidate_verses c ON c.verse_id = m.verse_id
-    JOIN verse_totals t ON t.verse_id = m.verse_id
     ORDER BY m.verse_id, m.chain_id
   ),
   whitelist AS (
@@ -245,23 +245,27 @@ const VALUATION_WINDOW_CTES = `
     FROM verse_chains vc
     JOIN whitelist w ON w.chain_id = vc.chain_id
   ),
+  resolved_prices AS (
+    SELECT vc.verse_id,
+           w.symbol,
+           (ARRAY_AGG(p.eth ORDER BY vc.chain_id) FILTER (WHERE p.eth > 0))[1] AS eth_price8,
+           (ARRAY_AGG(p.bnb ORDER BY vc.chain_id) FILTER (WHERE p.bnb > 0))[1] AS bnb_price8
+    FROM verse_chains vc
+    JOIN whitelist w ON w.chain_id = vc.chain_id
+    JOIN prices p ON p.chain_id = vc.chain_id
+    GROUP BY vc.verse_id, w.symbol
+  ),
   symbol_prices AS (
     SELECT va.verse_id, va.symbol, va.decimals,
            CASE
              WHEN va.family IN ('uusd', 'stable') THEN 100000000::numeric
              WHEN va.decimals IS NULL THEN NULL
-             ELSE (
-               SELECT CASE WHEN va.family = 'native' THEN p.eth ELSE p.bnb END
-               FROM verse_chains vc
-               JOIN whitelist w2 ON w2.chain_id = vc.chain_id AND w2.symbol = va.symbol
-               JOIN prices p ON p.chain_id = vc.chain_id
-               WHERE vc.verse_id = va.verse_id
-                 AND COALESCE(CASE WHEN va.family = 'native' THEN p.eth ELSE p.bnb END, 0) > 0
-               ORDER BY vc.chain_id
-               LIMIT 1
-             )
+             WHEN va.family = 'native' THEN rp.eth_price8
+             ELSE rp.bnb_price8
            END AS price8
     FROM verse_assets va
+    LEFT JOIN resolved_prices rp
+      ON rp.verse_id = va.verse_id AND rp.symbol = va.symbol
   ),
   -- A stored symbol absent from every landed chain's whitelist is not counted;
   -- it remains in treasury_assets for audit. Only a whitelisted asset without
