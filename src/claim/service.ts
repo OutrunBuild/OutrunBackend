@@ -693,6 +693,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   let startupCacheAt = 0;
   let startupInFlight: Promise<StartupIssue[]> | null = null;
   let configCache: { at: number; value: ClaimConfigResponse } | null = null;
+  let configInFlight: Promise<ClaimConfigResponse> | null = null;
+  let configCacheGeneration = 0;
   const environment = config.environment;
   const chainById = new Map<number, ClaimChainConfig>(
     config.chains.map((chain) => [chain.chainId, chain]),
@@ -1005,6 +1007,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   const invalidateStartupCache = (): void => {
     startupCacheValid = false;
     configCache = null;
+    configCacheGeneration += 1;
+    configInFlight = null;
   };
 
   const assertSigningReady = async (): Promise<{
@@ -1162,97 +1166,107 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       return result;
     },
     validateStartup,
-    async getConfig(): Promise<ClaimConfigResponse> {
+    getConfig(): Promise<ClaimConfigResponse> {
       if (
         startupCacheMs > 0 &&
         configCache !== null &&
         Date.now() - configCache.at < startupCacheMs
       ) {
-        return configCache.value;
+        return Promise.resolve(configCache.value);
       }
-      const pausedByChain = new Map<number, Promise<boolean>>();
-      const pausedFor = (chain: ClaimChainConfig): Promise<boolean> => {
-        let promise = pausedByChain.get(chain.chainId);
-        if (promise === undefined) {
-          promise = Promise.resolve().then(() => {
-            const reader = requireReader(chain.chainId);
-            return reader.readDistributorPaused();
-          });
-          promise.catch(() => {});
-          pausedByChain.set(chain.chainId, promise);
-        }
-        return promise;
-      };
-      const solanaDisplayed =
-        voucherChain !== undefined &&
-        voucherChain.enabled &&
-        voucherChain.voucherPool !== undefined;
-      const [chainEntries, voucherStatus] = await Promise.all([
-        Promise.all(
-          enabledChains.map(async (chain) => {
-            const status = await withTimeout(
-              chainStatusForConfig(chain, pausedFor(chain)),
-              configStatusTimeoutMs,
-              () => 'unavailable' as const,
-            );
-            return { chain, status };
-          }),
-        ),
-        solanaDisplayed
-          ? withTimeout(
-              voucherStatusForConfig(pausedFor(voucherChain!)),
-              configStatusTimeoutMs,
-              () => 'unavailable' as const,
-            )
-          : Promise.resolve('unavailable' as const),
-      ]);
-      const enabledStatuses: ClaimChainStatus[] = chainEntries.map((entry) => entry.status);
-      const chainItems: ClaimConfigResponse['claimChains'] = chainEntries.map(
-        ({ chain, status }) => ({
-          key: chain.key,
-          chainId: chain.chainId,
-          displayName: chain.displayName,
-          enabled: true,
-          status,
-          distributor: chain.distributor,
-          credit: chain.credit,
-          startTime: chain.startTime,
-          endTime: chain.endTime,
-          capWei: chain.capWei.toString(),
-        }),
-      );
-      const solana: ClaimConfigResponse['solana'] = solanaDisplayed
-        ? {
-            enabled: true,
-            wallet: 'phantom',
-            status: voucherStatus,
-            claimChainId: voucherChain!.voucherPool!.claimChainId,
-            poolId: voucherChain!.voucherPool!.poolId.toString(),
-            capWei: voucherChain!.voucherPool!.capWei.toString(),
+      if (configInFlight !== null) return configInFlight;
+      const generation = configCacheGeneration;
+      const run = (async (): Promise<ClaimConfigResponse> => {
+        const pausedByChain = new Map<number, Promise<boolean>>();
+        const pausedFor = (chain: ClaimChainConfig): Promise<boolean> => {
+          let promise = pausedByChain.get(chain.chainId);
+          if (promise === undefined) {
+            promise = Promise.resolve().then(() => {
+              const reader = requireReader(chain.chainId);
+              return reader.readDistributorPaused();
+            });
+            promise.catch(() => {});
+            pausedByChain.set(chain.chainId, promise);
           }
-        : {
-            enabled: false,
-            wallet: 'phantom',
-            status: 'unavailable',
-            claimChainId: null,
-            poolId: config.poolId.toString(),
-            capWei: '0',
-          };
-      const response: ClaimConfigResponse = {
-        environment,
-        appDomain: config.appDomain,
-        tokenSymbol: TOKEN_SYMBOL,
-        decimals: TOKEN_DECIMALS,
-        campaignId: config.campaignId.toString(),
-        campaignStatus: campaignStatus(enabledStatuses),
-        poolId: config.poolId.toString(),
-        claimChains: chainItems,
-        solana,
+          return promise;
+        };
+        const solanaDisplayed =
+          voucherChain !== undefined &&
+          voucherChain.enabled &&
+          voucherChain.voucherPool !== undefined;
+        const [chainEntries, voucherStatus] = await Promise.all([
+          Promise.all(
+            enabledChains.map(async (chain) => {
+              const status = await withTimeout(
+                chainStatusForConfig(chain, pausedFor(chain)),
+                configStatusTimeoutMs,
+                () => 'unavailable' as const,
+              );
+              return { chain, status };
+            }),
+          ),
+          solanaDisplayed
+            ? withTimeout(
+                voucherStatusForConfig(pausedFor(voucherChain!)),
+                configStatusTimeoutMs,
+                () => 'unavailable' as const,
+              )
+            : Promise.resolve('unavailable' as const),
+        ]);
+        const enabledStatuses: ClaimChainStatus[] = chainEntries.map((entry) => entry.status);
+        const chainItems: ClaimConfigResponse['claimChains'] = chainEntries.map(
+          ({ chain, status }) => ({
+            key: chain.key,
+            chainId: chain.chainId,
+            displayName: chain.displayName,
+            enabled: true,
+            status,
+            distributor: chain.distributor,
+            credit: chain.credit,
+            startTime: chain.startTime,
+            endTime: chain.endTime,
+            capWei: chain.capWei.toString(),
+          }),
+        );
+        const solana: ClaimConfigResponse['solana'] = solanaDisplayed
+          ? {
+              enabled: true,
+              wallet: 'phantom',
+              status: voucherStatus,
+              claimChainId: voucherChain!.voucherPool!.claimChainId,
+              poolId: voucherChain!.voucherPool!.poolId.toString(),
+              capWei: voucherChain!.voucherPool!.capWei.toString(),
+            }
+          : {
+              enabled: false,
+              wallet: 'phantom',
+              status: 'unavailable',
+              claimChainId: null,
+              poolId: config.poolId.toString(),
+              capWei: '0',
+            };
+        const response: ClaimConfigResponse = {
+          environment,
+          appDomain: config.appDomain,
+          tokenSymbol: TOKEN_SYMBOL,
+          decimals: TOKEN_DECIMALS,
+          campaignId: config.campaignId.toString(),
+          campaignStatus: campaignStatus(enabledStatuses),
+          poolId: config.poolId.toString(),
+          claimChains: chainItems,
+          solana,
+        };
+        if (startupCacheMs > 0 && generation === configCacheGeneration) {
+          configCache = { at: Date.now(), value: response };
+        }
+        return response;
+      })();
+      configInFlight = run;
+      const clear = (): void => {
+        if (configInFlight === run) configInFlight = null;
       };
-      if (startupCacheMs > 0) {
-        configCache = { at: Date.now(), value: response };
-      }
-      return response;
+      run.then(clear, clear);
+      return run;
     },
     async getAccount(addressInput) {
       if (!isValidEvmAddress(addressInput)) {
