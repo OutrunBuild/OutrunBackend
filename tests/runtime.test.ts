@@ -5,7 +5,7 @@
 import { createServer, type Server } from 'node:http';
 
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { isAddress } from 'viem';
 
 import {
@@ -92,6 +92,16 @@ describe('runtime governor reader', () => {
 
   afterAll(async () => {
     await graph.close();
+  });
+
+  beforeEach(() => {
+    // Reset the shared fake before every test so a failed assertion cannot
+    // leak scripted responses, hang flags, or captures into the next test.
+    graph.captured.length = 0;
+    graph.respond = { data: {} };
+    graph.responses = [];
+    graph.hang = false;
+    graph.hangBody = false;
   });
 
   it('reads the governor by the entity primary key id', async () => {
@@ -232,7 +242,6 @@ describe('runtime governor reader', () => {
     expect(resolved.get('2000')).toBe(GOVERNOR.toLowerCase());
     expect(resolved.get('3000')).toBeNull();
     expect(resolved.get('4000')).toBeNull();
-    graph.responses.length = 0;
   });
 
   it('treats a zero address as "no governor yet" and a Graph error as a failure', async () => {
@@ -260,8 +269,6 @@ describe('runtime governor reader', () => {
     );
     // The deadline, not the runner's 5 s test timeout, must bound the wait.
     expect(Date.now() - startedAt).toBeLessThan(1_000);
-
-    graph.hang = false;
   });
 
   it('reports a body-phase timeout as a timeout, not as non-JSON', async () => {
@@ -274,8 +281,6 @@ describe('runtime governor reader', () => {
     await expect(reader.resolveGovernor(CHAIN_A, 1n)).rejects.toThrow(
       /governor read for chain \d+ timed out after 50ms \(HTTP 200\)/,
     );
-
-    graph.hangBody = false;
   });
 });
 

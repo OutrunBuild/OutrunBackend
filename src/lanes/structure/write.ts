@@ -268,13 +268,17 @@ function prepareVerseWrite(
   for (const chain of landedChains) {
     if (chain === chainId) continue;
     const sibling = siblingByChain.get(chain);
-    if (sibling === undefined || sibling.local_holders === null) continue;
+    if (sibling === undefined) continue;
+    // A stored sibling row contributes to size_uasset (and possibly supply)
+    // even when its holder count is NULL, so it participates in the as-of
+    // watermark too.
     contributed.push(chain);
+    if (sibling.local_holders === null) continue;
     omniHolders += sibling.local_holders;
   }
-  // omni_as_of = min watermark across the chains that actually contributed;
-  // a contributed chain with no watermark yet makes the as-of unknown rather
-  // than silently newer.
+  // omni_as_of = min watermark across the landed chains with a stored row
+  // whose value entered the published numbers; a contributed chain with no
+  // watermark yet makes the as-of unknown rather than silently newer.
   let asOf: bigint | null = null;
   for (const chain of contributed) {
     const ts = ctx.syncTs.get(chain);

@@ -90,6 +90,16 @@ describe('progressOf', () => {
     );
   });
 
+  it('keeps negative real funds as a legal negative decimal and saturates symmetrically', () => {
+    // credit > leverage makes real funds negative: (0 + 1 - 2) / 3 × 100.
+    const negative: FundraisingLegs = { normal: 0n, leverage: 1n, leverageDebt: 0n, preorder: 0n };
+    expect(progressOf(negative, 3n, 2n)).toBe('-33.333333');
+    // A negative magnitude past numeric(18,6) clamps to the symmetric bound.
+    expect(progressOf({ ...negative, leverage: 0n }, 1n, 10_000_000_000n)).toBe(
+      '-999999999999.999999',
+    );
+  });
+
   it('returns null when threshold is 0, negative, or missing', () => {
     expect(progressOf(legs, 0n, 0n)).toBeNull();
     expect(progressOf(legs, -1n, 0n)).toBeNull();

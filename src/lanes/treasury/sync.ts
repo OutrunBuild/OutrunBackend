@@ -195,7 +195,8 @@ export async function syncBalances(
   let treasuryChainId: number | null = null;
   let governor: Address | null = null;
   for (const chainId of candidates) {
-    const resolved = await deps.governors.resolveGovernor(chainId, verseId);
+    deps.signal?.throwIfAborted();
+    const resolved = await deps.governors.resolveGovernor(chainId, verseId, deps.signal);
     if (resolved !== null) {
       treasuryChainId = chainId;
       governor = resolved;
@@ -253,7 +254,8 @@ export async function syncBalancesBatch(
   }
   const governed = new Map<number, Map<string, Address | null>>();
   for (const chainId of [...neededChains].sort((a, b) => a - b)) {
-    const batch = await deps.governors.resolveGovernors(chainId, unique);
+    deps.signal?.throwIfAborted();
+    const batch = await deps.governors.resolveGovernors(chainId, unique, deps.signal);
     if (batch.failed > 0) {
       throw new Error(
         `treasury governor batch on chain ${chainId} failed (${batch.failed} page/row failure(s))${
@@ -263,6 +265,7 @@ export async function syncBalancesBatch(
     }
     governed.set(chainId, batch.resolved);
   }
+  deps.signal?.throwIfAborted();
 
   const out = new Map<string, TreasurySyncResult>();
   type PendingGovernorRead = {

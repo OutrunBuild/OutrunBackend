@@ -327,7 +327,10 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
         transactionHash: string;
         logIndex: string;
       }>;
-      const logs = Array.isArray(rawLogs) ? rawLogs : [];
+      if (!Array.isArray(rawLogs)) {
+        throw new Error(`eth_getLogs on chain ${options.chainId} returned a non-array result`);
+      }
+      const logs = rawLogs;
       return logs.map((log) => ({
         address: toAddress(log.address),
         topics: log.topics.map((topic) => topic.toLowerCase() as Hex),

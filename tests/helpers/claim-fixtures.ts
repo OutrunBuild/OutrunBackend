@@ -14,13 +14,6 @@ import type { Pool } from 'pg';
 import { generatePrivateKey, mnemonicToAccount } from 'viem/accounts';
 import { keccak256, stringToHex, type Hex } from 'viem';
 
-import {
-  AIRDROP_ACCOUNT_LOOKUP_TYPES,
-  airdropDomain,
-  buildSolanaLookupMessage,
-  CLAIM_CHAIN_INTENT_TYPES,
-  VOUCHER_AUTHORIZATION_INTENT_TYPES,
-} from '../../src/claim/auth.ts';
 import type { ChainLog } from '../../src/claim/chain.ts';
 import type { EvmAddress } from '../../src/claim/chains.ts';
 import type { ClaimChainConfig, ClaimConfig } from '../../src/claim/config.ts';
@@ -56,6 +49,96 @@ const MERKLE_CLAIMED_TOPIC = keccak256(
 const VOUCHER_CLAIMED_TOPIC = keccak256(
   stringToHex('VoucherClaimed(uint256,bytes32,address,address,address,uint256)'),
 );
+
+// Independent copies of the EIP-712 wire schema the browser signs. The service
+// verifies with its own src/claim/auth.ts constants, so a schema or domain
+// drift on either side fails the signature tests instead of silently tracking
+// the server constant.
+const TEST_AIRDROP_DOMAIN = { name: 'OutrunAirdrop', version: '1' } as const;
+const TEST_CLAIM_CHAIN_INTENT_TYPES = {
+  ClaimChainIntent: [
+    { name: 'appDomain', type: 'string' },
+    { name: 'environment', type: 'string' },
+    { name: 'campaignId', type: 'uint256' },
+    { name: 'account', type: 'address' },
+    { name: 'targetChainId', type: 'uint256' },
+    { name: 'nonce', type: 'bytes32' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+} as const;
+const TEST_VOUCHER_AUTHORIZATION_INTENT_TYPES = {
+  VoucherAuthorizationIntent: [
+    { name: 'appDomain', type: 'string' },
+    { name: 'environment', type: 'string' },
+    { name: 'poolId', type: 'uint256' },
+    { name: 'voucherId', type: 'bytes32' },
+    { name: 'account', type: 'address' },
+    { name: 'targetChainId', type: 'uint256' },
+    { name: 'nonce', type: 'bytes32' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+} as const;
+const TEST_AIRDROP_ACCOUNT_LOOKUP_TYPES = {
+  AirdropAccountLookup: [
+    { name: 'appDomain', type: 'string' },
+    { name: 'environment', type: 'string' },
+    { name: 'account', type: 'address' },
+    { name: 'nonce', type: 'bytes32' },
+    { name: 'deadline', type: 'uint256' },
+  ],
+} as const;
+
+function testAirdropDomain(chainId: number) {
+  return { ...TEST_AIRDROP_DOMAIN, chainId } as const;
+}
+
+// Independent copies of the binding/lookup text wire format the browser signs.
+// The service verifies with its own src/claim/auth.ts builders, so a format
+// drift on either side fails the signature tests instead of silently tracking
+// the server literal.
+export function buildBindingMessage(input: {
+  appDomain: string;
+  environment: string;
+  poolId: bigint;
+  solanaAddress: string;
+  evmAddress: EvmAddress;
+  targetChainId: number;
+  nonce: Hex;
+  deadline: number;
+}): string {
+  return [
+    'OutrunAirdropBinding',
+    'version=1',
+    `appDomain=${input.appDomain}`,
+    `environment=${input.environment}`,
+    `poolId=${input.poolId.toString()}`,
+    `solanaAddress=${input.solanaAddress}`,
+    `evmAddress=${input.evmAddress.toLowerCase()}`,
+    `targetChainId=${input.targetChainId}`,
+    `nonce=${input.nonce.toLowerCase()}`,
+    `deadline=${input.deadline}`,
+  ].join('\n');
+}
+
+export function buildSolanaLookupMessage(input: {
+  appDomain: string;
+  environment: string;
+  poolId: bigint;
+  solanaAddress: string;
+  nonce: Hex;
+  deadline: number;
+}): string {
+  return [
+    'OutrunAirdropLookup',
+    'version=1',
+    `appDomain=${input.appDomain}`,
+    `environment=${input.environment}`,
+    `poolId=${input.poolId.toString()}`,
+    `solanaAddress=${input.solanaAddress}`,
+    `nonce=${input.nonce.toLowerCase()}`,
+    `deadline=${input.deadline}`,
+  ].join('\n');
+}
 
 export const CLAIM_TABLES = [
   'claim_authorization',
@@ -282,8 +365,8 @@ export async function signChainIntent(
   },
 ): Promise<Hex> {
   return await account.signTypedData({
-    domain: airdropDomain(input.targetChainId),
-    types: CLAIM_CHAIN_INTENT_TYPES,
+    domain: testAirdropDomain(input.targetChainId),
+    types: TEST_CLAIM_CHAIN_INTENT_TYPES,
     primaryType: 'ClaimChainIntent',
     message: {
       appDomain: input.appDomain,
@@ -308,8 +391,8 @@ export async function signAccountLookup(
   },
 ): Promise<Hex> {
   return await account.signTypedData({
-    domain: airdropDomain(input.chainId),
-    types: AIRDROP_ACCOUNT_LOOKUP_TYPES,
+    domain: testAirdropDomain(input.chainId),
+    types: TEST_AIRDROP_ACCOUNT_LOOKUP_TYPES,
     primaryType: 'AirdropAccountLookup',
     message: {
       appDomain: input.appDomain,
@@ -371,8 +454,8 @@ export async function signVoucherIntent(
   },
 ): Promise<Hex> {
   return await account.signTypedData({
-    domain: airdropDomain(input.targetChainId),
-    types: VOUCHER_AUTHORIZATION_INTENT_TYPES,
+    domain: testAirdropDomain(input.targetChainId),
+    types: TEST_VOUCHER_AUTHORIZATION_INTENT_TYPES,
     primaryType: 'VoucherAuthorizationIntent',
     message: {
       appDomain: input.appDomain,

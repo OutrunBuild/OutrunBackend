@@ -9,7 +9,6 @@ import type { Hex } from 'viem';
 import { generatePrivateKey } from 'viem/accounts';
 import { describe, expect, it } from 'vitest';
 
-import { buildBindingMessage } from '../../src/claim/auth.ts';
 import { loadClaimConfig } from '../../src/claim/config.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
 import {
@@ -42,6 +41,7 @@ import {
   NOW,
   buildChains,
   buildConfig,
+  buildBindingMessage,
   buildSolanaLookupRequest,
   createHarness,
   fixtureAccount,
@@ -53,6 +53,8 @@ import {
   solanaSigningKey,
   voucherClaimedLog,
 } from '../helpers/claim-fixtures.ts';
+
+const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
 function captureLogger(): Logger & { entries: Array<Record<string, unknown>> } {
   const entries: Array<Record<string, unknown>> = [];
@@ -190,7 +192,7 @@ function generateMtlsMaterial(): {
   };
 }
 
-describe('claim security hardening', () => {
+describe.skipIf(!databaseUrl)('claim security hardening', () => {
   const getPool = useDbSuite(CLAIM_TABLES);
 
   it('releases chain lease on definitive signer rejection and allows immediate chain switch', async () => {

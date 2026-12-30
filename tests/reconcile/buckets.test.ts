@@ -2,9 +2,11 @@ import { Writable } from 'node:stream';
 
 import { pino } from 'pino';
 import { Pool } from 'pg';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CHAIN_A, E18, databaseUrl, dirtyRows, setupWorld } from '../helpers/reconcile-fixtures.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
+
+const FIXED_NOW = new Date('2026-01-01T12:00:00.000Z'); // hour-aligned
 
 describe.skipIf(!databaseUrl)('reconcile lane: hour buckets', () => {
   let pool: Pool;
@@ -21,6 +23,13 @@ describe.skipIf(!databaseUrl)('reconcile lane: hour buckets', () => {
   ]);
   beforeAll(() => {
     pool = getPool();
+  });
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(FIXED_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('repairs a changed hour bucket and queues the verse for price', async () => {

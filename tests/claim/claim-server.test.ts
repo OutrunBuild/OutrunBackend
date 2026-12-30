@@ -55,6 +55,7 @@ interface FakeService {
     getAccount: ReturnType<typeof vi.fn>;
     getAccountVouchers: ReturnType<typeof vi.fn>;
     getSolanaAccount: ReturnType<typeof vi.fn>;
+    lookupSolanaBinding: ReturnType<typeof vi.fn>;
     authorizeMerkle: ReturnType<typeof vi.fn>;
     reportMerkleClaim: ReturnType<typeof vi.fn>;
     bindSolana: ReturnType<typeof vi.fn>;
@@ -79,6 +80,21 @@ function fakeService(
       };
     }),
     getSolanaAccount: vi.fn(async (address: string) => ({ solanaAddress: address })),
+    lookupSolanaBinding: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
+      const record =
+        body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+      const solanaAddress =
+        typeof record.solanaAddress === 'string' ? record.solanaAddress : SOLANA_1;
+      await options?.onVerified?.({ solanaAddress });
+      return {
+        environment: 'testnet',
+        poolId: '1',
+        solanaAddress,
+        bound: false,
+        binding: null,
+        voucher: null,
+      };
+    }),
     authorizeMerkle: vi.fn(async (body: unknown, options?: { onVerified?: OnVerified }) => {
       await options?.onVerified?.(evmSubject(body));
       return { ok: true, route: 'merkle', body };
@@ -717,6 +733,44 @@ describe('claim HTTP rate limiting', () => {
       });
       expect(blockedSolana.status).toBe(429);
       expect(fake.calls.bindSolana).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('keeps Solana lookup replay buckets case-sensitive', async () => {
+    const fake = fakeService({
+      lookupSolanaBinding: async (body: unknown, options?: { onVerified?: OnVerified }) => {
+        const record =
+          body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+        const solanaAddress =
+          typeof record.solanaAddress === 'string' ? record.solanaAddress : SOLANA_1;
+        await options?.onVerified?.({ solanaAddress });
+        return { solanaAddress, bound: false, binding: null, voucher: null };
+      },
+    });
+    const deadline = Math.floor(Date.now() / 1_000) + 300;
+    const nonce = `0x${'21'.repeat(32)}`;
+    const config = makeConfig({ perSolanaMax: 100, globalMax: 1000 });
+    await withServer(fake, config, async (baseUrl) => {
+      // Base58 is case-sensitive: two different addresses that only differ in
+      // case must not share one lookup nonce bucket.
+      expect(
+        (
+          await post(baseUrl, '/v1/airdrop/solana/lookup', {
+            solanaAddress: SOLANA_1,
+            nonce,
+            deadline,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await post(baseUrl, '/v1/airdrop/solana/lookup', {
+            solanaAddress: SOLANA_1.toLowerCase(),
+            nonce,
+            deadline,
+          })
+        ).status,
+      ).toBe(200);
     });
   });
 

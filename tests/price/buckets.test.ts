@@ -13,6 +13,8 @@ import {
 } from '../helpers/price-fixtures.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
 
+const NOW_SEC = 1_699_999_200n; // hour-aligned; pins the lane clock
+
 describe.skipIf(!databaseUrl)('price lane: hour buckets', () => {
   let pool: Pool;
   const getPool = useDbSuite([
@@ -30,11 +32,10 @@ describe.skipIf(!databaseUrl)('price lane: hour buckets', () => {
   });
 
   it('aligns the candidate window to the previous hour start, not a timestamp', async () => {
-    const world = await setupWorld();
+    const world = await setupWorld({ clock: () => NOW_SEC });
     try {
       await world.run();
-      const now = BigInt(Math.floor(Date.now() / 1000));
-      const hourStart = (now / 3600n) * 3600n;
+      const hourStart = (NOW_SEC / 3600n) * 3600n;
       // The current-window read has no `until`; the history fills do.
       const windowReads = world.graphA.requests.filter(
         (request) =>
@@ -53,9 +54,8 @@ describe.skipIf(!databaseUrl)('price lane: hour buckets', () => {
   });
 
   it('reads and writes no bucket window in recompute mode', async () => {
-    const now = BigInt(Math.floor(Date.now() / 1000));
-    const hourStart = (now / 3600n) * 3600n;
-    const world = await setupWorld();
+    const hourStart = (NOW_SEC / 3600n) * 3600n;
+    const world = await setupWorld({ clock: () => NOW_SEC });
     try {
       await seedVerse(pool, {
         verseId: 1n,
@@ -64,7 +64,7 @@ describe.skipIf(!databaseUrl)('price lane: hour buckets', () => {
         landed: [CHAIN_A],
         normal: 1n * E18,
       });
-      world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n));
+      world.graphA.hours.push(hour(CHAIN_A, 1n, NOW_SEC - 60n));
       const throughHour = (hourStart - 2n * 3600n).toString();
       await pool.query(
         `INSERT INTO hour_bucket_state (chain_id, through_hour) VALUES ($1, $2::bigint)`,
@@ -92,10 +92,9 @@ describe.skipIf(!databaseUrl)('price lane: hour buckets', () => {
   });
 
   it('fills older hours once through the persisted cursor and advances it', async () => {
-    const world = await setupWorld();
+    const world = await setupWorld({ clock: () => NOW_SEC });
     try {
-      const now = BigInt(Math.floor(Date.now() / 1000));
-      const hourStart = (now / 3600n) * 3600n;
+      const hourStart = (NOW_SEC / 3600n) * 3600n;
       const oldHour = hourStart - 20n * 3600n;
       await seedVerse(pool, {
         verseId: 3n,

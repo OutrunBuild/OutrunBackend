@@ -3,7 +3,6 @@ import type { Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { describe, expect, it, vi } from 'vitest';
 
-import { buildBindingMessage } from '../../src/claim/auth.ts';
 import type { ChainLog } from '../../src/claim/chain.ts';
 import type { ClaimConfig } from '../../src/claim/config.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
@@ -34,6 +33,7 @@ import {
   SOLANA_TOTAL,
   buildChains,
   buildConfig,
+  buildBindingMessage,
   buildSolanaLookupRequest,
   cleanupDir,
   createHarness,
@@ -552,6 +552,13 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       await service.seedFixture(FIXTURE_GLOBAL);
       const account = await service.getAccount(FIXTURE_EVM_0);
       expect(account.reasonCode).toBe('RPC_UNAVAILABLE');
+      const claimConfig = await service.getConfig();
+      expect(claimConfig.claimChains.find((chain) => chain.chainId === 84532)?.status).toBe(
+        'unavailable',
+      );
+      expect(claimConfig.claimChains.find((chain) => chain.chainId === 11155111)?.status).toBe(
+        'active',
+      );
     });
   });
 

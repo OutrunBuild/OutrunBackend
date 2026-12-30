@@ -152,13 +152,8 @@ const GOVERNOR_BATCH_QUERY = `query VerseGovernors($ids: [ID!]!, $first: Int!) {
   }
 }`;
 
-type GovernorBody = {
-  data?: { verse?: { governor?: string | null } | null };
-  errors?: { message: string }[];
-};
-
 type GovernorBatchBody = {
-  data?: { verses?: { verseId?: string; governor?: string | null }[] | null };
+  data?: { verses?: unknown } | null;
   errors?: { message: string }[];
 };
 
@@ -190,11 +185,13 @@ function governorFailure(failure: SubgraphFailure): Error {
         `governor read for chain ${failure.chainId} failed: ${errorMessageOf(failure.cause)}`,
         true,
       );
-    case 'timeout':
+    case 'timeout': {
+      const status = failure.status === null ? '' : ` (HTTP ${failure.status})`;
       return new GovernorQueryError(
-        `governor read for chain ${failure.chainId} timed out after ${failure.timeoutMs}ms (HTTP ${failure.status})`,
+        `governor read for chain ${failure.chainId} timed out after ${failure.timeoutMs}ms${status}`,
         true,
       );
+    }
     case 'non-json':
       return new GovernorQueryError(
         `governor read for chain ${failure.chainId} returned non-JSON (HTTP ${failure.status})`,
@@ -221,19 +218,32 @@ function governorFailure(failure: SubgraphFailure): Error {
 export function createGraphGovernorReader(
   config: Pick<Config, 'subgraphUrls' | 'graphRequestTimeoutMs'>,
 ): TreasuryGovernorReader {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
   return {
-    async resolveGovernor(chainId, verseId) {
+    async resolveGovernor(chainId, verseId, signal) {
       const data = (await executeRaw(
         config,
         chainId,
         GOVERNOR_QUERY,
         { id: `${chainId}-${verseId.toString()}` },
         governorFailure,
-      )) as GovernorBody['data'];
-      const governor = data?.verse?.governor ?? null;
+        signal,
+      )) as unknown;
+      if (!isRecord(data) || !Object.hasOwn(data, 'verse')) {
+        throw new Error(`governor query on chain ${chainId} returned malformed data`);
+      }
+      const verse = data.verse;
+      if (verse === null) return null;
+      if (!isRecord(verse) || !Object.hasOwn(verse, 'governor')) {
+        throw new Error(`governor query on chain ${chainId} returned malformed verse`);
+      }
+      const governor = verse.governor;
       if (governor === null) return null;
-      if (!isAddress(governor)) {
-        throw new Error(`governor query on chain ${chainId} returned a non-address: ${governor}`);
+      if (typeof governor !== 'string' || !isAddress(governor)) {
+        throw new Error(
+          `governor query on chain ${chainId} returned a non-address: ${String(governor)}`,
+        );
       }
       return governor.toLowerCase() === ZERO_ADDRESS ? null : (governor.toLowerCase() as Address);
     },
@@ -271,14 +281,28 @@ export function createGraphGovernorReader(
           if (error instanceof GovernorQueryError && error.transport) break;
           continue;
         }
-        for (const row of data?.verses ?? []) {
-          if (row.verseId === undefined) continue;
-          const governor = row.governor ?? null;
-          if (governor !== null && !isAddress(governor)) {
+        if (!isRecord(data) || !Array.isArray(data.verses)) {
+          failed += 1;
+          failure ??= `governor batch on chain ${chainId} returned malformed data`;
+          continue;
+        }
+        for (const row of data.verses) {
+          if (!isRecord(row) || typeof row.verseId !== 'string' || !/^[0-9]+$/.test(row.verseId)) {
+            failed += 1;
+            failure ??= `governor row on chain ${chainId} is missing a verseId`;
+            continue;
+          }
+          if (!Object.hasOwn(row, 'governor')) {
+            failed += 1;
+            failure ??= `governor row on chain ${chainId} is missing a governor`;
+            continue;
+          }
+          const governor = row.governor;
+          if (governor !== null && (typeof governor !== 'string' || !isAddress(governor))) {
             // A malformed row is a failed entry, not a silent null: the count
             // makes the caller's round partial while the rest of the page lands.
             failed += 1;
-            failure ??= `non-address governor on chain ${chainId}: ${governor}`;
+            failure ??= `non-address governor on chain ${chainId}: ${String(governor)}`;
             continue;
           }
           resolved.set(

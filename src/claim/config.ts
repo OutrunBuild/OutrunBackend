@@ -96,6 +96,8 @@ const hexAddress = z
   .regex(/^0x[0-9a-fA-F]{40}$/, 'not a hook address')
   .transform((value) => value.toLowerCase() as EvmAddress);
 
+const MAX_UINT256 = (1n << 256n) - 1n;
+
 const decimalBigInt = (label: string, positive = false) =>
   z
     .union([
@@ -108,6 +110,7 @@ const decimalBigInt = (label: string, positive = false) =>
       z.bigint().refine((value) => value >= 0n, `${label} must be a non-negative integer`),
     ])
     .transform((value) => BigInt(value))
+    .refine((value) => value <= MAX_UINT256, `${label} must be a uint256`)
     .refine((value) => !positive || value > 0n, `${label} must be positive`);
 
 const chainJsonSchema = z.object({
@@ -198,8 +201,8 @@ export function parseClaimChainsConfig(
 function parseChainsJsonValue(env: Record<string, string | undefined>): unknown | null {
   const raw = env.CLAIM_CHAINS_JSON?.trim();
   if (raw === undefined || raw.length === 0) return null;
-  const text = existsSync(raw) ? readFileSync(raw, 'utf8') : raw;
   try {
+    const text = existsSync(raw) ? readFileSync(raw, 'utf8') : raw;
     return JSON.parse(text) as unknown;
   } catch {
     throw new ClaimConfigError('CLAIM_CHAINS_JSON is not valid JSON or a readable file path');
@@ -221,7 +224,7 @@ function parseBigIntEnv(
 ): bigint {
   const raw = env[key]?.trim();
   if (raw === undefined || raw.length === 0) return fallback;
-  if (!/^[0-9]{1,78}$/.test(raw))
+  if (!/^[0-9]{1,78}$/.test(raw) || BigInt(raw) > MAX_UINT256)
     throw new ClaimConfigError(`${key} must be a uint256 decimal string`);
   return BigInt(raw);
 }
@@ -232,7 +235,7 @@ function parseOptionalBigIntEnv(
 ): bigint | undefined {
   const raw = env[key]?.trim();
   if (raw === undefined || raw.length === 0) return undefined;
-  if (!/^[0-9]{1,78}$/.test(raw)) {
+  if (!/^[0-9]{1,78}$/.test(raw) || BigInt(raw) > MAX_UINT256) {
     throw new ClaimConfigError(`${key} must be a uint256 decimal string`);
   }
   return BigInt(raw);
@@ -448,18 +451,39 @@ function defaultTestnetChains(env: Record<string, string | undefined>): ClaimCha
   );
 }
 
-export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
-  const environmentRaw = env.CLAIM_ENVIRONMENT?.trim() ?? 'testnet';
-  if (environmentRaw !== 'testnet') {
+/** Shared CLAIM_ENVIRONMENT parsing: blank falls back to testnet, anything else is rejected. */
+export function parseClaimEnvironment(env: Record<string, string | undefined>): 'testnet' {
+  const raw = env.CLAIM_ENVIRONMENT?.trim();
+  const environment = raw === undefined || raw.length === 0 ? 'testnet' : raw;
+  if (environment !== 'testnet') {
     throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
   }
-  const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
+  return environment;
+}
+
+/** Shared CLAIM_CAMPAIGN_ID parsing: defaults to 1 and requires a positive uint256. */
+export function parseClaimCampaignId(env: Record<string, string | undefined>): bigint {
   const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
-  if (!/^[0-9]{1,78}$/.test(campaignIdRaw) || BigInt(campaignIdRaw) <= 0n) {
+  if (
+    !/^[0-9]{1,78}$/.test(campaignIdRaw) ||
+    BigInt(campaignIdRaw) <= 0n ||
+    BigInt(campaignIdRaw) > MAX_UINT256
+  ) {
     throw new ClaimConfigError('CLAIM_CAMPAIGN_ID must be a positive uint256');
   }
+  return BigInt(campaignIdRaw);
+}
+
+export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
+  parseClaimEnvironment(env);
+  const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
+  const campaignId = parseClaimCampaignId(env);
   const poolIdRaw = env.CLAIM_POOL_ID?.trim() ?? '1';
-  if (!/^[0-9]{1,78}$/.test(poolIdRaw) || BigInt(poolIdRaw) <= 0n) {
+  if (
+    !/^[0-9]{1,78}$/.test(poolIdRaw) ||
+    BigInt(poolIdRaw) <= 0n ||
+    BigInt(poolIdRaw) > MAX_UINT256
+  ) {
     throw new ClaimConfigError('CLAIM_POOL_ID must be a positive uint256');
   }
   const poolId = BigInt(poolIdRaw);
@@ -506,6 +530,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
       throw new ClaimConfigError(`tracked chain ${chain.chainId} requires startBlock`);
     }
   }
+  validateChainRpcUrls(env, chains);
   const voucherChains = chains.filter((chain) => chain.voucherPool !== undefined);
   if (voucherChains.length > 1) {
     throw new ClaimConfigError('only one VoucherPool chain is supported');
@@ -541,10 +566,10 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
       throw new ClaimConfigError('EVM and voucher KMS key ARNs must be distinct');
     }
   }
-  const expectedEvmSignerAddress = env.CLAIM_SIGNER_EVM_ADDRESS
+  const expectedEvmSignerAddress = env.CLAIM_SIGNER_EVM_ADDRESS?.trim()
     ? parseAddressEnv(env, 'CLAIM_SIGNER_EVM_ADDRESS', '0x' as EvmAddress)
     : undefined;
-  const expectedVoucherSignerAddress = env.CLAIM_SIGNER_VOUCHER_ADDRESS
+  const expectedVoucherSignerAddress = env.CLAIM_SIGNER_VOUCHER_ADDRESS?.trim()
     ? parseAddressEnv(env, 'CLAIM_SIGNER_VOUCHER_ADDRESS', '0x' as EvmAddress)
     : undefined;
   if (
@@ -557,7 +582,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
   return {
     environment: 'testnet',
     appDomain,
-    campaignId: BigInt(campaignIdRaw),
+    campaignId,
     poolId,
     signingEnabled: env.CLAIM_SIGNING_ENABLED?.trim() === 'true',
     signerProvider: providerRaw,
@@ -581,7 +606,6 @@ export function loadSignerServicePolicyConfig(
   if (env.NODE_ENV === 'production' && policy.signerProvider !== 'aws-kms') {
     throw new ClaimConfigError('production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms');
   }
-  validateChainRpcUrls(env, policy.chains);
   return policy;
 }
 
@@ -683,7 +707,6 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
       throw new ClaimConfigError('production CLAIM_RATE_LIMIT_REDIS_REST_URL must use https');
     }
   }
-  validateChainRpcUrls(env, policy.chains);
   return {
     ...policy,
     apiHost,

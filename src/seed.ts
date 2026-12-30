@@ -17,9 +17,10 @@ import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
-import { Client, Pool } from 'pg';
+import { Client, type Pool } from 'pg';
 
 import { parseChainsConfig } from './config.ts';
+import { createDatabasePool, queryLong } from './db.ts';
 import { logger } from './logger.ts';
 
 type SeedOptions = {
@@ -29,7 +30,7 @@ type SeedOptions = {
   chains?: readonly number[];
 };
 
-type SeedResult = { inserted: number };
+export type SeedResult = { inserted: number; totalsInserted: number };
 
 /** Per-verse values are derived from this index inside the single statement. */
 const SEED_SQL = `
@@ -58,66 +59,68 @@ WITH params AS (
       ELSE 'refund'
     END AS stage
   FROM src s
-)
-INSERT INTO verse_metrics (
-  verse_id, chain_id, stage, created_at, genesis_raised, leverage_interest, leverage_debt,
-  preorder_raised, local_supply, local_holders, local_market_value_uasset,
-  chain_market_cap_uasset, progress_sort, ends_at, unlocks_at, updated_at)
-SELECT
-  c.verse_id::numeric,
-  c.chain_id,
-  c.stage,
-  c.created_at,
-  c.raised,
-  c.raised / 2,
-  c.raised / 2 * 10, -- the borrowed principal at a 10% interest rate
-  c.raised / 10,
-  CASE WHEN c.stage = 'genesis' THEN 0 ELSE c.raised * 10 END, -- supply: 0 until the chain locks
-  c.holders,
-  c.raised * 2,
-  c.raised * 2,
-  (c.verse_id % 150)::numeric,
-  c.created_at + interval '1 day',
-  c.created_at + interval '2 days',
-  now()
-FROM calc c
-ON CONFLICT (verse_id, chain_id) DO NOTHING`;
-
-// Verse-level scalars: exactly one row per verse; every 20th verse leaves
-// market cap / volume / treasury null for EXPLAIN work.
-const SEED_TOTALS_SQL = `
-WITH verses AS (
-  SELECT DISTINCT verse_id, stage, created_at FROM verse_metrics
-), calc AS (
-  SELECT v.*,
-         (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 AS raised,
-         (v.verse_id * 7 % 5000)::int AS holders
+), fresh AS (
+  SELECT c.*
+  FROM calc c
+  WHERE NOT EXISTS (
+    SELECT 1 FROM verse_metrics m WHERE m.verse_id = c.verse_id::numeric
+  )
+), inserted AS (
+  INSERT INTO verse_metrics (
+    verse_id, chain_id, stage, created_at, genesis_raised, leverage_interest, leverage_debt,
+    preorder_raised, local_supply, local_holders, local_market_value_uasset,
+    chain_market_cap_uasset, progress_sort, ends_at, unlocks_at, updated_at)
+  SELECT
+    c.verse_id::numeric,
+    c.chain_id,
+    c.stage,
+    c.created_at,
+    c.raised,
+    c.raised / 2,
+    c.raised / 2 * 10, -- the borrowed principal at a 10% interest rate
+    c.raised / 10,
+    CASE WHEN c.stage = 'genesis' THEN 0 ELSE c.raised * 10 END, -- supply: 0 until the chain locks
+    c.holders,
+    c.raised * 2,
+    c.raised * 2,
+    (c.verse_id % 150)::numeric,
+    c.created_at + interval '1 day',
+    c.created_at + interval '2 days',
+    now()
+  FROM fresh c
+  ON CONFLICT (verse_id, chain_id) DO NOTHING
+  RETURNING verse_id, stage, created_at
+), verses AS (
+  SELECT DISTINCT verse_id, stage, created_at FROM inserted
+), totals AS (
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, flash_genesis, landed_chain_ids,
+    market_cap_uasset, size_uasset, omni_raised, omni_holders, omni_supply,
+    volume_uasset_24h, staking_apr, treasury_assets, treasury_usd,
+    omni_complete, omni_as_of, updated_at)
+  SELECT
+    v.verse_id,
+    (ARRAY['UUSD', 'UETH', 'UBNB'])[((v.verse_id - 1) % 3) + 1],
+    (v.verse_id % 2 = 0),
+    $1::int[],
+    CASE WHEN v.verse_id % 20 = 0 THEN NULL ELSE (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 * 3 END,
+    (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 + (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 / 2,
+    (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 + (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 / 2,
+    (v.verse_id * 7 % 5000)::int,
+    CASE WHEN v.stage = 'genesis' THEN 0 ELSE (1000 + (v.verse_id % 1000))::numeric * 1000000000000000000 * 10 END,
+    CASE WHEN v.verse_id % 20 = 0 THEN NULL ELSE (v.verse_id % 10000)::numeric END,
+    (v.verse_id % 200)::numeric / 1000,
+    '{}'::jsonb,
+    CASE WHEN v.verse_id % 20 = 0 THEN NULL ELSE (v.verse_id % 500)::numeric END,
+    true,
+    v.created_at,
+    now()
   FROM verses v
+  ON CONFLICT (verse_id) DO NOTHING
+  RETURNING verse_id
 )
-INSERT INTO verse_totals (
-  verse_id, raise_asset, flash_genesis, landed_chain_ids,
-  market_cap_uasset, size_uasset, omni_raised, omni_holders, omni_supply,
-  volume_uasset_24h, staking_apr, treasury_assets, treasury_usd,
-  omni_complete, omni_as_of, updated_at)
-SELECT
-  c.verse_id,
-  (ARRAY['UUSD', 'UETH', 'UBNB'])[((c.verse_id - 1) % 3) + 1],
-  (c.verse_id % 2 = 0),
-  $1::int[],
-  CASE WHEN c.verse_id % 20 = 0 THEN NULL ELSE c.raised * 3 END,
-  c.raised + c.raised / 2,
-  c.raised + c.raised / 2,
-  c.holders,
-  CASE WHEN c.stage = 'genesis' THEN 0 ELSE c.raised * 10 END, -- supply: 0 until the chain locks
-  CASE WHEN c.verse_id % 20 = 0 THEN NULL ELSE (c.verse_id % 10000)::numeric END,
-  (c.verse_id % 200)::numeric / 1000,
-  '{}'::jsonb,
-  CASE WHEN c.verse_id % 20 = 0 THEN NULL ELSE (c.verse_id % 500)::numeric END,
-  true,
-  c.created_at,
-  now()
-FROM calc c
-ON CONFLICT (verse_id) DO NOTHING`;
+SELECT (SELECT count(*)::int FROM inserted) AS inserted,
+       (SELECT count(*)::int FROM totals) AS totals_inserted`;
 
 /** Chain ids from config/chains.json, without requiring the runtime env. */
 function configuredChainIds(): number[] {
@@ -133,9 +136,14 @@ export async function seed(pool: Pool, options: SeedOptions): Promise<SeedResult
   if (!Number.isSafeInteger(options.synthetic) || options.synthetic <= 0) {
     throw new Error('seed needs a positive integer row count');
   }
-  const result = await pool.query(SEED_SQL, [chains, options.synthetic]);
-  await pool.query(SEED_TOTALS_SQL, [chains]);
-  return { inserted: result.rowCount ?? 0 };
+  const result = await queryLong<{ inserted: number; totals_inserted: number }>(pool, SEED_SQL, [
+    chains,
+    options.synthetic,
+  ]);
+  return {
+    inserted: result.rows[0]?.inserted ?? 0,
+    totalsInserted: result.rows[0]?.totals_inserted ?? 0,
+  };
 }
 
 /** `--synthetic=<rows>` plus the explicit remote override; anything else is a typo. */
@@ -204,7 +212,9 @@ async function main(): Promise<void> {
     throw new Error('DATABASE_URL is required');
   }
   assertLocalDatabaseTarget(databaseUrl, allowRemote);
-  const pool = new Pool({ connectionString: databaseUrl });
+  // The single set-based seed statement runs through queryLong, so the pool
+  // keeps the default 5 s statement timeout and 1 s connection deadline.
+  const pool = createDatabasePool(databaseUrl);
   try {
     const result = await seed(pool, { synthetic });
     logger.info(result, 'synthetic rows seeded');

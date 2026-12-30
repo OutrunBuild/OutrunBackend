@@ -170,8 +170,9 @@ measurement.
 node bench/bench-pool.mjs 4 8
 ```
 
-It holds `max - 1` clients with `pg_sleep` and measures probe latency/failures
-with `connectionTimeoutMillis=1s`, then repeats with all clients held.
+It holds `min(HELD, max - 1)` clients with `pg_sleep` for the realistic round
+and measures probe latency/failures with `connectionTimeoutMillis=1s`, then
+repeats with all clients held for saturation.
 
 `bench-apr.mjs` measures one rollup APR sweep round (up to 50 pages × 1000
 vaults) with a fake 1:1 vault→verse reader and the real database:
@@ -221,5 +222,8 @@ assumption: it is the exact number of row versions the lane wrote.
 - The HTTP recompute endpoint is not exercised; the mixed pass runs its price
   half in-process. Every external reader is fake, so no production token or
   subgraph URL is needed.
-- `prepare-db.sh` and `bench-apr.mjs` require `BENCH_ALLOW_DESTRUCTIVE=1`;
-  `bench-apr.mjs` truncates the bench database's bucket/APR state.
+- `prepare-db.sh` and every mutating `.mjs` bench script (`bench-commit`,
+  `bench-write`, `bench-write-batch`, `bench-price-lane` in write mode,
+  `bench-apr`, `bench-buckets`, `bench-mixed`) require
+  `BENCH_ALLOW_DESTRUCTIVE=1`. The read-only probe (`bench-price-lane.mjs 0 ...`)
+  and `bench-pool.mjs` do not write.

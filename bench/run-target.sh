@@ -4,7 +4,7 @@
 # Required:
 #   DATABASE_URL   bench database (127.0.0.1)
 #   ADMIN_URL      maintenance database (only when preparing)
-#   BENCH_ALLOW_DESTRUCTIVE=1  (only when preparing)
+#   BENCH_ALLOW_DESTRUCTIVE=1  always (the matrix runs write/DDL benches)
 # Optional:
 #   SEED_ROWS=3000000  CANDIDATES=50000  BATCH=100  READERS=1
 #   DURATION_SEC=600   RATES="500 1000 2000 5000"
@@ -17,6 +17,10 @@ REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 cd "$REPO_DIR"
 
 : "${DATABASE_URL:?set DATABASE_URL to the bench database}"
+if [ "${BENCH_ALLOW_DESTRUCTIVE:-0}" != "1" ]; then
+  echo "run-target mutates the bench database (prepare or lane writes): set BENCH_ALLOW_DESTRUCTIVE=1" >&2
+  exit 1
+fi
 SEED_ROWS=${SEED_ROWS:-3000000}
 CANDIDATES=${CANDIDATES:-50000}
 BATCH=${BATCH:-100}
@@ -47,10 +51,6 @@ mkdir -p "$OUT"
 } > "$OUT/host.txt"
 
 if [ "$SKIP_PREPARE" != "1" ]; then
-  if [ "${BENCH_ALLOW_DESTRUCTIVE:-0}" != "1" ]; then
-    echo "preparing drops the bench database: set BENCH_ALLOW_DESTRUCTIVE=1" >&2
-    exit 1
-  fi
   bash bench/prepare-db.sh | tee "$OUT/prepare.log"
 fi
 

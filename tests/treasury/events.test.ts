@@ -1,11 +1,13 @@
 import { Pool } from 'pg';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { TREASURY_EVENTS_LANE_ID } from '../../src/health.ts';
 import type { DirtyRef } from '../../src/ingest/dirty.ts';
 import type { TreasuryEventCursors } from '../../src/ingest/graph.ts';
 import { createTreasuryLane, TREASURY_EVENT_EPOCH } from '../../src/lanes/treasury.ts';
 import {
+  CHAIN_A,
   CHAIN_B,
+  CHAIN_C,
   silentLogger,
   databaseUrl,
   createFakePorts,
@@ -213,6 +215,42 @@ describe.skipIf(!databaseUrl)('treasury lane: governance events', () => {
       deployments: 1_999_999_999n,
       activities: 1_999_999_999n,
       claims: 1_999_999_999n,
+    });
+  });
+
+  it('reports every configured chain as failed when the event cursor cannot be read', async () => {
+    const querySpy = vi.spyOn(pool, 'query').mockRejectedValueOnce(new Error('db unavailable'));
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: createFakePorts().reader,
+      governors: createFakePorts().governors,
+      prices: () => ({}),
+      events: {
+        reader: {
+          async fetchTreasuryHead() {
+            throw new Error('must not read the feed');
+          },
+          async fetchTreasuryEvents() {
+            throw new Error('must not read the feed');
+          },
+        },
+        chains: [CHAIN_A, CHAIN_C],
+      },
+      dirty: {
+        async enqueueOrReviveDirty() {},
+        async enqueueDirty() {},
+      },
+      logger: silentLogger,
+    });
+
+    const result = await lane.pollEvents();
+    expect(querySpy).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      queued: 0,
+      chains: 2,
+      errors: 2,
+      errorChains: [CHAIN_A, CHAIN_C],
     });
   });
 

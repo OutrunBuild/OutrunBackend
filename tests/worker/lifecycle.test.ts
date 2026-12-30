@@ -103,6 +103,71 @@ describe.skipIf(!databaseUrl)('worker main loop: lifecycle', () => {
     }
   }, 15_000);
 
+  it('keeps the advisory lock until stop() finishes pool.end() when stop lands during the readiness probe', async () => {
+    const endGate = createGate();
+    let endStarted = false;
+    let endFinished = false;
+    const guardedPool = new Proxy(pool, {
+      get(target, prop) {
+        if (prop === 'end') {
+          return async () => {
+            endStarted = true;
+            await endGate.promise;
+            endFinished = true;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const client = new Client({ connectionString: databaseUrl });
+    let unlockBeforeEnd = false;
+    const realQuery = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+    client.query = ((text: string, ...rest: unknown[]) => {
+      if (typeof text === 'string' && text.includes('pg_advisory_unlock') && !endFinished) {
+        unlockBeforeEnd = true;
+      }
+      return realQuery(text, ...rest);
+    }) as typeof client.query;
+    const holders = async (): Promise<number> => {
+      const result = await pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM pg_locks
+          WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+        [ADVISORY_LOCK_KEY],
+      );
+      return Number(result.rows[0]?.count ?? '0');
+    };
+
+    indexer.probeDelayMs = 600;
+    const worker = startWorker(
+      baseDeps({ pool: guardedPool, closePool: true, createLockClient: () => client }),
+    );
+    try {
+      const starting = worker.start();
+      await waitFor(async () => {
+        const beat = await pool.query(`SELECT 1 FROM service_heartbeat WHERE id = 'worker-start'`);
+        return beat.rowCount === 1;
+      });
+      const stopping = worker.stop();
+      await waitFor(() => endStarted);
+      // The readiness probe resolves while stop() is still waiting on pool.end().
+      await starting;
+      expect(unlockBeforeEnd).toBe(false);
+      expect(await holders()).toBe(1);
+      endGate.release();
+      await stopping;
+      expect(unlockBeforeEnd).toBe(false);
+      expect(endFinished).toBe(true);
+      expect(await holders()).toBe(0);
+    } finally {
+      indexer.probeDelayMs = 0;
+      endGate.release();
+      await worker.stop();
+      await client.end().catch(() => {});
+    }
+  }, 15_000);
+
   it('starts nothing from a readiness retry that was in flight when stop() ran', async () => {
     indexer.mode = 'error';
     // Long enough that the first retry is still ahead when the delay is armed.

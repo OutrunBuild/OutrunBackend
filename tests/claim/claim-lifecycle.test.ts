@@ -1,9 +1,15 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
 import type { Logger } from 'pino';
+import type { Pool } from 'pg';
+import type { Hex } from 'viem';
 import { describe, expect, it, vi } from 'vitest';
 
 import { shutdownClaimApi } from '../../src/claim-api.ts';
 import { startReconcileLoop } from '../../src/claim/reconcile-loop.ts';
 import type { ClaimServer } from '../../src/claim/server.ts';
+import { runSignerService } from '../../src/signer-service.ts';
 import { deferred } from '../helpers/claim-fixtures.ts';
 
 function sleep(ms: number): Promise<void> {
@@ -130,6 +136,64 @@ describe('startReconcileLoop', () => {
       runImmediately: false,
     });
     await negative.stop();
+  });
+});
+
+describe('runSignerService shutdown', () => {
+  it('logs a pool close failure and exits non-zero', async () => {
+    const probe: Server = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const port = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const log = fakeLog();
+    const exitCodes: Array<number | undefined> = [];
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      exitCodes.push(code);
+    }) as never);
+    const beforeSigterm = new Set(process.listeners('SIGTERM'));
+    const beforeSigint = new Set(process.listeners('SIGINT'));
+    try {
+      await runSignerService(
+        {
+          CLAIM_ENVIRONMENT: 'testnet',
+          CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+          CLAIM_ETHEREUM_START_BLOCK: '100',
+          CLAIM_BASE_START_BLOCK: '200',
+          DATABASE_URL: 'postgres://unused',
+          SIGNER_SERVICE_TOKEN: 's'.repeat(40),
+          SIGNER_SERVICE_PORT: String(port),
+        },
+        log,
+        {
+          pool: {
+            async end() {
+              throw new Error('pool close failed');
+            },
+          } as unknown as Pool,
+          readers: new Map(),
+          evmSigner: {
+            getAddress: async () => '0x1111111111111111111111111111111111111111',
+            signDigest: async () => '0x' as Hex,
+          },
+          voucherSigner: {
+            getAddress: async () => '0x2222222222222222222222222222222222222222',
+            signDigest: async () => '0x' as Hex,
+          },
+        },
+      );
+      process.emit('SIGTERM');
+      await waitFor(() => exitCodes.length === 1);
+      expect(exitCodes).toEqual([1]);
+      expect(log.warnings.some((entry) => entry.error === 'pool close failed')).toBe(true);
+    } finally {
+      exitSpy.mockRestore();
+      for (const listener of process.listeners('SIGTERM')) {
+        if (!beforeSigterm.has(listener)) process.off('SIGTERM', listener);
+      }
+      for (const listener of process.listeners('SIGINT')) {
+        if (!beforeSigint.has(listener)) process.off('SIGINT', listener);
+      }
+    }
   });
 });
 

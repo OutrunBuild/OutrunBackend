@@ -223,6 +223,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
             lastProcessedRateAt = row.lastRateAt;
           }
         }
+        if (page.rows.length < GRAPH_PAGE_MAX) break;
         if (changedPages >= CHANGED_PAGES_PER_ROUND) {
           // No page cursor is persisted for the changed feed. Move the
           // watermark to the last processed vault; the next round's overlap
@@ -238,7 +239,6 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
           );
           break;
         }
-        if (page.rows.length < GRAPH_PAGE_MAX) break;
         const cursor = page.rows[page.rows.length - 1]!.id;
         if (cursor <= afterId) {
           throw new GraphError(

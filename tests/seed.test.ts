@@ -13,6 +13,7 @@ import { Pool } from 'pg';
 import { runner } from 'node-pg-migrate';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { DB_LONG_STATEMENT_TIMEOUT_MS } from '../src/db.ts';
 import { assertLocalDatabaseTarget, parseSeedArgs, seed } from '../src/seed.ts';
 
 const CHAIN_A = 421614;
@@ -188,6 +189,32 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
 });
 
 // Argument parsing needs no database, so it stays outside the database-gated suite.
+describe('seed statement channel', () => {
+  it('runs the seed statement through queryLong', async () => {
+    const statements: string[] = [];
+    const client = {
+      async query(text: string) {
+        statements.push(text);
+        if (text === 'BEGIN' || text.startsWith('SET LOCAL') || text === 'COMMIT') {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [{ inserted: 3, totals_inserted: 1 }], rowCount: 1 };
+      },
+      release() {},
+    };
+    const fakePool = { connect: async () => client } as unknown as Pool;
+    const result = await seed(fakePool, { synthetic: 10, chains: [CHAIN_A] });
+    expect(result).toEqual({ inserted: 3, totalsInserted: 1 });
+    expect(statements).toEqual([
+      'BEGIN',
+      `SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}`,
+      'SET LOCAL jit = off',
+      expect.stringContaining('WITH params AS'),
+      'COMMIT',
+    ]);
+  });
+});
+
 describe('seed CLI arguments', () => {
   it('parses the CLI argument', () => {
     expect(parseSeedArgs(['--synthetic=100000'])).toEqual({
@@ -277,21 +304,23 @@ describe('seed CLI wiring', () => {
   });
 
   it('lets --allow-remote reach the connection layer', async () => {
-    const result = await runCliWith({ DATABASE_URL: 'postgres://seed-test.invalid/outrun' }, [
+    // A non-local host with an unparseable port fails in pg's connection layer
+    // without a DNS lookup: offline/resolver-restricted boxes stay deterministic.
+    const result = await runCliWith({ DATABASE_URL: 'postgres://db.example.com:notaport/outrun' }, [
       '--allow-remote',
     ]);
     expect(result.code).toBe(1);
-    expect(result.stdout).toContain('ENOTFOUND');
+    expect(result.stdout).toContain('Invalid URL');
     expect(result.stdout).not.toContain('not a local database');
   });
 
   it('lets SEED_ALLOW_REMOTE=1 reach the connection layer', async () => {
     const result = await runCliWith({
-      DATABASE_URL: 'postgres://seed-test.invalid/outrun',
+      DATABASE_URL: 'postgres://db.example.com:notaport/outrun',
       SEED_ALLOW_REMOTE: '1',
     });
     expect(result.code).toBe(1);
-    expect(result.stdout).toContain('ENOTFOUND');
+    expect(result.stdout).toContain('Invalid URL');
     expect(result.stdout).not.toContain('not a local database');
   });
 });

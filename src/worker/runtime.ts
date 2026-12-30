@@ -95,7 +95,7 @@ function dirtyDrainBudgetMs(periodMs: number): number {
  * backoff can elapse mid-drain and re-taking them would spend a second
  * attempt on the same evidence.
  */
-async function drainTreasuryDirty(
+export async function drainTreasuryDirty(
   pool: Pool,
   lane: Pick<TreasuryLane, 'syncBalancesBatch'>,
   dirty: DirtyStore,
@@ -127,7 +127,9 @@ async function drainTreasuryDirty(
         results = await lane.syncBalancesBatch(unique, {
           retrySealedWithoutGovernor: true,
         });
+        signal?.throwIfAborted();
       } catch (error) {
+        if (signal?.aborted) throw error;
         const reason = errorMessageOf(error);
         await dirty.markDirtyFailed(rows, reason);
         for (const row of rows) attempted.add(dirtyRefKey(row));
@@ -418,6 +420,7 @@ export function startWorker(deps: WorkerDeps): Worker {
   }
 
   async function startReadyLanes(): Promise<void> {
+    if (!runtime.started) return;
     if (runtime.lanesRunning) return;
     if (runtime.recomputeServer === null && runtime.deps.recomputePort !== false) {
       const server = createRecomputeServer({
@@ -427,10 +430,15 @@ export function startWorker(deps: WorkerDeps): Worker {
         priceReader: runtime.deps.priceReader,
         logger: runtime.log,
       });
-      runtime.recomputePort = await server.start(
+      const port = await server.start(
         runtime.deps.recomputePort ?? RECOMPUTE_PORT,
         runtime.deps.config.recomputeHost,
       );
+      if (!runtime.started) {
+        await server.close().catch(() => {});
+        return;
+      }
+      runtime.recomputePort = port;
       runtime.recomputeServer = server;
       runtime.log.info({ port: runtime.recomputePort }, 'recompute endpoint listening');
     }
@@ -451,6 +459,7 @@ export function startWorker(deps: WorkerDeps): Worker {
       }
     }
 
+    if (!runtime.started) return;
     const specs = buildLaneSpecs(treasuryWhitelist(runtime.deps.config));
     runtime.laneSpecs = specs;
     runtime.lanesRunning = true;
@@ -480,6 +489,7 @@ export function startWorker(deps: WorkerDeps): Worker {
           ? null
           : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };
         await persistReadiness(runtime, state);
+        if (!runtime.started) return;
         if (state.ready) {
           runtime.readinessAttempt = 0;
           await startReadyLanes();
@@ -578,6 +588,7 @@ export function startWorker(deps: WorkerDeps): Worker {
     await beatHeartbeat(runtime.deps.pool, { id: WORKER_START_ID }).catch((error: unknown) => {
       runtime.log.warn({ error: errorMessageOf(error) }, 'worker start marker write failed');
     });
+    if (!runtime.started) return status(runtime);
     // Probed from the moment the lock is held, not from the first lane tick:
     // a worker that never becomes ready still must notice losing the lock.
     runtime.timers.add(
@@ -588,13 +599,16 @@ export function startWorker(deps: WorkerDeps): Worker {
     );
 
     const state = await checkReadiness(runtime);
+    if (!runtime.started) {
+      // stop() owns the lock release; returning here must not unlock early.
+      return status(runtime);
+    }
     runtime.indexerNotReady = state.ready
       ? null
       : { chainId: state.chainId, reason: state.reason ?? 'indexer not ready' };
     await persistReadiness(runtime, state);
     if (!runtime.started) {
-      // stop() raced the self-check; release the lock without starting lanes.
-      await releaseLock(runtime);
+      // stop() raced the self-check; its releaseLock closes the session.
       return status(runtime);
     }
     if (!state.ready) {

@@ -30,16 +30,17 @@ export async function pollEvents(
       { error: errorMessage(error) },
       'treasury event cursor read failed; poll skipped this tick',
     );
+    const failedChains = [...new Set(feed.chains)];
     return {
       queued: 0,
       chains: feed.chains.length,
-      errors: 1,
-      errorChains: [...feed.chains],
+      errors: failedChains.length,
+      errorChains: failedChains,
     };
   }
 
   const refs: DirtyRef[] = [];
-  const errorChains: number[] = [];
+  const errorChains = new Set<number>();
   for (const chainId of [...feed.chains].sort((a, b) => a - b)) {
     deps.signal?.throwIfAborted();
     try {
@@ -74,7 +75,7 @@ export async function pollEvents(
       cursor.set(chainId, { deployment: head.deployment, cursors: page.cursors });
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-      errorChains.push(chainId);
+      errorChains.add(chainId);
       config.log.warn(
         { chainId, error: errorMessage(error) },
         'treasury event head/feed read failed; cursor kept for the next tick',
@@ -96,7 +97,7 @@ export async function pollEvents(
         }
       }
     } catch (error) {
-      errorChains.push(...feed.chains);
+      for (const chainId of feed.chains) errorChains.add(chainId);
       config.log.warn(
         { error: errorMessage(error), queued: refs.length },
         'treasury event enqueue failed; cursor kept for the next tick',
@@ -104,16 +105,16 @@ export async function pollEvents(
       return {
         queued: 0,
         chains: feed.chains.length,
-        errors: errorChains.length,
-        errorChains,
+        errors: errorChains.size,
+        errorChains: [...errorChains],
       };
     }
   }
 
   try {
-    await writeEventCursor(deps.pool, cursor, errorChains);
+    await writeEventCursor(deps.pool, cursor, [...errorChains]);
   } catch (error) {
-    errorChains.push(...feed.chains);
+    for (const chainId of feed.chains) errorChains.add(chainId);
     config.log.warn(
       { error: errorMessage(error) },
       'treasury event cursor write failed; events re-read next tick',
@@ -121,14 +122,14 @@ export async function pollEvents(
   }
   if (refs.length > 0) {
     config.log.info(
-      { queued: refs.length, chains: feed.chains.length, errors: errorChains.length },
+      { queued: refs.length, chains: feed.chains.length, errors: errorChains.size },
       'treasury event feed enqueued verse re-reads',
     );
   }
   return {
     queued: refs.length,
     chains: feed.chains.length,
-    errors: errorChains.length,
-    errorChains: [...new Set(errorChains)],
+    errors: errorChains.size,
+    errorChains: [...errorChains],
   };
 }

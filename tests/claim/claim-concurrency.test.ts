@@ -1,7 +1,6 @@
 import type { Hex } from 'viem';
 import { describe, expect, it } from 'vitest';
 
-import { buildBindingMessage } from '../../src/claim/auth.ts';
 import { ClaimError } from '../../src/claim/errors.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
 import { acquireChainLease, activateSnapshot } from '../../src/claim/store.ts';
@@ -13,6 +12,7 @@ import {
   NOW,
   cleanupDir,
   createHarness,
+  buildBindingMessage,
   createProductionSnapshotDir,
   deferred,
   fixtureAccount,

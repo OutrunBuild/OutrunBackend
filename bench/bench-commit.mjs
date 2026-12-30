@@ -1,7 +1,9 @@
 // Commit/fsync latency: 300 autocommit inserts with synchronous_commit on and
 // off. The difference is the disk's fsync cost, the number that decides whether
 // per-verse writes or batched writes are appropriate for the target box.
-import { Client, DATABASE_URL, quantiles } from './common.mjs';
+import { Client, DATABASE_URL, quantiles, requireDestructive } from './common.mjs';
+
+requireDestructive('bench-commit creates and drops a probe table');
 
 const client = new Client({ connectionString: DATABASE_URL });
 await client.connect();

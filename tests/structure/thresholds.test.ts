@@ -118,27 +118,37 @@ describe.skipIf(!databaseUrl)('structure lane: thresholds', () => {
     }
   });
 
-  it('a threshold batch saturates progress at numeric(18,6) max instead of failing', async () => {
+  it('a threshold batch saturates progress at numeric(18,6) bounds instead of failing', async () => {
     const world = await setupWorld();
     try {
       // threshold 1 raw unit: 1e10 raised is 1e12% — one past the column max.
+      // The second row's credit-only leverage is -1e10 real funds, one past the
+      // symmetric negative bound.
       await pool.query(
-        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, preorder_raised, progress_sort)
-         VALUES (7, $1::int, 'genesis', 10000000000, 0, 0, NULL)`,
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, credit_interest, preorder_raised, progress_sort)
+         VALUES
+           (7, $1::int, 'genesis', 10000000000, 0, 0, 0, NULL),
+           (8, $1::int, 'genesis', 0, 0, 10000000000, 0, NULL)`,
         [CHAIN_A],
       );
       await pool.query(
         `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
-         VALUES (7, 'UUSD', false, ARRAY[$1::int], 10000000000)`,
+         VALUES
+           (7, 'UUSD', false, ARRAY[$1::int], 10000000000),
+           (8, 'UUSD', false, ARRAY[$1::int], 0)`,
         [CHAIN_A],
       );
       setThreshold(world.rpc, LAUNCHER_A, UUSD, 1n);
       await world.run();
-      const { rows } = await pool.query<{ progress_sort: string | null }>(
-        'SELECT progress_sort::text FROM verse_metrics WHERE verse_id = 7 AND chain_id = $1',
+      const { rows } = await pool.query<{ verse_id: string; progress_sort: string | null }>(
+        `SELECT verse_id::text, progress_sort::text
+         FROM verse_metrics WHERE verse_id IN ('7', '8') AND chain_id = $1 ORDER BY verse_id`,
         [CHAIN_A],
       );
-      expect(rows[0]?.progress_sort).toBe('999999999999.999999');
+      expect(rows).toEqual([
+        { verse_id: '7', progress_sort: '999999999999.999999' },
+        { verse_id: '8', progress_sort: '-999999999999.999999' },
+      ]);
       // The page succeeded, so the marker is synced and the next round does not retry it.
       const markers = await pool.query(
         "SELECT 1 FROM threshold_state WHERE chain_id = $1 AND u_asset = 'UUSD'",

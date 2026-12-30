@@ -514,7 +514,7 @@ describe.skipIf(!databaseUrl)('claim store', () => {
        VALUES ('testnet', '1', $1, $2, $3, '25000000000000000000', $4, 90)`,
       [voucherB, evmAddress, pubkeyB, `0x${'bb'.repeat(32)}`],
     );
-    const rows = await listSolanaVoucherRowsForEvm(pool, 'testnet', evmAddress);
+    const rows = await listSolanaVoucherRowsForEvm(pool, 'testnet', evmAddress, 1n);
     expect(rows).toHaveLength(2);
     const byAddress = new Map(rows.map((row) => [row.solanaAddress, row]));
     expect(byAddress.get('addr-a')).toMatchObject({
@@ -534,8 +534,27 @@ describe.skipIf(!databaseUrl)('claim store', () => {
         pool,
         'testnet',
         '0x0000000000000000000000000000000000000099',
+        1n,
       ),
     ).toEqual([]);
+    const pubkeyC = Buffer.alloc(32, 0x33);
+    const voucherC = voucherIdFor(2n, `0x${pubkeyC.toString('hex')}` as Hex);
+    await pool.query(
+      `INSERT INTO claim_solana_allocation
+         (environment, pool_id, solana_pubkey, solana_address, voucher_id, amount_usd, amount_wei, tier, protocols)
+       VALUES ('testnet', '2', $1, 'addr-c', $2, '25', '25000000000000000000', 'T3', '{pump_fun}')`,
+      [pubkeyC, voucherC],
+    );
+    await pool.query(
+      `INSERT INTO solana_binding
+         (environment, pool_id, solana_pubkey, evm_address, base58_address)
+       VALUES ('testnet', '2', $1, $2, 'addr-c')`,
+      [pubkeyC, evmAddress],
+    );
+    expect(await listSolanaVoucherRowsForEvm(pool, 'testnet', evmAddress, 1n)).toHaveLength(2);
+    const otherPool = await listSolanaVoucherRowsForEvm(pool, 'testnet', evmAddress, 2n);
+    expect(otherPool).toHaveLength(1);
+    expect(otherPool[0]?.solanaAddress).toBe('addr-c');
   });
 
   it('records signed authorizations and intent responses atomically', async () => {

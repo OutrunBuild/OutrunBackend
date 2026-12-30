@@ -108,19 +108,37 @@ function configPointingAt(url: string, timeoutMs = REQUEST_TIMEOUT_MS): Config {
 }
 
 /**
- * Abort `controller` once `work` is under way and return what `work` settled
- * with: its rejection's value, or its result when it resolved. Work that
- * honours the signal settles long before the request deadline.
+ * Abort `controller` once the target server has seen the request and return
+ * what `work` settled with: its rejection's value, or its result when it
+ * resolved. Work that honours the signal settles long before the request
+ * deadline.
  */
 async function settledAfterAbort(
   work: Promise<unknown>,
   controller: AbortController,
+  arrivedOn: Server,
+  event = 'request',
 ): Promise<unknown> {
   const outcome = work.then(
     (value) => value,
     (error: unknown) => error,
   );
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await new Promise<void>((resolve, reject) => {
+    let done = false;
+    const onArrival = (): void => {
+      if (done) return;
+      done = true;
+      arrivedOn.off(event, onArrival);
+      resolve();
+    };
+    arrivedOn.once(event, onArrival);
+    void outcome.then(() => {
+      if (done) return;
+      done = true;
+      arrivedOn.off(event, onArrival);
+      reject(new Error(`work settled before the server saw ${event}`));
+    });
+  });
   const startedAt = Date.now();
   controller.abort();
   const settled = await outcome;
@@ -148,6 +166,7 @@ beforeAll(async () => {
   stalling = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.write('{"data":');
+    stalling.emit('response-started');
   });
   stallingUrl = await listen(stalling);
   config = configPointingAt(hangingUrl);
@@ -178,6 +197,7 @@ describe('subgraph readers under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       executeRaw(config, chainId, '{ verses { id } }', {}, undefined, controller.signal),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -189,6 +209,8 @@ describe('subgraph readers under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       executeRaw(stallingConfig, chainId, '{ verses { id } }', {}, undefined, controller.signal),
       controller,
+      stalling,
+      'response-started',
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -210,6 +232,7 @@ describe('subgraph readers under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       reader.fetchChangedVerses(chainId, 0n, '', undefined, controller.signal).next(),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -221,6 +244,7 @@ describe('subgraph readers under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       reader.fetchVersesByIds(chainId, [1n], controller.signal),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -232,6 +256,7 @@ describe('subgraph readers under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       reader.fetchHourBuckets(chainId, 0n, controller.signal),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -243,6 +268,7 @@ describe('subgraph readers under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       reader.fetchMainPools(chainId, [1n], controller.signal),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -262,6 +288,7 @@ describe('price lane under a shutdown abort', () => {
           signal: controller.signal,
         }),
         controller,
+        graph,
       );
       expect(settled).toBe(controller.signal.reason);
     } finally {
@@ -276,6 +303,7 @@ describe('structure lane under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       probeIndexerReadiness(hangingUrl, REQUEST_TIMEOUT_MS, controller.signal),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -289,6 +317,8 @@ describe('structure lane under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       probeIndexerReadiness(stallingUrl, REQUEST_TIMEOUT_MS, controller.signal),
       controller,
+      stalling,
+      'response-started',
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -308,6 +338,7 @@ describe('structure lane under a shutdown abort', () => {
           signal: controller.signal,
         }),
         controller,
+        graph,
       );
       expect(settled).toBe(controller.signal.reason);
     } finally {
@@ -323,6 +354,7 @@ describe('governor reader under a shutdown abort', () => {
     const settled = await settledAfterAbort(
       createGraphGovernorReader(config).resolveGovernors(chainId, [1n], controller.signal),
       controller,
+      graph,
     );
     expect(settled).toBe(controller.signal.reason);
   });
@@ -344,6 +376,7 @@ describe.skipIf(databaseUrl === '')('rollup lane under a shutdown abort', () => 
           signal: controller.signal,
         }),
         controller,
+        graph,
       );
       expect(settled).toBe(controller.signal.reason);
     } finally {
@@ -472,7 +505,7 @@ describe.skipIf(databaseUrl === '')('treasury lane under a shutdown abort', () =
         }),
         signal: controller.signal,
       } as Parameters<typeof createTreasuryLane>[0]);
-      const settled = await settledAfterAbort(lane.pollEvents(), controller);
+      const settled = await settledAfterAbort(lane.pollEvents(), controller, graph);
       expect(settled).toBe(controller.signal.reason);
     } finally {
       await closePool(pool);
@@ -542,6 +575,7 @@ describe.skipIf(databaseUrl === '')('reconcile lane under a shutdown abort', () 
           signal: controller.signal,
         }),
         controller,
+        graph,
       );
       expect(settled).toBe(controller.signal.reason);
       // The round never wrote a report. Had its start stamp stayed, the daily

@@ -360,6 +360,8 @@ describe('loadClaimConfig', () => {
     expect(() => loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: 'mainnet' })).toThrow(
       /CLAIM_ENVIRONMENT must be testnet/,
     );
+    expect(loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: '' }).environment).toBe('testnet');
+    expect(loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: '   ' }).environment).toBe('testnet');
     expect(() => loadClaimConfig({ ...env, CLAIM_API_TOKEN: 'short' })).toThrow(
       /at least 32 bytes/,
     );
@@ -372,13 +374,18 @@ describe('loadClaimConfig', () => {
         /valid port/i,
       );
     }
-    for (const campaignId of ['0', 'abc', '1'.repeat(79)]) {
+    for (const campaignId of ['0', 'abc', '1'.repeat(79), '9'.repeat(78)]) {
       expect(() => loadClaimConfig({ ...env, CLAIM_CAMPAIGN_ID: campaignId })).toThrow(
         /CLAIM_CAMPAIGN_ID/,
       );
     }
-    for (const poolId of ['0', 'abc', '1'.repeat(79)]) {
+    for (const poolId of ['0', 'abc', '1'.repeat(79), '9'.repeat(78)]) {
       expect(() => loadClaimConfig({ ...env, CLAIM_POOL_ID: poolId })).toThrow(/CLAIM_POOL_ID/);
+    }
+    for (const key of ['CLAIM_CAMPAIGN_CAP_WEI', 'CLAIM_ETHEREUM_START_BLOCK']) {
+      expect(() => loadClaimConfig({ ...env, [key]: '9'.repeat(78) })).toThrow(
+        /uint256 decimal string/,
+      );
     }
     expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_PROVIDER: 'nope' })).toThrow(
       /CLAIM_SIGNER_PROVIDER/,
@@ -598,6 +605,12 @@ describe('loadClaimConfig', () => {
       writeFileSync(path, JSON.stringify({ chains: [ethChainJson, baseChainJson] }));
       const fromFile = loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: path }));
       expect(fromFile.chains).toHaveLength(2);
+      // An unreadable path (a directory here) is a configuration error, not a
+      // raw fs exception escaping the loader.
+      expect(() => loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: dir }))).toThrow(ClaimConfigError);
+      expect(() => loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: dir }))).toThrow(
+        /not valid JSON or a readable file path/,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

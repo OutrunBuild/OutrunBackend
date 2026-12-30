@@ -58,9 +58,11 @@ Units and null semantics:
   the whole path in `BigInt` and never goes through `Number` or floats.
 - `credit_interest` is the per-chain GenesisCredit-funded slice of
   `leverage_interest` (indexed from `Verse.totalCreditInterest`); it stays out
-  of the Genesis launch threshold. `progress_sort` is a 0–100 percentage
-  (6 dp) = `(genesis_raised + leverage_interest - credit_interest) /
-  min_total_fund × 100`; `staking_apr` is a ratio (the site multiplies by 100);
+  of the Genesis launch threshold. `progress_sort` is a percentage (6 dp,
+  normally 0–100) = `(genesis_raised + leverage_interest - credit_interest) /
+  min_total_fund × 100`; an abnormal negative real-funds result stays a legal
+  negative numeric and saturates at the `numeric(18,6)` bound;
+  `staking_apr` is a ratio (the site multiplies by 100);
   `treasury_usd` is USD with 6 dp.
 - Unknown is `NULL`, never `0` or an approximation. `size_uasset` NULL means
   never computed. A true zero is stored as `0` only where the schema defines it
@@ -195,7 +197,8 @@ from turning into one slow failure per row.
 **Pool.** All pools use `statement_timeout = 5 s` and
 `connectionTimeoutMillis = 1 s`; the worker pool is `max = 8`, shared by the
 five lanes and loopback recompute. Long scans use `queryLong` (120 s,
-`SET LOCAL jit = off`). Version guards compare rows with
+`SET LOCAL jit = off`), including the synthetic seed's single set-based insert.
+Version guards compare rows with
 `readDatabaseNowPrecise()` (microsecond precision), never a JS `Date`.
 
 ## 6. Capacity and Graph cost
@@ -615,7 +618,22 @@ The browser never receives the Claim API URL, service token, or bearer token.
   voucher chain remains queryable and reconciled. `CLAIM_ETHEREUM_ENABLED` and
   `CLAIM_BASE_ENABLED` toggle the default testnet chains; `CLAIM_CHAINS_JSON`
   is mutually exclusive with the dedicated chain env keys and rejects mixed
-  configuration.
+  configuration. The default testnet chains (shared by Claim API, Signer
+  Service, and claim-reconcile through `loadClaimPolicyConfig`) read
+  `CLAIM_CAMPAIGN_CAP_WEI` (default `160000000000000000000`),
+  `CLAIM_SOLANA_POOL_CAP_WEI` (default `25000000000000000000`),
+  `CLAIM_SOLANA_MAX_CLAIM_WEI` (default `300000000000000000000`),
+  `CLAIM_POOL_ID` (default `1`), `CLAIM_START_TIME` (default `0`), and
+  `CLAIM_END_TIME` (default `0`). Claim API `validateStartup` compares the
+  campaign/pool parameters against on-chain campaign/VoucherPool values and
+  reports `CONFIG_MISMATCH`; such issues are logged and keep signing
+  fail-closed. Signer Service compares them when a signing request arrives
+  (`validateSignerRequest`) and rejects the request with `CONFIG_MISMATCH`.
+  `claim-reconcile` loads the same shared configuration without comparing
+  campaign/pool parameters against chain state.
+  Offline `activate` falls back to `CLAIM_APPROVED_BY` and
+  `CLAIM_APPROVAL_REF` when the flags are omitted, and offline `import`,
+  `seed-fixture`, and `activate` accept only the `testnet` environment.
 - Every tracked chain requires an explicit `startBlock`; configuration without
   it fails to load. Reconciliation scans `eth_getLogs` in adaptive chunks
   starting at `CLAIM_LOG_BLOCK_RANGE` (default 2000 blocks, minimum 100), halves
@@ -766,7 +784,9 @@ The browser never receives the Claim API URL, service token, or bearer token.
   authorize a duplicate claim. Reconcile failures log redacted metadata and
   distinguish RPC failures from database errors. Claim API shutdown drains
   in-flight HTTP requests up to `CLAIM_SHUTDOWN_GRACE_MS` before forcing sockets
-  closed, then ends its pool.
+  closed, then ends its pool. Signer Service shutdown drains in-flight HTTP
+  requests for up to 20 seconds before forcing sockets closed, then ends its
+  pool and exits non-zero if the pool fails to close.
 
 `pnpm claim-api` runs the server; `pnpm signer-service` runs the independent
 signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm claim-api import

@@ -4,7 +4,13 @@ import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import { createViemChainReader, type ChainReader } from './claim/chain.ts';
-import { loadClaimConfig, ClaimConfigError, type ClaimConfig } from './claim/config.ts';
+import {
+  loadClaimConfig,
+  parseClaimCampaignId,
+  parseClaimEnvironment,
+  ClaimConfigError,
+  type ClaimConfig,
+} from './claim/config.ts';
 import { loadValidatedSnapshot } from './claim/manifest.ts';
 import { createClaimServer, type ClaimServer } from './claim/server.ts';
 import { createClaimService, type ClaimService } from './claim/service.ts';
@@ -229,7 +235,9 @@ async function runServe(
 function readFlag(args: string[], name: string): string | null {
   const index = args.indexOf(name);
   if (index < 0) return null;
-  return args[index + 1] ?? null;
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith('--')) return null;
+  return value;
 }
 
 interface ClaimCliDeps {
@@ -267,12 +275,13 @@ export async function runCli(
     await (deps.runServe !== undefined ? deps.runServe() : runServe(env, deps));
     return;
   }
-  const environment = env.CLAIM_ENVIRONMENT?.trim() || 'testnet';
+  const environment = parseClaimEnvironment(env);
   if (command === 'import') {
     const dir = args[1];
     if (dir === undefined)
       throw new ClaimConfigError('usage: import <global-dir> [--environment testnet]');
     const envName = readFlag(args, '--environment') ?? environment;
+    if (envName !== 'testnet') throw new ClaimConfigError('import is testnet only');
     const snapshot = loadValidatedSnapshot(dir, 'production');
     const result = await withPool(
       env,
@@ -340,7 +349,7 @@ export async function runCli(
     if (approvedBy.length === 0 || approvalRef.length === 0) {
       throw new ClaimConfigError('activate requires --approved-by and --approval-ref');
     }
-    const campaignId = BigInt(env.CLAIM_CAMPAIGN_ID?.trim() || '1');
+    const campaignId = parseClaimCampaignId(env);
     const snapshotId = Number(snapshotIdRaw);
     const result = await withPool(
       env,

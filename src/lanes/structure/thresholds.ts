@@ -16,12 +16,14 @@ const PROGRESS_BATCH_WRITE_SQL = `
   UPDATE verse_metrics m
   SET progress_sort = CASE
         WHEN $3::numeric <= 0 THEN NULL
-        ELSE LEAST(
-          trunc(
-            (((m.genesis_raised + m.leverage_interest - m.credit_interest) * 100000000
-              - ((m.genesis_raised + m.leverage_interest - m.credit_interest) * 100000000) % $3::numeric)
-             / $3::numeric) / 1000000, 6),
-          999999999999.999999)
+        ELSE GREATEST(
+          LEAST(
+            trunc(
+              (((m.genesis_raised + m.leverage_interest - m.credit_interest) * 100000000
+                - ((m.genesis_raised + m.leverage_interest - m.credit_interest) * 100000000) % $3::numeric)
+               / $3::numeric) / 1000000, 6),
+            999999999999.999999),
+          -999999999999.999999)
       END,
       updated_at = now()
   WHERE m.chain_id = $1 AND m.verse_id = ANY($2::numeric[])`;

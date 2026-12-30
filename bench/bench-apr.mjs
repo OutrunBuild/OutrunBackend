@@ -8,20 +8,17 @@
 // Usage: RATE=1000000 H=50000 node bench/bench-apr.mjs
 //   RATE=2000 (production) makes the round pacer-bound: H rows = H/2000 s.
 //   RATE=1000000 disables pacing and isolates the statement cost.
-import { DATABASE_URL } from './common.mjs';
+import { DATABASE_URL, requireDestructive } from './common.mjs';
 import { loadConfig } from '../src/config.ts';
 import { createDatabasePool, queryLong } from '../src/db.ts';
 import { runRollupLane } from '../src/lanes/rollup.ts';
+
+requireDestructive('bench-apr clears the bench bucket/APR state');
 
 const H = Number(process.env.H ?? 50000);
 const RATE = Number(process.env.RATE ?? 2000);
 const CHAIN = 421614;
 const now = BigInt(Math.floor(Date.now() / 1000));
-
-if (process.env.BENCH_ALLOW_DESTRUCTIVE !== '1') {
-  console.error('bench-apr clears bench tables: set BENCH_ALLOW_DESTRUCTIVE=1');
-  process.exit(1);
-}
 
 const pool = createDatabasePool(DATABASE_URL, 8);
 const config = loadConfig({
