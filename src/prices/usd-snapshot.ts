@@ -130,13 +130,9 @@ export function normalizeFeedAnswer(answer: bigint, decimals: number): bigint | 
  * zero means the round was never written; a timestamp beyond safe-integer
  * range cannot be a real one.
  */
-export function isFreshFeedRound(
-  updatedAt: bigint,
-  nowSec: number,
-  MAX_PRICE_AGE_SEC: number,
-): boolean {
+export function isFreshFeedRound(updatedAt: bigint, nowSec: number, maxAgeSec: number): boolean {
   if (updatedAt <= 0n || updatedAt > BigInt(Number.MAX_SAFE_INTEGER)) return false;
-  return nowSec - Number(updatedAt) <= MAX_PRICE_AGE_SEC;
+  return nowSec - Number(updatedAt) <= maxAgeSec;
 }
 
 /**
