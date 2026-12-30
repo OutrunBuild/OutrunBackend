@@ -29,11 +29,12 @@ export async function pollEvents(
       { error: errorMessage(error) },
       'treasury event cursor read failed; poll skipped this tick',
     );
+    const failedChains = [...new Set(feed.chains)];
     return {
       queued: 0,
       chains: feed.chains.length,
-      errors: 1,
-      errorChains: [...feed.chains],
+      errors: failedChains.length,
+      errorChains: failedChains,
     };
   }
 

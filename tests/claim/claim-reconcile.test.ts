@@ -1,6 +1,6 @@
 import type { Logger } from 'pino';
-import { Client } from 'pg';
-import { describe, expect, it } from 'vitest';
+import { Client, type Pool } from 'pg';
+import { describe, expect, it, vi } from 'vitest';
 
 import { runClaimReconcile } from '../../src/claim-reconcile.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
@@ -24,6 +24,42 @@ function noopLog(): Logger {
     debug: () => {},
   } as unknown as Logger;
 }
+
+describe('claim reconcile advisory lock', () => {
+  it('releases the client with the unlock error so a session lock cannot return to the pool', async () => {
+    const unlockError = new Error('unlock statement timed out');
+    const release = vi.fn();
+    const client = {
+      async query(sql: string) {
+        if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }], rowCount: 1 };
+        if (sql.includes('pg_advisory_unlock')) throw unlockError;
+        throw new Error(`unexpected client query: ${sql}`);
+      },
+      release,
+    };
+    const pool = {
+      async connect() {
+        return client;
+      },
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async end() {},
+    } as unknown as Pool;
+    const env = {
+      CLAIM_ENVIRONMENT: 'testnet',
+      CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+      CLAIM_ETHEREUM_START_BLOCK: '100',
+      CLAIM_BASE_START_BLOCK: '100',
+      DATABASE_URL: 'postgres://unused',
+    };
+    await expect(
+      runClaimReconcile(['--once'], env, noopLog(), { pool, readers: new Map() }),
+    ).rejects.toBe(unlockError);
+    expect(release).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledWith(unlockError);
+  });
+});
 
 describe.skipIf(!databaseUrl)('claim reconcile process', () => {
   const getPool = useDbSuite(CLAIM_TABLES);

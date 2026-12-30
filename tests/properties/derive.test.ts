@@ -36,6 +36,24 @@ describe('derive properties', () => {
     );
   });
 
+  it('negative real funds stay a legal signed decimal within the column bound', () => {
+    fc.assert(
+      fc.property(amount, amount, amount, amount, (normal, leverage, extra, threshold) => {
+        // credit > leverage makes real funds negative.
+        const credit = leverage + extra;
+        const value = progressOf(legs(normal, leverage, 0n, 0n), threshold, credit);
+        if (threshold === 0n) {
+          expect(value).toBeNull();
+          return;
+        }
+        expect(value).toMatch(/^-?\d+\.\d{6}$/);
+        expect(Math.abs(Number(value))).toBeLessThanOrEqual(999_999_999_999.999999);
+        // A negative real balance is negative unless truncation reaches zero.
+        if (normal < extra) expect(value === '0.000000' || value?.startsWith('-')).toBe(true);
+      }),
+    );
+  });
+
   it('increasing the credit slice never increases progress for fixed legs', () => {
     fc.assert(
       fc.property(amount, amount, amount, amount, (normal, credit, extra, threshold) => {

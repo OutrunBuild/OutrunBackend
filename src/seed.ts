@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { Client, type Pool } from 'pg';
 
 import { parseChainsConfig } from './config.ts';
-import { createDatabasePool } from './db.ts';
+import { createDatabasePool, DB_LONG_STATEMENT_TIMEOUT_MS } from './db.ts';
 import { logger } from './logger.ts';
 
 export type SeedOptions = {
@@ -212,7 +212,11 @@ async function main(): Promise<void> {
     throw new Error('DATABASE_URL is required');
   }
   assertLocalDatabaseTarget(databaseUrl, allowRemote);
-  const pool = createDatabasePool(databaseUrl);
+  // The single set-based seed statement is a known long scan, so the CLI opts
+  // into the elevated statement timeout while keeping the 1 s connect deadline.
+  const pool = createDatabasePool(databaseUrl, undefined, undefined, {
+    statementTimeoutMs: DB_LONG_STATEMENT_TIMEOUT_MS,
+  });
   try {
     const result = await seed(pool, { synthetic });
     logger.info(result, 'synthetic rows seeded');

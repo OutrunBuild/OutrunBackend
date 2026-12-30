@@ -735,6 +735,44 @@ describe('claim HTTP rate limiting', () => {
     });
   });
 
+  it('keeps Solana lookup replay buckets case-sensitive', async () => {
+    const fake = fakeService({
+      lookupSolanaBinding: async (body: unknown, options?: { onVerified?: OnVerified }) => {
+        const record =
+          body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+        const solanaAddress =
+          typeof record.solanaAddress === 'string' ? record.solanaAddress : SOLANA_1;
+        await options?.onVerified?.({ solanaAddress });
+        return { solanaAddress, bound: false, binding: null, voucher: null };
+      },
+    });
+    const deadline = Math.floor(Date.now() / 1_000) + 300;
+    const nonce = `0x${'21'.repeat(32)}`;
+    const config = makeConfig({ perSolanaMax: 100, globalMax: 1000 });
+    await withServer(fake, config, async (baseUrl) => {
+      // Base58 is case-sensitive: two different addresses that only differ in
+      // case must not share one lookup nonce bucket.
+      expect(
+        (
+          await post(baseUrl, '/v1/airdrop/solana/lookup', {
+            solanaAddress: SOLANA_1,
+            nonce,
+            deadline,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await post(baseUrl, '/v1/airdrop/solana/lookup', {
+            solanaAddress: SOLANA_1.toLowerCase(),
+            nonce,
+            deadline,
+          })
+        ).status,
+      ).toBe(200);
+    });
+  });
+
   it('charges only the verified merkle account and ignores extra solanaAddress fields', async () => {
     const fake = fakeService();
     const config = makeConfig({ perAddressMax: 1, perSolanaMax: 1, globalMax: 1000 });

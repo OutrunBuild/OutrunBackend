@@ -1,7 +1,7 @@
 import { recoverAddress, type Hex } from 'viem';
+import type { Logger } from 'pino';
 import { describe, expect, it } from 'vitest';
 
-import { buildBindingMessage } from '../../src/claim/auth.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
 import {
   createSignerServiceServer,
@@ -23,6 +23,7 @@ import {
   FIXTURE_EVM_1,
   FIXTURE_SOLANA,
   NOW,
+  buildBindingMessage,
   createHarness,
   fixtureAccount,
   randomNonce,
@@ -418,6 +419,73 @@ describe.skipIf(!databaseUrl)('independent signer service', () => {
     await expect(remote.signClaim?.(await merkleRequest(harness))).rejects.toMatchObject({
       code: 'SIGNER_UNAVAILABLE',
     });
+  });
+
+  it('treats non-JSON HTTP 4xx responses as a definitive signer rejection', async () => {
+    for (const status of [403, 404]) {
+      const remote = createRemoteClaimSigner({
+        baseUrl: 'http://signer-service.invalid',
+        token: API_TOKEN,
+        kind: 'evm',
+        fetchImpl: async () =>
+          new Response('<html>gateway error</html>', {
+            status,
+            headers: { 'content-type': 'text/html' },
+          }),
+      });
+      const error = await remote.getAddress().catch((caught: unknown) => caught);
+      expect(error).toMatchObject({
+        code: 'SIGNER_UNAVAILABLE',
+        definitive: true,
+        status,
+      });
+      expect(isDefinitiveSignerFailure(error)).toBe(true);
+    }
+  });
+
+  it('maps an unexpected signer failure to 503 and audits its errorCode', async () => {
+    const harness = await createHarness(getPool());
+    await insertLock(harness);
+    const infos: Array<Record<string, unknown>> = [];
+    const log = {
+      info: (object: Record<string, unknown>) => {
+        infos.push(object);
+      },
+      warn: () => {},
+      error: () => {},
+      debug: () => {},
+    } as unknown as Logger;
+    const server = createSignerServiceServer({
+      config: signerServiceConfig(),
+      claimConfig: harness.config,
+      pool: harness.pool,
+      evmSigner: {
+        getAddress: () => harness.evmSigner.getAddress(),
+        signDigest: async () => `0x${'00'.repeat(65)}` as Hex,
+        signClaim: async () => {
+          throw new Error('kms signing failed');
+        },
+      },
+      voucherSigner: harness.voucherSigner,
+      readers: new Map([
+        [11155111, harness.chains.ethereum],
+        [84532, harness.chains.base],
+      ]),
+      nowSeconds: () => NOW,
+      logger: log,
+    });
+    const port = await server.start(0, '127.0.0.1');
+    try {
+      const response = await postSign(`http://127.0.0.1:${port}`, await merkleRequest(harness));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({
+        error: { code: 'SIGNER_UNAVAILABLE' },
+      });
+      const audit = infos.filter((entry) => entry.path === '/v1/sign').at(-1);
+      expect(audit).toMatchObject({ status: 503, errorCode: 'SIGNER_UNAVAILABLE' });
+    } finally {
+      await server.close();
+    }
   });
 
   it('treats HTTP 4xx as definitive rejection and HTTP 5xx as an uncertain signer outcome', async () => {

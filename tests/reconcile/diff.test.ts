@@ -296,6 +296,51 @@ describe.skipIf(!databaseUrl)('reconcile lane: diff', () => {
     }
   });
 
+  it('derives landed_chain_ids from stored rows and their union only, not the registration request set', async () => {
+    // A brand-new verse whose registration requested A and B, but only A has
+    // landed: the stored landed set is just A, never the request set.
+    const fresh = verse({
+      chainId: CHAIN_A,
+      verseId: 50n,
+      normal: 10n * E18,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    // A single stored row whose totals already carry a ghost chain (C) with no
+    // row of its own: the union keeps the stored ghost and never adds the
+    // request-set B.
+    const ghost = verse({
+      chainId: CHAIN_A,
+      verseId: 51n,
+      normal: 10n * E18,
+      landed: [CHAIN_A, CHAIN_B],
+    });
+    const world = await setupWorld([fresh, ghost], { omniLimit: 0 });
+    try {
+      await insertFromVerse(pool, fresh);
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset)
+         VALUES ('51', 'UUSD', false, ARRAY[$1, $2]::int[], 0)`,
+        [CHAIN_A, CHAIN_C],
+      );
+      await insertFromVerse(pool, ghost);
+
+      const rows = await pool.query<{
+        verse_id: string;
+        landed_chain_ids: number[];
+        omni_complete: boolean;
+      }>(
+        `SELECT verse_id::text, landed_chain_ids, omni_complete
+         FROM verse_totals WHERE verse_id IN ('50', '51') ORDER BY verse_id`,
+      );
+      expect(rows.rows).toEqual([
+        { verse_id: '50', landed_chain_ids: [CHAIN_A], omni_complete: true },
+        { verse_id: '51', landed_chain_ids: [CHAIN_A, CHAIN_C], omni_complete: false },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('leaves a matching window untouched and reports a zero diff', async () => {
     const graphRow = verse({
       chainId: CHAIN_A,

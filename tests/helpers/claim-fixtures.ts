@@ -14,7 +14,6 @@ import type { Pool } from 'pg';
 import { generatePrivateKey, mnemonicToAccount } from 'viem/accounts';
 import { keccak256, stringToHex, type Hex } from 'viem';
 
-import { buildSolanaLookupMessage } from '../../src/claim/auth.ts';
 import type { ChainLog } from '../../src/claim/chain.ts';
 import type { EvmAddress } from '../../src/claim/chains.ts';
 import type { ClaimChainConfig, ClaimConfig } from '../../src/claim/config.ts';
@@ -91,6 +90,54 @@ const TEST_AIRDROP_ACCOUNT_LOOKUP_TYPES = {
 
 function testAirdropDomain(chainId: number) {
   return { ...TEST_AIRDROP_DOMAIN, chainId } as const;
+}
+
+// Independent copies of the binding/lookup text wire format the browser signs.
+// The service verifies with its own src/claim/auth.ts builders, so a format
+// drift on either side fails the signature tests instead of silently tracking
+// the server literal.
+export function buildBindingMessage(input: {
+  appDomain: string;
+  environment: string;
+  poolId: bigint;
+  solanaAddress: string;
+  evmAddress: EvmAddress;
+  targetChainId: number;
+  nonce: Hex;
+  deadline: number;
+}): string {
+  return [
+    'OutrunAirdropBinding',
+    'version=1',
+    `appDomain=${input.appDomain}`,
+    `environment=${input.environment}`,
+    `poolId=${input.poolId.toString()}`,
+    `solanaAddress=${input.solanaAddress}`,
+    `evmAddress=${input.evmAddress.toLowerCase()}`,
+    `targetChainId=${input.targetChainId}`,
+    `nonce=${input.nonce.toLowerCase()}`,
+    `deadline=${input.deadline}`,
+  ].join('\n');
+}
+
+export function buildSolanaLookupMessage(input: {
+  appDomain: string;
+  environment: string;
+  poolId: bigint;
+  solanaAddress: string;
+  nonce: Hex;
+  deadline: number;
+}): string {
+  return [
+    'OutrunAirdropLookup',
+    'version=1',
+    `appDomain=${input.appDomain}`,
+    `environment=${input.environment}`,
+    `poolId=${input.poolId.toString()}`,
+    `solanaAddress=${input.solanaAddress}`,
+    `nonce=${input.nonce.toLowerCase()}`,
+    `deadline=${input.deadline}`,
+  ].join('\n');
 }
 
 export const CLAIM_TABLES = [

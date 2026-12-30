@@ -4,7 +4,12 @@ import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 
 import { createViemChainReader, type ChainReader } from './claim/chain.ts';
-import { loadClaimConfig, ClaimConfigError, type ClaimConfig } from './claim/config.ts';
+import {
+  loadClaimConfig,
+  parseClaimEnvironment,
+  ClaimConfigError,
+  type ClaimConfig,
+} from './claim/config.ts';
 import { loadValidatedSnapshot } from './claim/manifest.ts';
 import { createClaimServer, type ClaimServer } from './claim/server.ts';
 import { createClaimService, type ClaimService } from './claim/service.ts';
@@ -270,11 +275,7 @@ export async function runCli(
     await (deps.runServe !== undefined ? deps.runServe() : runServe(env, deps));
     return;
   }
-  const environmentRaw = env.CLAIM_ENVIRONMENT?.trim() || 'testnet';
-  if (environmentRaw !== 'testnet') {
-    throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
-  }
-  const environment = environmentRaw;
+  const environment = parseClaimEnvironment(env);
   if (command === 'import') {
     const dir = args[1];
     if (dir === undefined)

@@ -28,9 +28,13 @@ const batchSize = Number(process.argv[4] ?? 100);
 const readers = Number(process.argv[5] ?? 1);
 const durationSec = Number(process.argv[6] ?? 0);
 
+if (!Number.isSafeInteger(verses) || verses < 0) {
+  console.error(`verses must be a non-negative integer, got ${process.argv[2] ?? ''}`);
+  process.exit(1);
+}
 // verses=0 runs only the read probe (read-only pool); any other run executes
 // the real price lane and mutates verse data on DATABASE_URL.
-if (verses > 0) requireDestructive('bench-price-lane runs the real price lane');
+if (verses !== 0) requireDestructive('bench-price-lane runs the real price lane');
 
 const pool = new Pool({
   connectionString: DATABASE_URL,

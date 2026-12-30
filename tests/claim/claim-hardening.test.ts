@@ -9,7 +9,6 @@ import type { Hex } from 'viem';
 import { generatePrivateKey } from 'viem/accounts';
 import { describe, expect, it } from 'vitest';
 
-import { buildBindingMessage } from '../../src/claim/auth.ts';
 import { loadClaimConfig } from '../../src/claim/config.ts';
 import { voucherIdFor } from '../../src/claim/merkle.ts';
 import {
@@ -42,6 +41,7 @@ import {
   NOW,
   buildChains,
   buildConfig,
+  buildBindingMessage,
   buildSolanaLookupRequest,
   createHarness,
   fixtureAccount,

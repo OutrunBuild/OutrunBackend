@@ -502,11 +502,17 @@ export async function insertFromVerse(
             COALESCE(t.landed_chain_ids, ARRAY[]::int[]) AS landed_chain_ids
      FROM verse_metrics m
      LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
-     WHERE m.verse_id = $1::numeric AND m.chain_id <> $2`,
-    [verseIdStr, graphRow.chainId],
+     WHERE m.verse_id = $1::numeric`,
+    [verseIdStr],
+  );
+  const { rows: storedTotals } = await pool.query<{ landed_chain_ids: number[] }>(
+    `SELECT COALESCE(landed_chain_ids, ARRAY[]::int[]) AS landed_chain_ids
+     FROM verse_totals WHERE verse_id = $1::numeric`,
+    [verseIdStr],
   );
   const siblingByChain = new Map(siblings.map((row) => [row.chain_id, row]));
   const landed = new Set<number>([graphRow.chainId]);
+  for (const chainId of storedTotals[0]?.landed_chain_ids ?? []) landed.add(chainId);
   for (const sibling of siblings) {
     landed.add(sibling.chain_id);
     for (const chainId of sibling.landed_chain_ids) landed.add(chainId);

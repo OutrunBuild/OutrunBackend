@@ -3,6 +3,7 @@
 import { queryLongWithRetry as queryLongOnce } from '../../db.ts';
 import { recordTreasurySummary } from '../../health/records.ts';
 
+import { MIN_BUDGET_PER_SECOND } from './constants.ts';
 import { EMPTY_NOTE, errorMessage, pricesJson, readLaneNote, whitelistJson } from './notes.ts';
 import { runRotation } from './rotation.ts';
 import type { TreasuryLaneConfig, TreasuryLaneDeps, TreasuryRefreshResult } from './types.ts';
@@ -89,10 +90,12 @@ export async function refreshValuation(
     const intervalMs = Math.max(config.configuredIntervalMs, lastDurationMs * 2);
     logIntervalGrowth(config, previous.intervalMs, intervalMs, lastDurationMs);
     // The budget is a derived contract value, never a placeholder: a note
-    // without it recomputes it from the current row count.
+    // without it (or below the floor persisted by an older/broken note)
+    // recomputes it from the current row count.
     const budgetPerSecond =
-      previous.budgetPerSecond ??
-      treasuryBudgetPerSecond(await countTotalsRows(deps), config.targetCycleSeconds);
+      previous.budgetPerSecond === null || previous.budgetPerSecond < MIN_BUDGET_PER_SECOND
+        ? treasuryBudgetPerSecond(await countTotalsRows(deps), config.targetCycleSeconds)
+        : previous.budgetPerSecond;
     const skipped: TreasuryRefreshResult = {
       candidates: 0,
       written: 0,

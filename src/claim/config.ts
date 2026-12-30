@@ -453,11 +453,18 @@ function defaultTestnetChains(env: Record<string, string | undefined>): ClaimCha
   );
 }
 
-export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
-  const environmentRaw = env.CLAIM_ENVIRONMENT?.trim() ?? 'testnet';
-  if (environmentRaw !== 'testnet') {
+/** Shared CLAIM_ENVIRONMENT parsing: blank falls back to testnet, anything else is rejected. */
+export function parseClaimEnvironment(env: Record<string, string | undefined>): 'testnet' {
+  const raw = env.CLAIM_ENVIRONMENT?.trim();
+  const environment = raw === undefined || raw.length === 0 ? 'testnet' : raw;
+  if (environment !== 'testnet') {
     throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
   }
+  return environment;
+}
+
+export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
+  parseClaimEnvironment(env);
   const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
   const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
   if (

@@ -13,6 +13,7 @@ import {
   type TreasuryPriceSnapshot,
 } from '../../src/metrics/treasury-assets.ts';
 import { createTreasuryLane } from '../../src/lanes/treasury.ts';
+import { TREASURY_LANE_ID } from '../../src/health/records.ts';
 import {
   CHAIN_A,
   CHAIN_B,
@@ -566,6 +567,48 @@ describe.skipIf(!databaseUrl)('treasury lane: revaluation', () => {
       expect(updates).toHaveLength(0);
       // The stored value survives untouched (the pass never read a row).
       expect((await treasuryRow(pool, 61n))?.treasury_usd).toBe('25000.000000');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('recomputes a stale below-floor budget in the skip branch instead of keeping 0', async () => {
+    const world = setupWorld({ [CHAIN_A]: { ETH: 2500n * USD_SCALE, BNB: null } });
+    try {
+      await seedRow(pool, {
+        verseId: 68n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        assets: { UUSD: (100n * 10n ** 18n).toString() },
+      });
+      const first = await world.lane.refreshValuation();
+      expect(first).toMatchObject({ written: 1 });
+
+      // Simulate a persisted note with a placeholder budget from before the
+      // floor contract; the same price hash enters the skip branch next pass.
+      const { rows } = await pool.query<{ note: string }>(
+        'SELECT note FROM service_heartbeat WHERE id = $1',
+        [TREASURY_LANE_ID],
+      );
+      const note = JSON.parse(rows[0]!.note) as Record<string, unknown>;
+      await pool.query('UPDATE service_heartbeat SET note = $2 WHERE id = $1', [
+        TREASURY_LANE_ID,
+        JSON.stringify({ ...note, budgetPerSecond: 0 }),
+      ]);
+
+      const second = await world.lane.refreshValuation();
+      expect(second).toMatchObject({
+        skippedUnchangedPrices: true,
+        skipped: true,
+      });
+      expect(second.budgetPerSecond).toBeGreaterThanOrEqual(10);
+      const { rows: after } = await pool.query<{ note: string }>(
+        'SELECT note FROM service_heartbeat WHERE id = $1',
+        [TREASURY_LANE_ID],
+      );
+      expect((JSON.parse(after[0]!.note) as { budgetPerSecond: number }).budgetPerSecond).toBe(
+        second.budgetPerSecond,
+      );
     } finally {
       await world.pool.end();
     }
