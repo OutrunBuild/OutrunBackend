@@ -208,6 +208,7 @@ export async function runCandleLane(deps: CandleLaneDeps): Promise<CandleLaneRes
         [...hourTargetMap.values()],
         pacer,
         deps.signal,
+        { pruneEmptyHours: removedHours.length > 0 },
       );
 
       await advanceCandleSyncState(client, chainId, {

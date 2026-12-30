@@ -91,6 +91,9 @@ export function createCandleGraphReader(
   config: Config,
   whitelist: Config['treasuryWhitelist'] = config.treasuryWhitelist,
 ): CandleGraphReader {
+  // Positive-only cache keyed by "${chainId}:${poolId}"; misses stay uncached so fail-closed guards re-query.
+  const metaCache = new Map<string, CandlePoolMeta>();
+
   return {
     async fetchMainPoolSwaps(chainId, fromTimestampSec, signal) {
       const out: RawCandleSwap[] = [];
@@ -148,7 +151,7 @@ export function createCandleGraphReader(
       return { swaps: out, truncated };
     },
 
-    async fetchPoolMetas(chainId, poolIds, verseIds, signal) {
+    async fetchPoolMetas(chainId, poolIds, _verseIds, signal) {
       const out = new Map<string, CandlePoolMeta>();
       if (poolIds.length === 0) return out;
 
@@ -156,9 +159,18 @@ export function createCandleGraphReader(
       const rawPools: PoolsMetaBody['pools'] = [];
 
       const uniquePools = [...new Set(poolIds.map((id) => id.toLowerCase()))];
-      const uniqueVerses = [...new Set(verseIds.map((id) => id.toString()))];
+      const uncachedPools: string[] = [];
+      for (const poolId of uniquePools) {
+        const cached = metaCache.get(`${chainId}:${poolId}`);
+        if (cached !== undefined) {
+          out.set(poolId, cached);
+        } else {
+          uncachedPools.push(poolId);
+        }
+      }
+      if (uncachedPools.length === 0) return out;
 
-      for (const poolChunk of chunked(uniquePools, GRAPH_PAGE_MAX)) {
+      for (const poolChunk of chunked(uncachedPools, GRAPH_PAGE_MAX)) {
         signal?.throwIfAborted();
         const data = (await executeRaw(
           config,
@@ -176,6 +188,11 @@ export function createCandleGraphReader(
           rawPools.push(pool);
         }
       }
+
+      const uniqueVerses = [
+        ...new Set(rawPools.flatMap((pool) => (pool.verseId === null ? [] : [pool.verseId]))),
+      ];
+      if (uniqueVerses.length === 0) return out;
 
       for (const verseChunk of chunked(uniqueVerses, GRAPH_PAGE_MAX)) {
         signal?.throwIfAborted();
@@ -202,8 +219,9 @@ export function createCandleGraphReader(
         if (uAsset === undefined) continue;
         const resolvedUAssetDecimals = resolveUAssetDecimals(whitelist, chainId, uAsset);
         if (resolvedUAssetDecimals === null) continue;
-        out.set(pool.poolId.toLowerCase(), {
-          poolId: pool.poolId.toLowerCase(),
+        const poolId = pool.poolId.toLowerCase();
+        const meta: CandlePoolMeta = {
+          poolId,
           verseId: BigInt(pool.verseId),
           currency0: pool.currency0.toLowerCase(),
           currency1: pool.currency1.toLowerCase(),
@@ -211,7 +229,9 @@ export function createCandleGraphReader(
           startPriceX96: pool.startPriceX96 === null ? null : BigInt(pool.startPriceX96),
           memecoinDecimals: 18,
           uAssetDecimals: resolvedUAssetDecimals,
-        });
+        };
+        metaCache.set(`${chainId}:${poolId}`, meta);
+        out.set(poolId, meta);
       }
       return out;
     },
