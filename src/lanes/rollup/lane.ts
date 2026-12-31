@@ -38,7 +38,13 @@ import { GRAPH_PAGE_MAX, GraphError } from '../../ingest/graph.ts';
 import { logger as defaultLogger } from '../../logger.ts';
 import { createSharedWritePacer } from '../../pacing.ts';
 
-import { applyAprDecay, createAprWriter, errorMessage, readAprState } from './apr.ts';
+import {
+  applyAprDecay,
+  createAprWriter,
+  errorMessage,
+  readAprState,
+  readAprStateBatch,
+} from './apr.ts';
 import {
   APR_FAILURE_THRESHOLD,
   APR_WATERMARK_OVERLAP_SECONDS,
@@ -146,12 +152,28 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   let decayGateOpen = false;
   let decayGateUnknown = false;
   const writeAprPage = createAprWriter(ctx);
+  let aprStates: Map<number, AprState> | null = null;
+  if (deps.config.chains.length > 0) {
+    deps.signal?.throwIfAborted();
+    try {
+      aprStates = await readAprStateBatch(deps.pool, deps.config.chains);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error;
+      log.debug(
+        { chains: deps.config.chains, error: errorMessage(error) },
+        'rollup lane APR state batch read failed; falling back to per-chain reads',
+      );
+    }
+  }
 
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
     let state: AprState | null;
     try {
-      state = await readAprState(deps.pool, chainId);
+      state =
+        aprStates === null
+          ? await readAprState(deps.pool, chainId)
+          : (aprStates.get(chainId) ?? null);
       if (state === null) {
         const inserted = await query<{ chain_id: number }>(
           deps.pool,

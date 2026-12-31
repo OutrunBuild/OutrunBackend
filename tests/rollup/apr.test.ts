@@ -1268,12 +1268,19 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
       );
 
       const realPool = world.pool;
+      let failBatchRead = true;
       let failStateRead = true;
       const flakyPool = {
         query: (text: string, params?: unknown[]) => {
-          if (failStateRead && text.includes('FROM rollup_apr_state') && params?.[0] === CHAIN_A) {
-            failStateRead = false;
-            throw new Error('state read failed (test)');
+          if (text.includes('FROM rollup_apr_state')) {
+            if (failBatchRead && Array.isArray(params?.[0])) {
+              failBatchRead = false;
+              throw new Error('state batch read failed (test)');
+            }
+            if (failStateRead && params?.[0] === CHAIN_A) {
+              failStateRead = false;
+              throw new Error('state read failed (test)');
+            }
           }
           return realPool.query(text, params as unknown[]);
         },
@@ -1396,13 +1403,17 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
     const world = await setupWorld();
     let phase = 1;
     const stateReads: number[] = [];
+    const stateBatchReads: number[] = [];
     const stateInserts: string[] = [];
     const mergedUpdates: { phase: number; rowCount: number | null }[] = [];
     const original = world.pool.query.bind(world.pool);
     vi.spyOn(world.pool, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
       const result = await original(text as never, params as never);
       const sql = String(text);
-      if (sql.includes('FROM rollup_apr_state WHERE chain_id')) stateReads.push(phase);
+      if (sql.includes('FROM rollup_apr_state')) {
+        if (sql.includes('WHERE chain_id = ANY')) stateBatchReads.push(phase);
+        else stateReads.push(phase);
+      }
       if (sql.includes('INSERT INTO rollup_apr_state')) stateInserts.push(sql);
       if (sql.includes('SET changed_through = COALESCE')) {
         mergedUpdates.push({ phase, rowCount: result.rowCount ?? null });
@@ -1411,7 +1422,8 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
     }) as typeof world.pool.query);
     try {
       await world.run();
-      expect(stateReads.filter((entry) => entry === 1)).toHaveLength(3);
+      expect(stateBatchReads.filter((entry) => entry === 1)).toHaveLength(1);
+      expect(stateReads).toHaveLength(0);
       expect(stateInserts).toHaveLength(3);
       expect(stateInserts.every((sql) => sql.includes('RETURNING chain_id'))).toBe(true);
       expect(
