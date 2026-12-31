@@ -87,9 +87,9 @@ export async function queryLong<Row extends QueryResultRow>(
 ): Promise<QueryResult<Row>> {
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await client.query(`SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}`);
-    await client.query('SET LOCAL jit = off');
+    await client.query(
+      `BEGIN; SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}; SET LOCAL jit = off`,
+    );
     const result = await client.query<Row>(sql, params as unknown[]);
     await client.query('COMMIT');
     return result;
