@@ -62,7 +62,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 健康告警 | `pnpm health:alert`（healthchecks.io ping；可选 webhook/Telegram；`--dry-run`） |
 | 合成种子 | `pnpm seed --synthetic=<rows>`（必填；默认只允许本地库，远端需 `--allow-remote` 或 `SEED_ALLOW_REMOTE=1`） |
 
-- 本仓没有 `pnpm gates`、skill 路由。内环是 `pnpm check`（typecheck + lint + invariants + test）；交付前 `pnpm verify`（同一组检查 + coverage）。CI（`.github/workflows/ci.yml`）跑 `pnpm audit:deps`、`pnpm verify`、gitleaks security job、Docker 镜像构建与 `docker compose ... config` 校验，并上传覆盖率产物。
+- 本仓没有 `pnpm gates`、skill 路由。内环是 `pnpm check`（typecheck + lint + invariants + test）；交付前 `pnpm verify`（同一组检查 + coverage）。CI（`.github/workflows/ci.yml`）跑 `pnpm audit:deps`、`pnpm verify`、Docker 镜像构建与 `docker compose ... config` 校验，并上传覆盖率产物；密钥扫描由 GitHub 原生 Secret Scanning 与 Push Protection 负责。
 - 跨仓契约 fixture 在 `contracts/`，由 `tests/contracts/` 守护；前端 vendored 副本在 `../OutrunDapp/contracts/outrun-backend/`，`pnpm invariants` 在两个 checkout 都存在时逐文件对比。
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
 - 测试按域放在 `tests/`（`tests/price/`、`tests/structure/`、`tests/worker/`、`tests/reconcile/`、`tests/treasury/`、`tests/rollup/`、`tests/properties/`、`tests/contracts/`、`tests/claim/`），跨域套件在顶层（如 `tests/derive.test.ts`、`tests/recompute.test.ts`、`tests/migrations.test.ts`、`tests/docs.test.ts`）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
