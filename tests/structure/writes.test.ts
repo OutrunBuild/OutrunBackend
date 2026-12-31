@@ -524,6 +524,234 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       await world.pool.end();
     }
   });
+
+  it('updates omni_as_of without enqueueing dirty(price) on unchanged verses', async () => {
+    const verses = Array.from({ length: 10 }, (_, index) =>
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: BigInt(101 + index),
+        ts: 1_700_000_100n,
+        normal: 10n * E18,
+        holders: 3,
+      }),
+    );
+    const world = await setupWorld(verses);
+    setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
+    for (let index = 0; index < 10; index += 1) {
+      world.rpc.memecoinOf.set(String(101 + index), MEMECOIN_V7);
+    }
+    world.rpc.supplyOf.set(MEMECOIN_V7, 50n * E18);
+
+    try {
+      await world.run();
+      await world.run();
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query("UPDATE verse_totals SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query('DELETE FROM dirty');
+      await pool.query('UPDATE sync_state SET last_activity_ts = 1700000200 WHERE chain_id = $1', [
+        CHAIN_A,
+      ]);
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 101, 'price', 5, now() + interval '1 hour')`,
+        [CHAIN_A],
+      );
+
+      let enqueueOrReviveCalls = 0;
+      const baseDirty = world.deps.dirty;
+      const replay = await runStructureLane({
+        ...world.deps,
+        dirty: {
+          ...baseDirty,
+          async enqueueOrReviveDirty(refs) {
+            enqueueOrReviveCalls += refs.length;
+            await baseDirty.enqueueOrReviveDirty?.(refs);
+          },
+        },
+      });
+
+      expect(replay).toEqual({ scanned: 10, written: 10 });
+      expect(enqueueOrReviveCalls).toBe(0);
+      const counts = await pool.query<{ vm: string; vt: string; as_of_200: string }>(
+        `SELECT
+           (SELECT count(*)::text FROM verse_metrics WHERE updated_at > '2025-01-01T00:00:00Z') AS vm,
+           (SELECT count(*)::text FROM verse_totals WHERE updated_at > '2025-01-01T00:00:00Z') AS vt,
+           (SELECT count(*)::text FROM verse_totals WHERE EXTRACT(EPOCH FROM omni_as_of)::bigint = 1700000200) AS as_of_200`,
+      );
+      expect(counts.rows[0]).toEqual({ vm: '0', vt: '10', as_of_200: '10' });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '101', lane: 'price', attempts: 5, last_error: null },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('enqueues dirty(price) on verse_totals insert, raise_asset change, and landed_chain_ids expansion, but skips omni-only updates', async () => {
+    const verses = [
+      fakeVerse({
+        chainId: CHAIN_A,
+        verseId: 120n,
+        ts: 1_700_000_100n,
+        normal: 10n * E18,
+        holders: 3,
+      }),
+    ];
+    const world = await setupWorld(verses);
+    setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
+    world.rpc.memecoinOf.set('120', MEMECOIN_V7);
+    world.rpc.supplyOf.set(MEMECOIN_V7, 50n * E18);
+
+    try {
+      await world.run();
+      await world.run();
+
+      // omni_holders / size_uasset-only rewrite on verse_totals skips dirty(price).
+      await pool.query('DELETE FROM dirty');
+      await pool.query(
+        "UPDATE verse_totals SET size_uasset = 0, omni_holders = 999, updated_at = '2025-01-01T00:00:00Z' WHERE verse_id = '120'",
+      );
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await world.run();
+      expect(await dirtyRows(pool)).toEqual([]);
+      expect(await metricsRow(pool, 120n, CHAIN_A)).toMatchObject({
+        size_uasset: (10n * E18).toString(),
+        omni_holders: 3,
+      });
+
+      // Missing verse_totals row (verse_metrics unchanged) inserts totals and enqueues dirty(price).
+      await pool.query('DELETE FROM dirty');
+      await pool.query("DELETE FROM verse_totals WHERE verse_id = '120'");
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await world.run();
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '120', lane: 'price', attempts: 0, last_error: null },
+      ]);
+
+      // Expanding landed_chain_ids via a sibling row enqueues dirty(price) without rewriting CHAIN_A verse_metrics.
+      await pool.query('DELETE FROM dirty');
+      await pool.query("UPDATE verse_metrics SET updated_at = '2025-01-01T00:00:00Z'");
+      await pool.query(
+        `INSERT INTO verse_metrics (verse_id, chain_id, stage, genesis_raised, leverage_interest, local_holders)
+         VALUES ('120', $1, 'genesis', 0, 0, 2)`,
+        [CHAIN_B],
+      );
+      await world.run();
+      expect(await metricsRow(pool, 120n, CHAIN_A)).toMatchObject({
+        landed_chain_ids: [CHAIN_B, CHAIN_A],
+      });
+      const vmChanged = await pool.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM verse_metrics
+         WHERE chain_id = $1 AND updated_at > '2025-01-01T00:00:00Z'`,
+        [CHAIN_A],
+      );
+      expect(vmChanged.rows[0]?.count).toBe('0');
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '120', lane: 'price', attempts: 0, last_error: null },
+      ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('rolls back verse_totals and verse_metrics atomically when dirty(price) enqueue fails, then enqueues on retry', async () => {
+    const verses = [
+      fakeVerse({ chainId: CHAIN_A, verseId: 130n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ];
+    const world = await setupWorld(verses);
+    setThreshold(world.rpc, LAUNCHER_A, UUSD, 20n * E18);
+    world.rpc.memecoinOf.set('130', MEMECOIN_V7);
+    world.rpc.supplyOf.set(MEMECOIN_V7, 50n * E18);
+
+    try {
+      await world.run();
+      await pool.query('DELETE FROM dirty');
+      await pool.query(`UPDATE verse_totals SET raise_asset = $1 WHERE verse_id = '130'`, [UUSD]);
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 130, 'structure', 0, now())`,
+        [CHAIN_A],
+      );
+      await pool.query(`
+        CREATE OR REPLACE FUNCTION fail_price_dirty_trigger() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.lane = 'price' THEN
+            RAISE EXCEPTION 'injected dirty(price) failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER fail_price_dirty
+        BEFORE INSERT OR UPDATE ON dirty
+        FOR EACH ROW EXECUTE FUNCTION fail_price_dirty_trigger();
+      `);
+
+      // Case 1: verse_totals-only change rolls back atomically; dirty(structure) stays queued.
+      await world.run();
+      expect(await metricsRow(pool, 130n, CHAIN_A)).toMatchObject({ raise_asset: UUSD });
+      expect(await dirtyRows(pool)).toEqual([
+        {
+          chain_id: CHAIN_A,
+          verse_id: '130',
+          lane: 'structure',
+          attempts: 1,
+          last_error: expect.stringContaining('injected dirty(price) failure'),
+        },
+      ]);
+
+      await pool.query('DROP TRIGGER fail_price_dirty ON dirty');
+      await pool.query("UPDATE dirty SET next_attempt_at = now() WHERE lane = 'structure'");
+      await world.run();
+      expect(await metricsRow(pool, 130n, CHAIN_A)).toMatchObject({ raise_asset: 'UUSD' });
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '130', lane: 'price', attempts: 0, last_error: null },
+      ]);
+
+      // Case 2: verse_metrics-only change rolls back atomically; dirty(structure) retries cleanly.
+      await pool.query('DELETE FROM dirty');
+      const nextEnd = (BigInt(verses[0]!.endTime) + 120n).toString();
+      const prevEnd = verses[0]!.endTime;
+      verses[0]!.endTime = nextEnd;
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, 130, 'structure', 0, now())`,
+        [CHAIN_A],
+      );
+      await pool.query(`
+        CREATE TRIGGER fail_price_dirty
+        BEFORE INSERT OR UPDATE ON dirty
+        FOR EACH ROW EXECUTE FUNCTION fail_price_dirty_trigger();
+      `);
+
+      await world.run();
+      expect(epochOf((await metricsRow(pool, 130n, CHAIN_A))?.ends_at ?? null)).toBe(
+        Number(prevEnd),
+      );
+      expect(await dirtyRows(pool)).toEqual([
+        {
+          chain_id: CHAIN_A,
+          verse_id: '130',
+          lane: 'structure',
+          attempts: 1,
+          last_error: expect.stringContaining('injected dirty(price) failure'),
+        },
+      ]);
+
+      await pool.query('DROP TRIGGER fail_price_dirty ON dirty');
+      await pool.query("UPDATE dirty SET next_attempt_at = now() WHERE lane = 'structure'");
+      await world.run();
+      expect(epochOf((await metricsRow(pool, 130n, CHAIN_A))?.ends_at ?? null)).toBe(
+        Number(nextEnd),
+      );
+      expect(await dirtyRows(pool)).toEqual([
+        { chain_id: CHAIN_A, verse_id: '130', lane: 'price', attempts: 0, last_error: null },
+      ]);
+    } finally {
+      await pool.query('DROP TRIGGER IF EXISTS fail_price_dirty ON dirty');
+      await pool.query('DROP FUNCTION IF EXISTS fail_price_dirty_trigger()');
+      await world.pool.end();
+    }
+  });
 });
 
 afterEach(async () => {
