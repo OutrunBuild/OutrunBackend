@@ -38,7 +38,13 @@ import { GRAPH_PAGE_MAX, GraphError } from '../../ingest/graph.ts';
 import { logger as defaultLogger } from '../../logger.ts';
 import { createSharedWritePacer } from '../../pacing.ts';
 
-import { applyAprDecay, createAprWriter, errorMessage, readAprState } from './apr.ts';
+import {
+  applyAprDecay,
+  createAprWriter,
+  enqueueMissingVerseRows,
+  errorMessage,
+  readAprState,
+} from './apr.ts';
 import {
   APR_FAILURE_THRESHOLD,
   APR_WATERMARK_OVERLAP_SECONDS,
@@ -221,7 +227,11 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
           incrementalOk = false;
           break;
         }
-        const settled = outcome.ok && outcome.missingQueued === 0;
+        let settled = outcome.ok;
+        if (outcome.noWrite.length > 0) {
+          const queued = await enqueueMissingVerseRows(ctx, chainId, outcome.noWrite);
+          if (queued > 0) settled = false;
+        }
         if (!settled) {
           pageSettled = false;
           if (outcome.minUnsettleAnchor !== null) {
@@ -364,7 +374,11 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
             chainFailed = true;
             break;
           }
-          const settled = outcome.ok && outcome.missingQueued === 0;
+          let settled = outcome.ok;
+          if (outcome.noWrite.length > 0) {
+            const queued = await enqueueMissingVerseRows(ctx, chainId, outcome.noWrite);
+            if (queued > 0) settled = false;
+          }
           if (!settled) {
             // Retry this page from its start next round: rows already written are
             // idempotent, and the degraded row is excluded from the decay.
