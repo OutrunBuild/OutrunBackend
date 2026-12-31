@@ -26,17 +26,7 @@ import {
   verifySignRequestUserSignature,
   type ClaimSigner,
 } from './signer.ts';
-import {
-  findActiveChainLease,
-  findActiveSnapshot,
-  findBinding,
-  findClaimRecord,
-  findEligibleAllocation,
-  findLock,
-  findSolanaAllocationByVoucherId,
-  findVoucherRecord,
-  type SnapshotRow,
-} from './store.ts';
+import type { SnapshotRow } from './store.ts';
 
 const DEFAULT_SIGNER_SERVICE_HOST = '127.0.0.1';
 const DEFAULT_SIGNER_SERVICE_PORT = 4180;
@@ -283,7 +273,7 @@ function requireReader(deps: SignerServiceDeps, chainId: number): ChainReader {
 function assertCampaignConfiguration(
   chain: ClaimChainConfig,
   campaign: MerkleCampaignView,
-  snapshot: SnapshotRow,
+  snapshot: Pick<SnapshotRow, 'evmTotalWei' | 'merkleRoot'>,
   evmSignerAddress: EvmAddress,
 ): void {
   if (campaign.credit !== chain.credit) {
@@ -313,7 +303,7 @@ function assertVoucherPoolConfiguration(
   chain: ClaimChainConfig,
   poolConfig: ClaimVoucherPoolConfig,
   voucherPool: VoucherPoolView,
-  snapshot: SnapshotRow,
+  snapshot: Pick<SnapshotRow, 'solanaTotalWei' | 'solanaPoolId'>,
   voucherSignerAddress: EvmAddress,
 ): void {
   if (voucherPool.credit !== chain.credit) {
@@ -347,6 +337,97 @@ interface SignerIdentities {
   voucherAddress: EvmAddress;
 }
 
+type MerkleSignerLookupRow = {
+  snapshot_evm_total_wei: string;
+  snapshot_merkle_root: string;
+  allocation_account: string | null;
+  allocation_amount_wei: string | null;
+  lock_account: string | null;
+  lock_target_chain_id: number | null;
+  lease_account: string | null;
+  lease_target_chain_id: number | null;
+  lease_nonce: string | null;
+  lease_deadline: string | null;
+  claim_record_account: string | null;
+};
+
+type VoucherSignerLookupRow = {
+  snapshot_solana_total_wei: string;
+  snapshot_solana_pool_id: string;
+  allocation_solana_pubkey: Buffer | null;
+  allocation_solana_address: string | null;
+  allocation_amount_wei: string | null;
+  binding_solana_pubkey: Buffer | null;
+  binding_environment: string | null;
+  binding_pool_id: string | null;
+  binding_evm_address: string | null;
+  binding_app_domain: string | null;
+  binding_target_chain_id: number | null;
+  binding_nonce: string | null;
+  binding_deadline: string | null;
+  binding_evm_signature: string | null;
+  binding_solana_signature: string | null;
+  voucher_record_voucher_id: string | null;
+};
+
+const MERKLE_SIGNER_LOOKUP_SQL = `
+  SELECT
+    s.evm_total_wei::text AS snapshot_evm_total_wei,
+    s.merkle_root AS snapshot_merkle_root,
+    a.account AS allocation_account,
+    a.amount_wei::text AS allocation_amount_wei,
+    l.account AS lock_account,
+    l.target_chain_id AS lock_target_chain_id,
+    le.account AS lease_account,
+    le.target_chain_id AS lease_target_chain_id,
+    le.nonce AS lease_nonce,
+    le.deadline::text AS lease_deadline,
+    cr.account AS claim_record_account
+  FROM claim_snapshot s
+  LEFT JOIN claim_evm_allocation a
+    ON a.environment = s.environment AND a.campaign_id = s.campaign_id AND a.account = $3
+  LEFT JOIN claim_chain_lock l
+    ON l.environment = s.environment AND l.campaign_id = s.campaign_id AND l.account = $3
+  LEFT JOIN claim_chain_lease le
+    ON le.environment = s.environment AND le.campaign_id = s.campaign_id AND le.account = $3
+   AND le.deadline > $4::bigint
+   AND l.account IS NULL
+  LEFT JOIN claim_record cr
+    ON cr.environment = s.environment AND cr.campaign_id = s.campaign_id AND cr.account = $3
+   AND cr.orphaned_at IS NULL
+   AND (l.account IS NOT NULL OR le.account IS NOT NULL)
+  WHERE s.environment = $1 AND s.campaign_id = $2::numeric AND s.active = true`;
+
+const VOUCHER_SIGNER_LOOKUP_SQL = `
+  SELECT
+    s.solana_total_wei::text AS snapshot_solana_total_wei,
+    s.solana_pool_id::text AS snapshot_solana_pool_id,
+    sa.solana_pubkey AS allocation_solana_pubkey,
+    sa.solana_address AS allocation_solana_address,
+    sa.amount_wei::text AS allocation_amount_wei,
+    b.solana_pubkey AS binding_solana_pubkey,
+    b.environment AS binding_environment,
+    b.pool_id::text AS binding_pool_id,
+    b.evm_address AS binding_evm_address,
+    b.app_domain AS binding_app_domain,
+    b.target_chain_id AS binding_target_chain_id,
+    b.nonce AS binding_nonce,
+    b.deadline::text AS binding_deadline,
+    b.evm_signature AS binding_evm_signature,
+    b.solana_signature AS binding_solana_signature,
+    vr.voucher_id AS voucher_record_voucher_id
+  FROM claim_snapshot s
+  LEFT JOIN claim_solana_allocation sa
+    ON sa.environment = s.environment AND sa.pool_id = $3::numeric AND sa.voucher_id = $4
+  LEFT JOIN solana_binding b
+    ON b.environment = s.environment AND b.pool_id = $3::numeric
+   AND b.solana_pubkey = sa.solana_pubkey
+  LEFT JOIN voucher_record vr
+    ON vr.environment = s.environment AND vr.pool_id = $3::numeric AND vr.voucher_id = $4
+   AND vr.orphaned_at IS NULL
+   AND sa.solana_pubkey IS NOT NULL
+  WHERE s.environment = $1 AND s.campaign_id = $2::numeric AND s.active = true`;
+
 async function validateSignerRequest(
   request: ReturnType<typeof parseClaimSignRequest>,
   deps: SignerServiceDeps,
@@ -370,51 +451,36 @@ async function validateSignerRequest(
     throw new ClaimError('INVALID_SIGNATURE', 'user signature does not match sign request');
   }
 
-  const snapshot = await findActiveSnapshot(
-    deps.pool,
-    deps.claimConfig.environment,
-    deps.claimConfig.campaignId,
-  );
-  if (snapshot === null) {
-    throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'active snapshot is unavailable');
-  }
-
   if (request.kind === 'merkle') {
+    const lookup = await deps.pool.query<MerkleSignerLookupRow>(MERKLE_SIGNER_LOOKUP_SQL, [
+      deps.claimConfig.environment,
+      deps.claimConfig.campaignId.toString(),
+      request.account.toLowerCase(),
+      now,
+    ]);
+    const row = lookup.rows[0];
+    if (row === undefined) {
+      throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'active snapshot is unavailable');
+    }
     if (BigInt(request.campaignId) !== deps.claimConfig.campaignId) {
       throw new ClaimError('CHAIN_NOT_SUPPORTED', 'campaignId does not match configuration');
     }
-    const allocation = await findEligibleAllocation(
-      deps.pool,
-      deps.claimConfig.environment,
-      deps.claimConfig.campaignId,
-      request.account,
-    );
-    if (allocation === null) {
+    if (row.allocation_account === null || row.allocation_amount_wei === null) {
       throw new ClaimError('ELIGIBILITY_NOT_FOUND', 'account is not eligible');
     }
-    const lock = await findLock(
-      deps.pool,
-      deps.claimConfig.environment,
-      deps.claimConfig.campaignId,
-      request.account,
-    );
-    if (lock !== null) {
-      if (lock.targetChainId !== request.chainId) {
+    const allocationAmountWei = BigInt(row.allocation_amount_wei);
+    if (row.lock_account !== null) {
+      if (row.lock_target_chain_id !== request.chainId) {
         throw new ClaimError('CHAIN_LOCK_CONFLICT', 'account is locked to another chain');
       }
     } else {
-      const lease = await findActiveChainLease(
-        deps.pool,
-        deps.claimConfig.environment,
-        deps.claimConfig.campaignId,
-        request.account,
-        now,
-      );
       if (
-        lease === null ||
-        lease.targetChainId !== request.chainId ||
-        lease.nonce !== request.nonce.toLowerCase() ||
-        lease.deadline !== request.deadline
+        row.lease_account === null ||
+        row.lease_target_chain_id !== request.chainId ||
+        row.lease_nonce === null ||
+        row.lease_nonce.toLowerCase() !== request.nonce.toLowerCase() ||
+        row.lease_deadline === null ||
+        BigInt(row.lease_deadline) !== BigInt(request.deadline)
       ) {
         throw new ClaimError(
           'CHAIN_LOCK_CONFLICT',
@@ -422,16 +488,13 @@ async function validateSignerRequest(
         );
       }
     }
-    if (
-      (await findClaimRecord(
-        deps.pool,
-        deps.claimConfig.environment,
-        deps.claimConfig.campaignId,
-        request.account,
-      )) !== null
-    ) {
+    if (row.claim_record_account !== null) {
       throw new ClaimError('ALREADY_CLAIMED', 'account already has a claim record');
     }
+    const snapshot: Pick<SnapshotRow, 'evmTotalWei' | 'merkleRoot'> = {
+      evmTotalWei: BigInt(row.snapshot_evm_total_wei),
+      merkleRoot: row.snapshot_merkle_root.toLowerCase() as Hex,
+    };
     const reader = requireReader(deps, chain.chainId);
     let campaign: MerkleCampaignView | null;
     let distributorPaused: boolean;
@@ -456,7 +519,7 @@ async function validateSignerRequest(
     if (campaign.endTime !== 0 && now > campaign.endTime) {
       throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign has ended');
     }
-    if (campaign.minted + allocation.amountWei > campaign.cap) {
+    if (campaign.minted + allocationAmountWei > campaign.cap) {
       throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign cap exhausted');
     }
     for (const tracked of deps.claimConfig.chains.filter((candidate) => candidate.tracked)) {
@@ -477,77 +540,78 @@ async function validateSignerRequest(
     return;
   }
 
+  const lookup = await deps.pool.query<VoucherSignerLookupRow>(VOUCHER_SIGNER_LOOKUP_SQL, [
+    deps.claimConfig.environment,
+    deps.claimConfig.campaignId.toString(),
+    deps.claimConfig.poolId.toString(),
+    request.voucherId.toLowerCase(),
+  ]);
+  const row = lookup.rows[0];
+  if (row === undefined) {
+    throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'active snapshot is unavailable');
+  }
   if (BigInt(request.poolId) !== deps.claimConfig.poolId) {
     throw new ClaimError('CHAIN_NOT_SUPPORTED', 'poolId does not match configuration');
   }
   if (
     chain.voucherPool === undefined ||
     chain.voucherPool.claimChainId !== request.targetChainId ||
-    snapshot.solanaPoolId !== deps.claimConfig.poolId
+    BigInt(row.snapshot_solana_pool_id) !== deps.claimConfig.poolId
   ) {
     throw new ClaimError('CHAIN_NOT_SUPPORTED', 'voucher pool is not configured for this chain');
   }
   const poolConfig = chain.voucherPool;
-  const allocation = await findSolanaAllocationByVoucherId(
-    deps.pool,
-    deps.claimConfig.environment,
-    deps.claimConfig.poolId,
-    request.voucherId,
-  );
-  if (allocation === null) {
+  if (
+    row.allocation_solana_pubkey === null ||
+    row.allocation_solana_address === null ||
+    row.allocation_amount_wei === null
+  ) {
     throw new ClaimError('VOUCHER_NOT_FOUND', 'voucher allocation is unavailable');
   }
-  if (allocation.amountWei.toString() !== request.amount) {
+  const allocationAmountWei = BigInt(row.allocation_amount_wei);
+  if (allocationAmountWei.toString() !== request.amount) {
     throw new ClaimError('INVALID_REQUEST', 'voucher amount does not match allocation');
   }
-  const solanaPubkey = Buffer.from(allocation.solanaPubkeyHex.slice(2), 'hex');
-  const binding = await findBinding(
-    deps.pool,
-    deps.claimConfig.environment,
-    deps.claimConfig.poolId,
-    solanaPubkey,
-  );
-  if (binding === null) {
+  const solanaPubkey = Buffer.from(row.allocation_solana_pubkey);
+  if (row.binding_solana_pubkey === null) {
     throw new ClaimError('SOLANA_BINDING_NOT_FOUND', 'Solana address is not bound');
   }
-  if (binding.evmAddress !== request.account) {
+  const bindingEvmAddress = row.binding_evm_address!.toLowerCase() as EvmAddress;
+  if (bindingEvmAddress !== request.account) {
     throw new ClaimError('SOLANA_BINDING_CONFLICT', 'voucher is bound to another EVM address');
   }
   if (
-    binding.appDomain !== request.appDomain ||
-    binding.targetChainId !== request.targetChainId ||
-    binding.nonce === null ||
-    binding.deadline === null ||
-    binding.evmSignature === null ||
-    binding.solanaSignature === null ||
+    row.binding_app_domain !== request.appDomain ||
+    row.binding_target_chain_id !== request.targetChainId ||
+    row.binding_nonce === null ||
+    row.binding_deadline === null ||
+    row.binding_evm_signature === null ||
+    row.binding_solana_signature === null ||
     !(await verifyBindingProof(
       {
-        appDomain: binding.appDomain,
-        environment: binding.environment,
-        poolId: binding.poolId,
-        solanaAddress: allocation.solanaAddress,
-        evmAddress: binding.evmAddress,
-        targetChainId: binding.targetChainId,
-        nonce: binding.nonce as Hex,
-        deadline: binding.deadline,
-        evmSignature: binding.evmSignature,
-        solanaSignature: binding.solanaSignature,
+        appDomain: row.binding_app_domain,
+        environment: row.binding_environment!,
+        poolId: BigInt(row.binding_pool_id!),
+        solanaAddress: row.allocation_solana_address,
+        evmAddress: bindingEvmAddress,
+        targetChainId: row.binding_target_chain_id,
+        nonce: row.binding_nonce.toLowerCase() as Hex,
+        deadline: Number(row.binding_deadline),
+        evmSignature: row.binding_evm_signature.toLowerCase() as Hex,
+        solanaSignature: row.binding_solana_signature.toLowerCase() as Hex,
       },
       solanaPubkey,
     ))
   ) {
     throw new ClaimError('CONFIG_MISMATCH', 'stored Solana binding proof is invalid');
   }
-  if (
-    (await findVoucherRecord(
-      deps.pool,
-      deps.claimConfig.environment,
-      deps.claimConfig.poolId,
-      request.voucherId,
-    )) !== null
-  ) {
+  if (row.voucher_record_voucher_id !== null) {
     throw new ClaimError('VOUCHER_ALREADY_USED', 'voucher already has a claim record');
   }
+  const snapshot: Pick<SnapshotRow, 'solanaTotalWei' | 'solanaPoolId'> = {
+    solanaTotalWei: BigInt(row.snapshot_solana_total_wei),
+    solanaPoolId: BigInt(row.snapshot_solana_pool_id),
+  };
   const reader = requireReader(deps, request.chainId);
   let voucherPool: VoucherPoolView | null;
   let distributorPaused: boolean;
@@ -578,10 +642,10 @@ async function validateSignerRequest(
   if (voucherPool.endTime !== 0 && now > voucherPool.endTime) {
     throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool has ended');
   }
-  if (allocation.amountWei > voucherPool.maxClaimAmount) {
+  if (allocationAmountWei > voucherPool.maxClaimAmount) {
     throw new ClaimError('CHAIN_NOT_SUPPORTED', 'voucher amount exceeds maxClaimAmount');
   }
-  if (voucherPool.minted + allocation.amountWei > voucherPool.cap) {
+  if (voucherPool.minted + allocationAmountWei > voucherPool.cap) {
     throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'voucher pool cap exhausted');
   }
   let used: boolean;

@@ -1,6 +1,6 @@
 import { recoverAddress, type Hex } from 'viem';
 import type { Logger } from 'pino';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { voucherIdFor } from '../../src/claim/merkle.ts';
 import {
@@ -520,6 +520,67 @@ describe.skipIf(!databaseUrl)('independent signer service', () => {
     try {
       const response = await postSign(baseUrl, await merkleRequest(harness), 'short');
       expect(response.status).toBe(401);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('uses one narrow read-only SQL per sign path and still honors leases and DB claim records', async () => {
+    const harness = await createHarness(getPool());
+    const { server, baseUrl } = await startSignerService(harness);
+    try {
+      const request = await merkleRequest(harness);
+      await harness.pool.query(
+        `INSERT INTO claim_chain_lease
+           (environment, campaign_id, account, target_chain_id, nonce, deadline, expires_at)
+         VALUES ('testnet', '1', $1, 11155111, $2, $3::bigint, to_timestamp($4::double precision))`,
+        [FIXTURE_EVM_0, request.nonce, request.deadline, request.deadline],
+      );
+      const sqls: string[] = [];
+      const original = harness.pool.query.bind(harness.pool);
+      vi.spyOn(harness.pool, 'query').mockImplementation((async (
+        text: string,
+        params?: unknown[],
+      ) => {
+        sqls.push(String(text));
+        return original(text as never, params as never);
+      }) as typeof harness.pool.query);
+
+      const leased = await postSign(baseUrl, request);
+      expect(leased.status).toBe(200);
+      expect(sqls).toHaveLength(1);
+      expect(sqls[0]).toContain('LEFT JOIN claim_evm_allocation');
+      expect(sqls[0]).toContain('LEFT JOIN claim_chain_lease');
+      expect(sqls[0]).not.toContain('proof');
+      expect(sqls[0]).not.toContain('protocols');
+      expect(sqls[0]).not.toContain('allocation_sha256');
+
+      await insertLock(harness);
+      await harness.pool.query(
+        `INSERT INTO claim_record
+           (environment, campaign_id, account, chain_id, amount_wei, tx_hash, block_number)
+         VALUES ('testnet', '1', $1, 11155111, '1000000000000000000', $2, 100)`,
+        [FIXTURE_EVM_0, `0x${'ab'.repeat(32)}`],
+      );
+      sqls.length = 0;
+      const claimed = await postSign(baseUrl, await merkleRequest(harness));
+      expect(claimed.status).toBe(409);
+      expect(await claimed.json()).toMatchObject({ error: { code: 'ALREADY_CLAIMED' } });
+      expect(sqls).toHaveLength(1);
+
+      await bindFixtureSolana(harness);
+      const voucherId = voucherIdFor(
+        1n,
+        `0x${solanaSigningKey().rawPublic.toString('hex')}` as Hex,
+      );
+      sqls.length = 0;
+      const signed = await postSign(baseUrl, await voucherRequest(harness, voucherId));
+      expect(signed.status).toBe(200);
+      expect(sqls).toHaveLength(1);
+      expect(sqls[0]).toContain('LEFT JOIN claim_solana_allocation');
+      expect(sqls[0]).toContain('LEFT JOIN solana_binding');
+      expect(sqls[0]).not.toContain('protocols');
+      expect(sqls[0]).not.toContain('allocation_sha256');
     } finally {
       await server.close();
     }
