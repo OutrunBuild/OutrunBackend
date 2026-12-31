@@ -1,6 +1,11 @@
 import { chunked } from '../../chunk.ts';
 import { canRetryPerRow, queryWithRetry as query } from '../../db.ts';
-import { requeueDirty, requeueDirtyBatch, type DirtyRef } from '../../ingest/dirty.ts';
+import {
+  DIRTY_MAX_ATTEMPTS,
+  requeueDirty,
+  requeueDirtyBatch,
+  type DirtyRef,
+} from '../../ingest/dirty.ts';
 import type { VerseRow } from '../../ingest/graph.ts';
 import { progressOf, sizeOf, type FundraisingLegs } from '../../metrics/derive.ts';
 
@@ -9,12 +14,20 @@ import { errorMessageOf as errorMessage } from '../../redact.ts';
 
 const STRUCTURE_WRITE_BATCH_VERSES = 100;
 
+function dirtyPriceUpsertClauseSql(attemptsParam: number): string {
+  return `
+    ON CONFLICT (chain_id, verse_id, lane) DO UPDATE
+    SET invalidated_at = now(),
+        attempts = CASE WHEN dirty.attempts >= $${attemptsParam}::int THEN 0 ELSE dirty.attempts END,
+        next_attempt_at = CASE WHEN dirty.attempts >= $${attemptsParam}::int THEN now() ELSE dirty.next_attempt_at END`;
+}
+
 // Local-row upsert. Insert arm carries the identity columns (first sight);
 // update arm refreshes only what this lane owns — stage tracks the lifecycle,
 // the other identity columns keep their first-seen values. progress and
 // local_supply coalesce so a missing read never clobbers the last good value,
 // and the WHERE guard compares against those post-COALESCE expressions so an
-// unchanged replay skips the write and RETURNING stays empty.
+// unchanged replay skips both the write and the atomic dirty(price) upsert.
 // Verse-level identity (raise_asset/flash_genesis/landed_chain_ids) and the
 // verse-level size live in verse_totals and are written by UPSERT_TOTALS_SQL.
 // leverage_debt is the borrowed principal behind the leveraged leg (only the genesis
@@ -32,74 +45,97 @@ const VERSE_UPSERT_GUARD_SQL = `
      OR verse_metrics.progress_sort IS DISTINCT FROM COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort)
      OR verse_metrics.ends_at IS DISTINCT FROM EXCLUDED.ends_at
      OR verse_metrics.unlocks_at IS DISTINCT FROM EXCLUDED.unlocks_at
-  RETURNING verse_id::text AS verse_id`;
+  RETURNING verse_id`;
 
 const UPSERT_VERSE_SQL = `
-  INSERT INTO verse_metrics (
-    verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
-    progress_sort, ends_at, unlocks_at, updated_at)
-  VALUES (
-    $1::numeric, $2, $3, to_timestamp($4::double precision),
-    $5::numeric, $6::numeric, $14::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
-    $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision), now())
-  ON CONFLICT (verse_id, chain_id) DO UPDATE SET
-    stage = EXCLUDED.stage,
-    genesis_raised = EXCLUDED.genesis_raised,
-    leverage_interest = EXCLUDED.leverage_interest,
-    credit_interest = EXCLUDED.credit_interest,
-    leverage_debt = EXCLUDED.leverage_debt,
-    preorder_raised = EXCLUDED.preorder_raised,
-    local_holders = EXCLUDED.local_holders,
-    local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
-    progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
-    ends_at = EXCLUDED.ends_at,
-    unlocks_at = EXCLUDED.unlocks_at,
-    updated_at = now()
-  ${VERSE_UPSERT_GUARD_SQL}`;
+  WITH changed AS (
+    INSERT INTO verse_metrics (
+      verse_id, chain_id, stage, created_at,
+      genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+      progress_sort, ends_at, unlocks_at, updated_at)
+    VALUES (
+      $1::numeric, $2, $3, to_timestamp($4::double precision),
+      $5::numeric, $6::numeric, $14::numeric, $13::numeric, $7::numeric, $8, $9::numeric,
+      $10::numeric, to_timestamp($11::double precision), to_timestamp($12::double precision), now())
+    ON CONFLICT (verse_id, chain_id) DO UPDATE SET
+      stage = EXCLUDED.stage,
+      genesis_raised = EXCLUDED.genesis_raised,
+      leverage_interest = EXCLUDED.leverage_interest,
+      credit_interest = EXCLUDED.credit_interest,
+      leverage_debt = EXCLUDED.leverage_debt,
+      preorder_raised = EXCLUDED.preorder_raised,
+      local_holders = EXCLUDED.local_holders,
+      local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
+      progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
+      ends_at = EXCLUDED.ends_at,
+      unlocks_at = EXCLUDED.unlocks_at,
+      updated_at = now()
+    ${VERSE_UPSERT_GUARD_SQL}
+  ),
+  queued AS (
+    INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+    SELECT $2::int, changed.verse_id, 'price', 0, now()
+    FROM changed
+    ORDER BY changed.verse_id ASC
+    ${dirtyPriceUpsertClauseSql(15)}
+  )
+  SELECT verse_id::text AS verse_id FROM changed`;
 
 const UPSERT_VERSES_BATCH_SQL = `
-  INSERT INTO verse_metrics (
-    verse_id, chain_id, stage, created_at,
-    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
-    progress_sort, ends_at, unlocks_at, updated_at)
-  SELECT
-    v.verse_id, $2::int, v.stage, to_timestamp(v.created_at),
-    v.genesis_raised, v.leverage_interest, v.credit_interest, v.leverage_debt, v.preorder_raised,
-    v.local_holders, v.local_supply, v.progress_sort,
-    to_timestamp(v.ends_at), to_timestamp(v.unlocks_at), now()
-  FROM unnest(
-    $1::numeric[], $3::text[], $4::double precision[],
-    $5::numeric[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[],
-    $10::int[], $11::numeric[], $12::numeric[],
-    $13::double precision[], $14::double precision[]
-  ) AS v(
-    verse_id, stage, created_at,
-    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised,
-    local_holders, local_supply, progress_sort, ends_at, unlocks_at
+  WITH changed AS (
+    INSERT INTO verse_metrics (
+      verse_id, chain_id, stage, created_at,
+      genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+      progress_sort, ends_at, unlocks_at, updated_at)
+    SELECT
+      v.verse_id, $2::int, v.stage, to_timestamp(v.created_at),
+      v.genesis_raised, v.leverage_interest, v.credit_interest, v.leverage_debt, v.preorder_raised,
+      v.local_holders, v.local_supply, v.progress_sort,
+      to_timestamp(v.ends_at), to_timestamp(v.unlocks_at), now()
+    FROM unnest(
+      $1::numeric[], $3::text[], $4::double precision[],
+      $5::numeric[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[],
+      $10::int[], $11::numeric[], $12::numeric[],
+      $13::double precision[], $14::double precision[]
+    ) AS v(
+      verse_id, stage, created_at,
+      genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised,
+      local_holders, local_supply, progress_sort, ends_at, unlocks_at
+    )
+    ORDER BY v.verse_id ASC
+    ON CONFLICT (verse_id, chain_id) DO UPDATE SET
+      stage = EXCLUDED.stage,
+      genesis_raised = EXCLUDED.genesis_raised,
+      leverage_interest = EXCLUDED.leverage_interest,
+      credit_interest = EXCLUDED.credit_interest,
+      leverage_debt = EXCLUDED.leverage_debt,
+      preorder_raised = EXCLUDED.preorder_raised,
+      local_holders = EXCLUDED.local_holders,
+      local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
+      progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
+      ends_at = EXCLUDED.ends_at,
+      unlocks_at = EXCLUDED.unlocks_at,
+      updated_at = now()
+    ${VERSE_UPSERT_GUARD_SQL}
+  ),
+  queued AS (
+    INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+    SELECT $2::int, changed.verse_id, 'price', 0, now()
+    FROM changed
+    ORDER BY changed.verse_id ASC
+    ${dirtyPriceUpsertClauseSql(15)}
   )
-  ORDER BY v.verse_id ASC
-  ON CONFLICT (verse_id, chain_id) DO UPDATE SET
-    stage = EXCLUDED.stage,
-    genesis_raised = EXCLUDED.genesis_raised,
-    leverage_interest = EXCLUDED.leverage_interest,
-    credit_interest = EXCLUDED.credit_interest,
-    leverage_debt = EXCLUDED.leverage_debt,
-    preorder_raised = EXCLUDED.preorder_raised,
-    local_holders = EXCLUDED.local_holders,
-    local_supply = COALESCE(EXCLUDED.local_supply, verse_metrics.local_supply),
-    progress_sort = COALESCE(EXCLUDED.progress_sort, verse_metrics.progress_sort),
-    ends_at = EXCLUDED.ends_at,
-    unlocks_at = EXCLUDED.unlocks_at,
-    updated_at = now()
-  ${VERSE_UPSERT_GUARD_SQL}`;
+  SELECT verse_id::text AS verse_id FROM changed`;
 
 // Verse-level identity + aggregate size + omni aggregates in one atomic upsert
 // per verse. The landed set is unioned with the stored value so a concurrent
 // chain round cannot drop a chain that just landed. omni_supply keeps the
 // stored sum via COALESCE when no landed chain's supply is readable. The WHERE
 // guard compares against the effective post-CASE/union/COALESCE values so an
-// unchanged replay skips the write and RETURNING stays empty.
+// unchanged replay skips the write. The queued CTE shares the statement
+// snapshot with `prior` so dirty(price) is atomically enqueued only on insert
+// or when raise_asset / landed_chain_ids changes (the sole verse_totals
+// columns the price lane reads); omni_as_of-only refreshes skip dirty(price).
 const TOTALS_UPSERT_GUARD_SQL = `
   WHERE verse_totals.raise_asset IS DISTINCT FROM (
       CASE
@@ -119,69 +155,107 @@ const TOTALS_UPSERT_GUARD_SQL = `
      OR verse_totals.omni_supply IS DISTINCT FROM COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply)
      OR verse_totals.omni_complete IS DISTINCT FROM EXCLUDED.omni_complete
      OR verse_totals.omni_as_of IS DISTINCT FROM EXCLUDED.omni_as_of
-  RETURNING verse_id::text AS verse_id`;
+  RETURNING verse_id, raise_asset, landed_chain_ids`;
 
 const UPSERT_TOTALS_WITH_OMNI_SQL = `
-  INSERT INTO verse_totals (
-    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
-    omni_raised, omni_holders, omni_supply, omni_complete, omni_as_of, updated_at)
-  VALUES (
-    $1::numeric, $2, $3, $4::int[], $5::numeric,
-    $5::numeric, $6, $7::numeric, $8, to_timestamp($9::double precision), now())
-  ON CONFLICT (verse_id) DO UPDATE SET
-    raise_asset = CASE
-      WHEN verse_totals.raise_asset IS NULL
-        OR verse_totals.raise_asset ~ '^0x[0-9a-fA-F]{40}$'
-      THEN EXCLUDED.raise_asset
-      ELSE verse_totals.raise_asset
-    END,
-    landed_chain_ids = ARRAY(
-      SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
-      ORDER BY u
-    ),
-    size_uasset = EXCLUDED.size_uasset,
-    omni_raised = EXCLUDED.omni_raised,
-    omni_holders = EXCLUDED.omni_holders,
-    omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
-    omni_complete = EXCLUDED.omni_complete,
-    omni_as_of = EXCLUDED.omni_as_of,
-    updated_at = now()
-  ${TOTALS_UPSERT_GUARD_SQL}`;
+  WITH prior AS (
+    SELECT verse_id, raise_asset, landed_chain_ids
+    FROM verse_totals
+    WHERE verse_id = $1::numeric
+  ),
+  changed AS (
+    INSERT INTO verse_totals (
+      verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
+      omni_raised, omni_holders, omni_supply, omni_complete, omni_as_of, updated_at)
+    VALUES (
+      $1::numeric, $2, $3, $4::int[], $5::numeric,
+      $5::numeric, $6, $7::numeric, $8, to_timestamp($9::double precision), now())
+    ON CONFLICT (verse_id) DO UPDATE SET
+      raise_asset = CASE
+        WHEN verse_totals.raise_asset IS NULL
+          OR verse_totals.raise_asset ~ '^0x[0-9a-fA-F]{40}$'
+        THEN EXCLUDED.raise_asset
+        ELSE verse_totals.raise_asset
+      END,
+      landed_chain_ids = ARRAY(
+        SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
+        ORDER BY u
+      ),
+      size_uasset = EXCLUDED.size_uasset,
+      omni_raised = EXCLUDED.omni_raised,
+      omni_holders = EXCLUDED.omni_holders,
+      omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
+      omni_complete = EXCLUDED.omni_complete,
+      omni_as_of = EXCLUDED.omni_as_of,
+      updated_at = now()
+    ${TOTALS_UPSERT_GUARD_SQL}
+  ),
+  queued AS (
+    INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+    SELECT $10::int, changed.verse_id, 'price', 0, now()
+    FROM changed
+    LEFT JOIN prior ON prior.verse_id = changed.verse_id
+    WHERE prior.verse_id IS NULL
+       OR changed.raise_asset IS DISTINCT FROM prior.raise_asset
+       OR changed.landed_chain_ids IS DISTINCT FROM prior.landed_chain_ids
+    ORDER BY changed.verse_id ASC
+    ${dirtyPriceUpsertClauseSql(11)}
+  )
+  SELECT verse_id::text AS verse_id FROM changed`;
 
 const UPSERT_TOTALS_BATCH_SQL = `
-  INSERT INTO verse_totals (
-    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
-    omni_raised, omni_holders, omni_supply, omni_complete, omni_as_of, updated_at)
-  SELECT
-    v.verse_id, v.raise_asset, v.flash_genesis, v.landed_chains::int[], v.size_uasset,
-    v.size_uasset, v.omni_holders, v.omni_supply, v.omni_complete, to_timestamp(v.omni_as_of), now()
-  FROM unnest(
-    $1::numeric[], $2::text[], $3::boolean[], $4::text[], $5::numeric[],
-    $6::int[], $7::numeric[], $8::boolean[], $9::double precision[]
-  ) AS v(
-    verse_id, raise_asset, flash_genesis, landed_chains, size_uasset,
-    omni_holders, omni_supply, omni_complete, omni_as_of
+  WITH prior AS (
+    SELECT verse_id, raise_asset, landed_chain_ids
+    FROM verse_totals
+    WHERE verse_id = ANY($1::numeric[])
+  ),
+  changed AS (
+    INSERT INTO verse_totals (
+      verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset,
+      omni_raised, omni_holders, omni_supply, omni_complete, omni_as_of, updated_at)
+    SELECT
+      v.verse_id, v.raise_asset, v.flash_genesis, v.landed_chains::int[], v.size_uasset,
+      v.size_uasset, v.omni_holders, v.omni_supply, v.omni_complete, to_timestamp(v.omni_as_of), now()
+    FROM unnest(
+      $1::numeric[], $2::text[], $3::boolean[], $4::text[], $5::numeric[],
+      $6::int[], $7::numeric[], $8::boolean[], $9::double precision[]
+    ) AS v(
+      verse_id, raise_asset, flash_genesis, landed_chains, size_uasset,
+      omni_holders, omni_supply, omni_complete, omni_as_of
+    )
+    ORDER BY v.verse_id ASC
+    ON CONFLICT (verse_id) DO UPDATE SET
+      raise_asset = CASE
+        WHEN verse_totals.raise_asset IS NULL
+          OR verse_totals.raise_asset ~ '^0x[0-9a-fA-F]{40}$'
+        THEN EXCLUDED.raise_asset
+        ELSE verse_totals.raise_asset
+      END,
+      landed_chain_ids = ARRAY(
+        SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
+        ORDER BY u
+      ),
+      size_uasset = EXCLUDED.size_uasset,
+      omni_raised = EXCLUDED.omni_raised,
+      omni_holders = EXCLUDED.omni_holders,
+      omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
+      omni_complete = EXCLUDED.omni_complete,
+      omni_as_of = EXCLUDED.omni_as_of,
+      updated_at = now()
+    ${TOTALS_UPSERT_GUARD_SQL}
+  ),
+  queued AS (
+    INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+    SELECT $10::int, changed.verse_id, 'price', 0, now()
+    FROM changed
+    LEFT JOIN prior ON prior.verse_id = changed.verse_id
+    WHERE prior.verse_id IS NULL
+       OR changed.raise_asset IS DISTINCT FROM prior.raise_asset
+       OR changed.landed_chain_ids IS DISTINCT FROM prior.landed_chain_ids
+    ORDER BY changed.verse_id ASC
+    ${dirtyPriceUpsertClauseSql(11)}
   )
-  ORDER BY v.verse_id ASC
-  ON CONFLICT (verse_id) DO UPDATE SET
-    raise_asset = CASE
-      WHEN verse_totals.raise_asset IS NULL
-        OR verse_totals.raise_asset ~ '^0x[0-9a-fA-F]{40}$'
-      THEN EXCLUDED.raise_asset
-      ELSE verse_totals.raise_asset
-    END,
-    landed_chain_ids = ARRAY(
-      SELECT DISTINCT u FROM unnest(verse_totals.landed_chain_ids || EXCLUDED.landed_chain_ids) AS u
-      ORDER BY u
-    ),
-    size_uasset = EXCLUDED.size_uasset,
-    omni_raised = EXCLUDED.omni_raised,
-    omni_holders = EXCLUDED.omni_holders,
-    omni_supply = COALESCE(EXCLUDED.omni_supply, verse_totals.omni_supply),
-    omni_complete = EXCLUDED.omni_complete,
-    omni_as_of = EXCLUDED.omni_as_of,
-    updated_at = now()
-  ${TOTALS_UPSERT_GUARD_SQL}`;
+  SELECT verse_id::text AS verse_id FROM changed`;
 
 type PreparedVerseWrite = {
   verseId: bigint;
@@ -384,6 +458,7 @@ async function writePreparedSingle(
     item.unlocksAt,
     item.leveragedDebt,
     item.creditInterest,
+    DIRTY_MAX_ATTEMPTS,
   ]);
   await ctx.pacer.pace(verseWrite.rowCount ?? 0, ctx.deps.signal);
 
@@ -400,13 +475,12 @@ async function writePreparedSingle(
       item.omniSupply,
       item.omniComplete,
       item.omniAsOf,
+      chainId,
+      DIRTY_MAX_ATTEMPTS,
     ],
   );
   await ctx.pacer.pace(totalsWrite.rowCount ?? 0, ctx.deps.signal);
 
-  if (verseWrite.rows.length > 0 || totalsWrite.rows.length > 0) {
-    await requeueDirty(ctx.deps.dirty, chainId, item.verseId, 'price');
-  }
   if (item.needsTreasuryDirty) {
     await requeueDirty(ctx.deps.dirty, chainId, item.verseId, 'treasury');
   }
@@ -436,6 +510,7 @@ async function writePreparedGroup(
     group.map((item) => item.progressSort),
     group.map((item) => item.endsAt),
     group.map((item) => item.unlocksAt),
+    DIRTY_MAX_ATTEMPTS,
   ]);
   await ctx.pacer.pace(verseWrite.rowCount ?? 0, ctx.deps.signal);
 
@@ -449,18 +524,13 @@ async function writePreparedGroup(
     group.map((item) => item.omniSupply),
     group.map((item) => item.omniComplete),
     group.map((item) => item.omniAsOf),
+    chainId,
+    DIRTY_MAX_ATTEMPTS,
   ]);
   await ctx.pacer.pace(totalsWrite.rowCount ?? 0, ctx.deps.signal);
 
-  const changed = new Set<string>();
-  for (const row of verseWrite.rows) changed.add(row.verse_id);
-  for (const row of totalsWrite.rows) changed.add(row.verse_id);
-
   const dirtyRefs: DirtyRef[] = [];
   for (const item of group) {
-    if (changed.has(item.verseIdStr)) {
-      dirtyRefs.push({ chainId, verseId: item.verseId, lane: 'price' });
-    }
     if (item.needsTreasuryDirty) {
       dirtyRefs.push({ chainId, verseId: item.verseId, lane: 'treasury' });
     }
