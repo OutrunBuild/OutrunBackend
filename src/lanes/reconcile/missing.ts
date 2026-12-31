@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { Address } from 'viem';
 
+import { chunked as chunkBy } from '../../chunk.ts';
 import { queryLong, queryWithRetry as query } from '../../db.ts';
 import { requeueDirty, requeueDirtyBatch, type DirtyRef } from '../../ingest/dirty.ts';
 import { GRAPH_PAGE_MAX, type VerseRow } from '../../ingest/graph.ts';
@@ -135,7 +136,9 @@ async function insertMissingRow(
 /**
  * Graph-side missing-row check: walk every verse once a day and test each page
  * against the DB. The existence query is per page (1000 ids), so memory stays
- * flat regardless of verse count. Returns the verse ids inserted this round.
+ * flat regardless of verse count. When the reader provides `fetchVerseIds`,
+ * the walk fetches only cursor/identity fields and calls `fetchVersesByIds`
+ * solely for ids absent from the DB. Returns the verse ids inserted this round.
  */
 export async function repairMissingRows(
   deps: ReconcileDeps,
@@ -148,36 +151,76 @@ export async function repairMissingRows(
 ): Promise<Set<string>> {
   const inserted = new Set<string>();
   try {
-    const walk = deps.reader.fetchChangedVerses(chainId, 0n, '', GRAPH_PAGE_MAX, deps.signal);
-    for await (const page of walk) {
-      deps.signal?.throwIfAborted();
-      if (page.verses.length === 0) continue;
-      state.graphRows += page.verses.length;
-      const ids = page.verses.map((row) => row.verseId.toString());
+    const insertMissing = async (graphRow: VerseRow): Promise<void> => {
+      // The inserts bill the shared pacer themselves, one row version per statement.
+      const outcome = await insertMissingRow(deps, log, graphRow, thresholds, raiseAssetOf, pacer);
+      if (outcome === 'inserted') {
+        state.missing += 1;
+        inserted.add(graphRow.verseId.toString());
+      } else if (outcome === 'failed') {
+        fail(state, log, 'reconcile missing-row repair failed');
+      }
+    };
+
+    const findPresent = async (ids: string[]): Promise<Set<string>> => {
       const { rows } = await query<{ verse_id: string }>(
         deps.pool,
         `SELECT verse_id::text AS verse_id FROM verse_metrics
          WHERE chain_id = $1 AND verse_id = ANY($2::numeric[])`,
         [chainId, ids],
       );
-      const present = new Set(rows.map((row) => row.verse_id));
+      return new Set(rows.map((row) => row.verse_id));
+    };
+
+    if (deps.reader.fetchVerseIds !== undefined) {
+      const walk = deps.reader.fetchVerseIds(chainId, 0n, '', GRAPH_PAGE_MAX, deps.signal);
+      for await (const page of walk) {
+        deps.signal?.throwIfAborted();
+        if (page.verses.length === 0) continue;
+        state.graphRows += page.verses.length;
+        const present = await findPresent(page.verses.map((row) => row.verseId.toString()));
+        const missingIds: bigint[] = [];
+        const seenMissing = new Set<string>();
+        for (const row of page.verses) {
+          const id = row.verseId.toString();
+          if (present.has(id) || seenMissing.has(id)) continue;
+          seenMissing.add(id);
+          missingIds.push(row.verseId);
+        }
+        if (missingIds.length === 0) continue;
+        const fetchedById = new Map<string, VerseRow>();
+        for (const chunk of chunkBy(missingIds, GRAPH_PAGE_MAX)) {
+          deps.signal?.throwIfAborted();
+          const full = await deps.reader.fetchVersesByIds(chainId, chunk, deps.signal);
+          for (const row of full.verses) {
+            fetchedById.set(row.verseId.toString(), row);
+          }
+        }
+        for (const verseId of missingIds) {
+          const id = verseId.toString();
+          const graphRow = fetchedById.get(id);
+          if (graphRow === undefined) {
+            log.warn(
+              { chainId, verseId: id },
+              'reconcile missing-row fetch did not return verse; skipped until next round',
+            );
+            continue;
+          }
+          await insertMissing(graphRow);
+        }
+      }
+      return inserted;
+    }
+
+    const walk = deps.reader.fetchChangedVerses(chainId, 0n, '', GRAPH_PAGE_MAX, deps.signal);
+    for await (const page of walk) {
+      deps.signal?.throwIfAborted();
+      if (page.verses.length === 0) continue;
+      state.graphRows += page.verses.length;
+      const present = await findPresent(page.verses.map((row) => row.verseId.toString()));
       for (const graphRow of page.verses) {
         if (present.has(graphRow.verseId.toString())) continue;
-        // The inserts bill the shared pacer themselves, one row version per statement.
-        const outcome = await insertMissingRow(
-          deps,
-          log,
-          graphRow,
-          thresholds,
-          raiseAssetOf,
-          pacer,
-        );
-        if (outcome === 'inserted') {
-          state.missing += 1;
-          inserted.add(graphRow.verseId.toString());
-        } else if (outcome === 'failed') {
-          fail(state, log, 'reconcile missing-row repair failed');
-        }
+        await insertMissing(graphRow);
       }
     }
   } catch (error) {

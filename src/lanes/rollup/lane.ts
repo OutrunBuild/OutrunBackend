@@ -117,7 +117,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   // (volume_uasset_24h defaults to 0), so no bucket-table scan is needed to
   // publish it; in-window candidates come from the sums keys below.
   const candidates = await deps.pool.query<CandidateRow>(
-    `SELECT DISTINCT verse_id::text AS verse_id FROM verse_totals
+    `SELECT verse_id::text AS verse_id FROM verse_totals
      WHERE volume_uasset_24h IS NOT NULL AND volume_uasset_24h <> 0`,
   );
 
