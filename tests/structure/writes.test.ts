@@ -524,6 +524,77 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       await world.pool.end();
     }
   });
+
+  it('uses advanceProgress when available and falls back when omitted', async () => {
+    const verse = fakeVerse({
+      chainId: CHAIN_A,
+      verseId: 91n,
+      ts: 1_700_000_500n,
+      normal: 10n * E18,
+    });
+    const world = await setupWorld([verse]);
+    try {
+      const progressCalls: Array<[number, bigint, bigint, bigint, bigint]> = [];
+      const legacyCalls: string[] = [];
+      const base = world.deps.watermark;
+      await runStructureLane({
+        ...world.deps,
+        watermark: {
+          readWatermark: (chainId) => base.readWatermark(chainId),
+          advanceWatermark: async (chainId, ts, verseId) => {
+            legacyCalls.push('advanceWatermark');
+            return base.advanceWatermark(chainId, ts, verseId);
+          },
+          advanceScanned: async (chainId, ts, block) => {
+            legacyCalls.push('advanceScanned');
+            return base.advanceScanned(chainId, ts, block);
+          },
+          advanceProgress: async (chainId, ts, verseId, scannedTs, block) => {
+            progressCalls.push([chainId, ts, verseId, scannedTs, block]);
+            await base.advanceProgress!(chainId, ts, verseId, scannedTs, block);
+          },
+        },
+      });
+      expect(progressCalls).toEqual([[CHAIN_A, 1_700_000_500n, 91n, 1_700_000_500n, 777n]]);
+      expect(legacyCalls).toEqual([]);
+
+      await pool.query('TRUNCATE sync_state');
+      await runStructureLane({
+        ...world.deps,
+        watermark: {
+          readWatermark: (chainId) => base.readWatermark(chainId),
+          advanceWatermark: async (chainId, ts, verseId) => {
+            legacyCalls.push('advanceWatermark');
+            return base.advanceWatermark(chainId, ts, verseId);
+          },
+          advanceScanned: async (chainId, ts, block) => {
+            legacyCalls.push('advanceScanned');
+            return base.advanceScanned(chainId, ts, block);
+          },
+        },
+      });
+      expect(legacyCalls).toEqual(['advanceWatermark', 'advanceScanned']);
+      const { rows } = await pool.query<{
+        last_activity_ts: string;
+        last_activity_verse: string | null;
+        scanned_through_ts: string;
+        scanned_through_block: string;
+      }>(
+        `SELECT last_activity_ts::text, last_activity_verse::text,
+                scanned_through_ts::text, scanned_through_block::text
+         FROM sync_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]).toEqual({
+        last_activity_ts: '1700000500',
+        last_activity_verse: '91',
+        scanned_through_ts: '1700000500',
+        scanned_through_block: '777',
+      });
+    } finally {
+      await world.pool.end();
+    }
+  });
 });
 
 afterEach(async () => {

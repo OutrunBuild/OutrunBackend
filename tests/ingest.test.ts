@@ -868,6 +868,309 @@ describe.skipIf(!databaseUrl)('watermark store (sync_state)', () => {
     // scanned advances must not touch the watermark
     expect((await store.readWatermark(421614))?.lastActivityTs).toBe(10n);
   });
+
+  function spyPool(target: Pool) {
+    const calls: Array<{ rowCount: number | null }> = [];
+    const wrapped = {
+      async query(...args: Parameters<Pool['query']>) {
+        const result = await (
+          target.query as (
+            ...queryArgs: unknown[]
+          ) => Promise<{ rowCount: number | null; rows: unknown[] }>
+        )(...args);
+        calls.push({ rowCount: result.rowCount });
+        return result;
+      },
+    } as unknown as Pool;
+    return { pool: wrapped, calls };
+  }
+
+  async function seedSyncState(
+    chainId: number,
+    ts: bigint,
+    verseId: bigint | null,
+    scannedTs: bigint,
+    block: bigint,
+  ) {
+    await pool.query(
+      `INSERT INTO sync_state
+         (chain_id, last_activity_ts, last_activity_verse, scanned_through_ts, scanned_through_block, updated_at)
+       VALUES ($1, $2, $3, $4, $5, '2025-01-01T00:00:00.000Z')`,
+      [
+        chainId,
+        ts.toString(),
+        verseId === null ? null : verseId.toString(),
+        scannedTs.toString(),
+        block.toString(),
+      ],
+    );
+  }
+
+  async function snapshotSyncState(chainId: number) {
+    const { rows } = await pool.query<{
+      last_activity_ts: string;
+      last_activity_verse: string | null;
+      scanned_through_ts: string;
+      scanned_through_block: string;
+      updated_at: string;
+      ctid: string;
+    }>(
+      `SELECT last_activity_ts::text, last_activity_verse::text,
+              scanned_through_ts::text, scanned_through_block::text,
+              updated_at::text, ctid::text
+       FROM sync_state WHERE chain_id = $1`,
+      [chainId],
+    );
+    return rows[0];
+  }
+
+  itDb('returns watermark in 1 RTT on insert/advance and 2 RTT on no-advance', async () => {
+    const spy = spyPool(pool);
+    const store = createWatermarkStore(spy.pool);
+    const maxVerseId = (1n << 256n) - 1n;
+
+    expect(await store.advanceWatermark(421614, 100n, 5n)).toEqual({
+      lastActivityTs: 100n,
+      lastActivityVerse: 5n,
+    });
+    expect(spy.calls).toEqual([{ rowCount: 1 }]);
+
+    spy.calls.length = 0;
+    expect(await store.advanceWatermark(421614, 101n, maxVerseId)).toEqual({
+      lastActivityTs: 101n,
+      lastActivityVerse: maxVerseId,
+    });
+    expect(spy.calls).toEqual([{ rowCount: 1 }]);
+
+    spy.calls.length = 0;
+    expect(await store.advanceWatermark(421614, 101n, maxVerseId)).toEqual({
+      lastActivityTs: 101n,
+      lastActivityVerse: maxVerseId,
+    });
+    expect(spy.calls).toEqual([{ rowCount: 0 }, { rowCount: 1 }]);
+
+    await pool.query('TRUNCATE sync_state');
+    await seedSyncState(421614, 100n, null, 100n, 1000n);
+
+    spy.calls.length = 0;
+    expect(await store.advanceWatermark(421614, 99n, 999n)).toEqual({
+      lastActivityTs: 100n,
+      lastActivityVerse: null,
+    });
+    expect(spy.calls).toEqual([{ rowCount: 0 }, { rowCount: 1 }]);
+
+    spy.calls.length = 0;
+    expect(await store.advanceWatermark(421614, 100n, 0n)).toEqual({
+      lastActivityTs: 100n,
+      lastActivityVerse: 0n,
+    });
+    expect(spy.calls).toEqual([{ rowCount: 1 }]);
+  });
+
+  itDb('reads the committed winner when a concurrent insert wins the conflict', async () => {
+    const holder = await pool.connect();
+    const spy = spyPool(pool);
+    const store = createWatermarkStore(spy.pool);
+    try {
+      await holder.query('BEGIN');
+      await holder.query(
+        `INSERT INTO sync_state
+           (chain_id, last_activity_ts, last_activity_verse, scanned_through_ts, scanned_through_block, updated_at)
+         VALUES ($1, $2, $3, 0, 0, now())`,
+        [421614, '200', '10'],
+      );
+      const loser = store.advanceWatermark(421614, 100n, 5n);
+      const deadline = Date.now() + 2_000;
+      let waiting = false;
+      while (Date.now() < deadline) {
+        const { rows } = await pool.query<{ count: string }>(
+          `SELECT count(*)::text AS count
+           FROM pg_locks
+           WHERE NOT granted`,
+        );
+        if (Number(rows[0]?.count ?? '0') > 0) {
+          waiting = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(waiting).toBe(true);
+      await holder.query('COMMIT');
+      expect(await loser).toEqual({ lastActivityTs: 200n, lastActivityVerse: 10n });
+      expect(spy.calls).toEqual([{ rowCount: 0 }, { rowCount: 1 }]);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => {});
+      holder.release();
+    }
+  });
+
+  itDb(
+    'advanceProgress covers cold insert, partial, dual, and no-advance replay in 1 RTT',
+    async () => {
+      const spy = spyPool(pool);
+      const store = createWatermarkStore(spy.pool);
+      expect(store.advanceProgress).toBeDefined();
+      const advanceProgress = store.advanceProgress!;
+
+      // Cold insert
+      await advanceProgress(421614, 100n, 5n, 100n, 1000n);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(await snapshotSyncState(421614)).toMatchObject({
+        last_activity_ts: '100',
+        last_activity_verse: '5',
+        scanned_through_ts: '100',
+        scanned_through_block: '1000',
+      });
+
+      // Watermark-only advance
+      await pool.query('TRUNCATE sync_state');
+      await seedSyncState(421614, 100n, 5n, 100n, 1000n);
+      let before = await snapshotSyncState(421614);
+      spy.calls.length = 0;
+      await advanceProgress(421614, 101n, 1n, 100n, 1000n);
+      let after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(after?.updated_at).not.toBe(before?.updated_at);
+      expect(after?.ctid).not.toBe(before?.ctid);
+      expect(after).toMatchObject({
+        last_activity_ts: '101',
+        last_activity_verse: '1',
+        scanned_through_ts: '100',
+        scanned_through_block: '1000',
+      });
+
+      // Scanned-only advance
+      await pool.query('TRUNCATE sync_state');
+      await seedSyncState(421614, 100n, 5n, 100n, 1000n);
+      before = await snapshotSyncState(421614);
+      spy.calls.length = 0;
+      await advanceProgress(421614, 100n, 5n, 100n, 1001n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(after?.updated_at).not.toBe(before?.updated_at);
+      expect(after?.ctid).not.toBe(before?.ctid);
+      expect(after).toMatchObject({
+        last_activity_ts: '100',
+        last_activity_verse: '5',
+        scanned_through_ts: '100',
+        scanned_through_block: '1001',
+      });
+
+      // Dual advance
+      await pool.query('TRUNCATE sync_state');
+      await seedSyncState(421614, 100n, 5n, 100n, 1000n);
+      before = await snapshotSyncState(421614);
+      spy.calls.length = 0;
+      await advanceProgress(421614, 101n, 2n, 101n, 1001n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(after?.updated_at).not.toBe(before?.updated_at);
+      expect(after?.ctid).not.toBe(before?.ctid);
+      expect(after).toMatchObject({
+        last_activity_ts: '101',
+        last_activity_verse: '2',
+        scanned_through_ts: '101',
+        scanned_through_block: '1001',
+      });
+
+      // No-advance replay (exact and strictly older) leaves updated_at and ctid untouched
+      await pool.query('TRUNCATE sync_state');
+      await seedSyncState(421614, 100n, 5n, 100n, 1000n);
+      before = await snapshotSyncState(421614);
+      spy.calls.length = 0;
+      await advanceProgress(421614, 100n, 5n, 100n, 1000n);
+      await advanceProgress(421614, 99n, 999n, 99n, 9999n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 0 }, { rowCount: 0 }]);
+      expect(after?.updated_at).toBe(before?.updated_at);
+      expect(after?.ctid).toBe(before?.ctid);
+      expect(after).toMatchObject({
+        last_activity_ts: '100',
+        last_activity_verse: '5',
+        scanned_through_ts: '100',
+        scanned_through_block: '1000',
+      });
+    },
+  );
+
+  itDb(
+    'advanceProgress handles null last_activity_verse, wide uint256 verseId, and chain isolation',
+    async () => {
+      const spy = spyPool(pool);
+      const store = createWatermarkStore(spy.pool);
+      const advanceProgress = store.advanceProgress!;
+      const lowVerse = (1n << 256n) - 3n;
+      const midVerse = (1n << 256n) - 2n;
+      const maxVerse = (1n << 256n) - 1n;
+
+      await seedSyncState(421614, 100n, null, 100n, 1000n);
+      await seedSyncState(84532, 50n, 1n, 50n, 500n);
+      let before = await snapshotSyncState(421614);
+      spy.calls.length = 0;
+
+      // Older watermark with stale scanned keeps null and skips update
+      await advanceProgress(421614, 99n, 999n, 100n, 1000n);
+      let after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 0 }]);
+      expect(after?.last_activity_verse).toBeNull();
+      expect(after?.updated_at).toBe(before?.updated_at);
+      expect(after?.ctid).toBe(before?.ctid);
+
+      // Older watermark with newer scanned keeps null while advancing scanned
+      spy.calls.length = 0;
+      await advanceProgress(421614, 99n, 999n, 100n, 1001n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(after).toMatchObject({
+        last_activity_ts: '100',
+        last_activity_verse: null,
+        scanned_through_ts: '100',
+        scanned_through_block: '1001',
+      });
+
+      // Same ts with null verse fills verse (even 0n) without moving scanned backwards
+      spy.calls.length = 0;
+      await advanceProgress(421614, 100n, 0n, 99n, 9999n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(after).toMatchObject({
+        last_activity_ts: '100',
+        last_activity_verse: '0',
+        scanned_through_ts: '100',
+        scanned_through_block: '1001',
+      });
+
+      // Wide uint256 tie-break precision
+      await advanceProgress(421614, 200n, midVerse, 200n, 2000n);
+      before = await snapshotSyncState(421614);
+      spy.calls.length = 0;
+      await advanceProgress(421614, 200n, lowVerse, 200n, 1999n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 0 }]);
+      expect(after?.last_activity_verse).toBe(midVerse.toString());
+      expect(after?.updated_at).toBe(before?.updated_at);
+      expect(after?.ctid).toBe(before?.ctid);
+
+      spy.calls.length = 0;
+      await advanceProgress(421614, 200n, maxVerse, 200n, 2000n);
+      after = await snapshotSyncState(421614);
+      expect(spy.calls).toEqual([{ rowCount: 1 }]);
+      expect(after).toMatchObject({
+        last_activity_ts: '200',
+        last_activity_verse: maxVerse.toString(),
+        scanned_through_ts: '200',
+        scanned_through_block: '2000',
+      });
+
+      // Other chain untouched
+      expect(await snapshotSyncState(84532)).toMatchObject({
+        last_activity_ts: '50',
+        last_activity_verse: '1',
+        scanned_through_ts: '50',
+        scanned_through_block: '500',
+      });
+    },
+  );
 });
 
 describe.skipIf(!databaseUrl)('dirty store', () => {

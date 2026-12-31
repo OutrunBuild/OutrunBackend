@@ -126,8 +126,18 @@ export async function scanChain(
       await ctx.deps.dirty.enqueueDirty(chainId, failure.verseId, 'structure');
     }
     const last = page.verses[page.verses.length - 1]!;
-    await ctx.deps.watermark.advanceWatermark(chainId, last.lastActivityAt, last.verseId);
-    await ctx.deps.watermark.advanceScanned(chainId, last.lastActivityAt, page.headBlock);
+    if (ctx.deps.watermark.advanceProgress !== undefined) {
+      await ctx.deps.watermark.advanceProgress(
+        chainId,
+        last.lastActivityAt,
+        last.verseId,
+        last.lastActivityAt,
+        page.headBlock,
+      );
+    } else {
+      await ctx.deps.watermark.advanceWatermark(chainId, last.lastActivityAt, last.verseId);
+      await ctx.deps.watermark.advanceScanned(chainId, last.lastActivityAt, page.headBlock);
+    }
     scanned += page.verses.length;
   }
   return { scanned, written };
