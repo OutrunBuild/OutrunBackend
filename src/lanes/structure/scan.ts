@@ -81,9 +81,10 @@ export async function scanChain(
   ctx: RoundContext,
   chainId: number,
 ): Promise<{ scanned: number; written: number }> {
-  const watermark = await ctx.deps.watermark.readWatermark(chainId);
-  // Walk rows after "bookmark − 10 minutes". The round-start cursor
-  // is the time window with an empty id component: the reader filters
+  const watermarkTs = ctx.syncTs.get(chainId);
+  // Walk rows after "bookmark − 10 minutes". The round-start watermark comes
+  // from the single sync_state snapshot loaded into ctx.syncTs; the time
+  // window has an empty id component: the reader filters
   // `lastActivityAt_gte $since`, so resuming from the watermark's verse id
   // would exclude every verse at or before that id — including the bookmark
   // verse's own next change, the lane's core change-detection case. Inside a
@@ -93,9 +94,9 @@ export async function scanChain(
   // walk would write nothing until the end and lose all progress on a crash.
   // Writes are idempotent, so a crash replays at most the current page.
   const since =
-    watermark === null || watermark.lastActivityTs <= STRUCTURE_LOOKBACK_SECONDS
+    watermarkTs === undefined || watermarkTs <= STRUCTURE_LOOKBACK_SECONDS
       ? 0n
-      : watermark.lastActivityTs - STRUCTURE_LOOKBACK_SECONDS;
+      : watermarkTs - STRUCTURE_LOOKBACK_SECONDS;
 
   let scanned = 0;
   let written = 0;

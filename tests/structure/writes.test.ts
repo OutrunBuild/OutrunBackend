@@ -822,6 +822,75 @@ describe.skipIf(!databaseUrl)('structure lane: writes', () => {
       await world.pool.end();
     }
   });
+
+  it('uses the round-start sync timestamp for the scan window without reading the watermark again', async () => {
+    const row = fakeVerse({
+      chainId: CHAIN_A,
+      verseId: 71n,
+      ts: 1_700_001_000n,
+      normal: 1n * E18,
+      holders: 2,
+    });
+    const verse: VerseRow = {
+      id: row.id,
+      chainId: row.chainId,
+      verseId: BigInt(row.verseId),
+      uAsset: row.uAsset,
+      stage: row.stage,
+      flashGenesis: row.flashGenesis,
+      genesisRaised: BigInt(row.totalGenesisFunds),
+      leverageInterest: BigInt(row.totalLeveragedInterest),
+      creditInterest: BigInt(row.totalCreditInterest),
+      leveragedDebt: BigInt(row.totalLeveragedDebt),
+      preorderRaised: BigInt(row.totalPreorderFunds),
+      participantCount: row.participantCount,
+      endTime: BigInt(row.endTime),
+      unlockTime: BigInt(row.unlockTime),
+      registeredAtTimestamp: BigInt(row.registeredAtTimestamp),
+      omnichainIds: row.omnichainIds.map((chainId) => BigInt(chainId)),
+      lastActivityAt: BigInt(row.lastActivityAt),
+    };
+    const world = await setupWorld([row]);
+    try {
+      await pool.query(
+        `INSERT INTO sync_state
+           (chain_id, last_activity_ts, scanned_through_ts, scanned_through_block, updated_at)
+         VALUES ($1, 1700001500, 0, 0, now())
+         ON CONFLICT (chain_id) DO UPDATE SET last_activity_ts = EXCLUDED.last_activity_ts`,
+        [CHAIN_A],
+      );
+      const sinceCalls: Array<{ chainId: number; since: bigint }> = [];
+      const reader: GraphReader = {
+        async *fetchChangedVerses(chainId, since) {
+          sinceCalls.push({ chainId, since });
+          yield { verses: [verse], headBlock: 900n };
+        },
+        async fetchVersesByIds() {
+          return { verses: [], headBlock: 0n };
+        },
+      };
+      let readWatermarkCalls = 0;
+      const baseWatermark = world.deps.watermark;
+      await runStructureLane({
+        ...world.deps,
+        reader,
+        watermark: {
+          ...baseWatermark,
+          readWatermark: async (chainId) => {
+            readWatermarkCalls += 1;
+            return baseWatermark.readWatermark(chainId);
+          },
+        },
+      });
+      expect(sinceCalls).toContainEqual({ chainId: CHAIN_A, since: 1_700_000_900n });
+      expect(
+        sinceCalls.filter((call) => call.chainId !== CHAIN_A).every((call) => call.since === 0n),
+      ).toBe(true);
+      expect(readWatermarkCalls).toBe(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
 });
 
 afterEach(async () => {
