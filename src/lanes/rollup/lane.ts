@@ -45,6 +45,7 @@ import {
   BOOTSTRAP_SWEEP_PAGES_PER_ROUND,
   CHANGED_PAGES_PER_ROUND,
   DECAY_BATCH_ROWS,
+  DECAY_FRESHNESS_SECONDS,
   DECAY_HEAD_FRESHNESS_SECONDS,
   HOUR_SECONDS,
   SWEEP_INTERVAL_SECONDS,
@@ -142,6 +143,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   // rollup_apr_state (failures + last completed sweep), not by one global flag.
   let aprFailuresSeen = 0;
   let aprChainsOk = 0;
+  let decayGateOpen = false;
+  let decayGateUnknown = false;
   const writeAprPage = createAprWriter(ctx);
 
   for (const chainId of deps.config.chains) {
@@ -150,13 +153,25 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     try {
       state = await readAprState(deps.pool, chainId);
       if (state === null) {
-        await query(
+        const inserted = await query<{ chain_id: number }>(
           deps.pool,
           `INSERT INTO rollup_apr_state (chain_id, changed_through)
-           VALUES ($1, $2::bigint) ON CONFLICT (chain_id) DO NOTHING`,
+           VALUES ($1, $2::bigint) ON CONFLICT (chain_id) DO NOTHING
+           RETURNING chain_id`,
           [chainId, (now - APR_WATERMARK_OVERLAP_SECONDS).toString()],
         );
-        state = await readAprState(deps.pool, chainId);
+        if ((inserted.rowCount ?? 0) > 0) {
+          state = {
+            changedThrough: now - APR_WATERMARK_OVERLAP_SECONDS,
+            sweepCursor: null,
+            sweptAt: null,
+            sweptHead: null,
+            failures: 0,
+            bootstrapped: false,
+          };
+        } else {
+          state = await readAprState(deps.pool, chainId);
+        }
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
@@ -168,13 +183,17 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       ctx.decayExcludedChains.push(chainId);
       continue;
     }
-    if (state === null) continue;
+    if (state === null) {
+      decayGateUnknown = true;
+      continue;
+    }
 
     let chainFailed = false;
     const since =
       (state.changedThrough ?? now - APR_WATERMARK_OVERLAP_SECONDS) - APR_WATERMARK_OVERLAP_SECONDS;
     let afterId = '';
     let incrementalOk = true;
+    let pendingChangedThrough: bigint | null = null;
     let pageSettled = true;
     let rewindWatermark: bigint | null = null;
     let headTimestamp: bigint | null = null;
@@ -271,18 +290,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       if (rewindWatermark !== null && rewindWatermark < nextWatermark) {
         nextWatermark = rewindWatermark;
       }
-      try {
-        await query(
-          deps.pool,
-          `UPDATE rollup_apr_state SET changed_through = $2::bigint WHERE chain_id = $1`,
-          [chainId, nextWatermark.toString()],
-        );
-      } catch (error) {
-        log.error(
-          { chainId, error: errorMessage(error) },
-          'rollup lane APR watermark write failed; the next round re-reads the window',
-        );
-      }
+      pendingChangedThrough = nextWatermark;
       aprChainsOk += 1;
       if (headTimestamp === null) {
         log.warn(
@@ -312,6 +320,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
     // sweep runs with a larger budget so a cold start is not a 20-round ramp; a
     // completed sweep keeps its completion time while the weekly re-sweep runs,
     // so the decay gate never goes dark just because a re-sweep is in flight.
+    let effectiveSweptAt = state.sweptAt;
+    let effectiveSweptHead = state.sweptHead;
     try {
       let sweepCursor = state.sweepCursor;
       const sweptAt = state.sweptAt;
@@ -376,6 +386,8 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
                  WHERE chain_id = $1`,
                 [chainId, now.toString(), sweepHead.toString()],
               );
+              effectiveSweptAt = now;
+              effectiveSweptHead = sweepHead;
             } else {
               // A short page against a stale/absent head is not proof the
               // backlog is complete. Keep the decay gate closed and let the
@@ -420,24 +432,64 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
       );
     }
 
-    // Persist the consecutive-failure count per chain: 0 means this round proved
-    // the chain's anchors fresh; the decay gate reads it.
     const nextFailures = chainFailed ? state.failures + 1 : 0;
+    const nextChangedThrough = incrementalOk ? pendingChangedThrough : null;
     try {
-      await query(deps.pool, `UPDATE rollup_apr_state SET failures = $2::int WHERE chain_id = $1`, [
-        chainId,
-        nextFailures,
-      ]);
+      await query(
+        deps.pool,
+        `UPDATE rollup_apr_state
+         SET changed_through = COALESCE($2::bigint, changed_through),
+             failures = $3::int
+         WHERE chain_id = $1
+           AND (($2::bigint IS NOT NULL AND changed_through IS DISTINCT FROM $2::bigint)
+                OR failures IS DISTINCT FROM $3::int)`,
+        [chainId, nextChangedThrough === null ? null : nextChangedThrough.toString(), nextFailures],
+      );
     } catch (error) {
       log.error(
         { chainId, error: errorMessage(error) },
-        'rollup lane APR failure counter write failed',
+        incrementalOk
+          ? 'rollup lane APR watermark write failed; the next round re-reads the window'
+          : 'rollup lane APR failure counter write failed',
       );
+      decayGateUnknown = true;
     }
     if (nextFailures > aprFailuresSeen) aprFailuresSeen = nextFailures;
+    if (
+      !chainFailed &&
+      nextFailures === 0 &&
+      effectiveSweptAt !== null &&
+      effectiveSweptHead !== null &&
+      now - effectiveSweptAt <= DECAY_FRESHNESS_SECONDS
+    ) {
+      decayGateOpen = true;
+    }
   }
 
-  await applyAprDecay(ctx, decayBatchRows);
+  if (!decayGateOpen && !decayGateUnknown) {
+    try {
+      const other = await query(
+        deps.pool,
+        `SELECT 1 FROM rollup_apr_state
+         WHERE NOT (chain_id = ANY($1::int[]))
+           AND failures = 0
+           AND swept_at IS NOT NULL
+           AND swept_at >= $2::bigint
+           AND swept_head IS NOT NULL
+         LIMIT 1`,
+        [deps.config.chains, (now - DECAY_FRESHNESS_SECONDS).toString()],
+      );
+      decayGateOpen = (other.rowCount ?? 0) > 0;
+    } catch (error) {
+      if (deps.signal?.aborted) throw error;
+      log.error(
+        { error: errorMessage(error) },
+        'rollup lane decay gate probe failed; running decay instead',
+      );
+      decayGateOpen = true;
+    }
+  }
+  if (decayGateOpen) await applyAprDecay(ctx, decayBatchRows);
 
   // --- 4. Recompute + commit, THEN prune (the order is load-bearing). -------
   await writeVolume(ctx, volumeByVerse, candidateIds, ctx.writtenVerses, storedVolumeByVerse);
