@@ -2751,6 +2751,39 @@ describe.skipIf(!databaseUrl)('claim service', () => {
       expect(rows.rows).toHaveLength(0);
     });
 
+    it('skips the empty active-anchor queries once the stored cursor has reached finalized', async () => {
+      const pool = getPool();
+      const harness = await createHarness(pool, { chainOverrides: simpleChains });
+      const anchorSql: string[] = [];
+      const original = pool.query.bind(pool);
+      vi.spyOn(pool, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
+        const sql = String(text);
+        if (
+          sql.includes('orphaned_at IS NULL') &&
+          (sql.includes('FROM claim_record') || sql.includes('FROM voucher_record'))
+        ) {
+          anchorSql.push(sql);
+        }
+        return original(text as never, params as never);
+      }) as typeof pool.query);
+
+      harness.chains.ethereum.finalizedBlock = 100n;
+      await harness.service.reconcile();
+      expect(anchorSql).toHaveLength(2);
+
+      anchorSql.length = 0;
+      await harness.service.reconcile();
+      expect(anchorSql).toHaveLength(0);
+
+      harness.chains.ethereum.finalizedBlock = 90n;
+      await harness.service.reconcile();
+      expect(anchorSql).toHaveLength(0);
+
+      harness.chains.ethereum.finalizedBlock = 110n;
+      await harness.service.reconcile();
+      expect(anchorSql).toHaveLength(2);
+    });
+
     it('reconciles merkle and voucher events, writes voucher records without bindings and advances monotonically', async () => {
       const pool = getPool();
       const harness = await createHarness(pool, { chainOverrides: simpleChains });

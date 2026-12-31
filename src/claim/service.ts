@@ -3133,7 +3133,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               });
             }
             const fromBlock = stored === null ? start : stored + 1n;
-            if (reader.getBlockHash !== undefined) {
+            if (reader.getBlockHash !== undefined && (stored === null || stored < finalized)) {
               const anchors = await listUncheckpointedActiveAnchors(
                 pool,
                 environment,
