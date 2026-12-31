@@ -57,22 +57,17 @@ export function computeVaultApr(vault: RollupVault, nowSec: bigint): string | nu
   );
 }
 
-export async function readAprState(pool: Pool, chainId: number): Promise<AprState | null> {
-  const { rows } = await pool.query<{
-    changed_through: string | null;
-    sweep_cursor: string | null;
-    swept_at: string | null;
-    swept_head: string | null;
-    failures: number;
-    bootstrapped: boolean;
-  }>(
-    `SELECT changed_through::text AS changed_through, sweep_cursor, swept_at::text AS swept_at,
-            swept_head::text AS swept_head, failures, bootstrapped
-     FROM rollup_apr_state WHERE chain_id = $1`,
-    [chainId],
-  );
-  const row = rows[0];
-  if (row === undefined) return null;
+type AprStateRow = {
+  chain_id?: number;
+  changed_through: string | null;
+  sweep_cursor: string | null;
+  swept_at: string | null;
+  swept_head: string | null;
+  failures: number;
+  bootstrapped: boolean;
+};
+
+function mapAprState(row: AprStateRow): AprState {
   return {
     changedThrough: row.changed_through === null ? null : BigInt(row.changed_through),
     sweepCursor: row.sweep_cursor,
@@ -81,6 +76,33 @@ export async function readAprState(pool: Pool, chainId: number): Promise<AprStat
     failures: row.failures,
     bootstrapped: row.bootstrapped,
   };
+}
+
+export async function readAprState(pool: Pool, chainId: number): Promise<AprState | null> {
+  const { rows } = await pool.query<AprStateRow>(
+    `SELECT changed_through::text AS changed_through, sweep_cursor, swept_at::text AS swept_at,
+            swept_head::text AS swept_head, failures, bootstrapped
+     FROM rollup_apr_state WHERE chain_id = $1`,
+    [chainId],
+  );
+  const row = rows[0];
+  return row === undefined ? null : mapAprState(row);
+}
+
+export async function readAprStateBatch(
+  pool: Pool,
+  chainIds: readonly number[],
+): Promise<Map<number, AprState>> {
+  const states = new Map<number, AprState>();
+  if (chainIds.length === 0) return states;
+  const { rows } = await pool.query<AprStateRow & { chain_id: number }>(
+    `SELECT chain_id, changed_through::text AS changed_through, sweep_cursor, swept_at::text AS swept_at,
+            swept_head::text AS swept_head, failures, bootstrapped
+     FROM rollup_apr_state WHERE chain_id = ANY($1::int[])`,
+    [[...chainIds]],
+  );
+  for (const row of rows) states.set(row.chain_id, mapAprState(row));
+  return states;
 }
 
 type AprPageOutcome = {
