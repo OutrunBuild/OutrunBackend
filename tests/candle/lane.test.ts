@@ -120,7 +120,14 @@ describe('candle math', () => {
         executedQueries.push({ sql, params });
         if (sql.includes('FROM candle_sync_state')) {
           return {
-            rows: [{ last_block_number: '500', last_log_index: 1, last_swap_ts: '7235' }],
+            rows: [
+              {
+                chain_id: 84532,
+                last_block_number: '500',
+                last_log_index: 1,
+                last_swap_ts: '7235',
+              },
+            ],
             rowCount: 1,
           };
         }
@@ -202,6 +209,9 @@ describe('candle math', () => {
     const cursorCall = executedQueries.find((q) => q.sql.includes('INSERT INTO candle_sync_state'));
     expect(cursorCall).toBeDefined();
     expect(cursorCall!.params[1]).toBe('510');
+    const cursorReads = executedQueries.filter((q) => q.sql.includes('FROM candle_sync_state'));
+    expect(cursorReads).toHaveLength(1);
+    expect(cursorReads[0]!.params[0]).toEqual(config.chains);
   });
 
   it('caches only resolved pool metas per chain and never negative-caches misses', async () => {
@@ -784,6 +794,11 @@ describe.skipIf(!databaseUrl)('candle lane db integration', () => {
     await runCandleLane({ pool: spiedPool, config, reader, pacer, nowSeconds: () => 10_000n });
     expect(sqlStatements.some((sql) => sql.includes('DELETE FROM verse_candle_1h'))).toBe(true);
     expect(paceBills).toEqual([1]);
+    const rollupStatements = sqlStatements.filter((sql) =>
+      sql.includes('INSERT INTO verse_candle_1h'),
+    );
+    expect(rollupStatements).toHaveLength(1);
+    expect(rollupStatements[0]).toContain('DELETE FROM verse_candle_1h');
     expect((await pool.query('SELECT 1 FROM verse_candle_1h')).rowCount).toBe(0);
 
     await pool.query(

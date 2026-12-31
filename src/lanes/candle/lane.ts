@@ -10,7 +10,7 @@ import { aggregateSwapsToMinuteBuckets } from './math.ts';
 import {
   advanceCandleSyncState,
   pruneExpiredMinuteCandles,
-  readCandleSyncState,
+  readCandleSyncStateBatch,
   readPreviousClosePrices,
   reconcileMinuteWindow,
   rollupHourCandles,
@@ -42,10 +42,11 @@ export async function runCandleLane(deps: CandleLaneDeps): Promise<CandleLaneRes
   let totalSwaps = 0;
   let totalMinuteBuckets = 0;
   let totalHourBuckets = 0;
+  const cursors = await readCandleSyncStateBatch(deps.pool, deps.config.chains);
 
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
-    const cursor = await readCandleSyncState(deps.pool, chainId);
+    const cursor = cursors.get(chainId) ?? null;
     const lookbackSec = reorgLookbackSeconds(chainId);
     const fromTs =
       cursor === null || cursor.lastSwapTs <= 0n

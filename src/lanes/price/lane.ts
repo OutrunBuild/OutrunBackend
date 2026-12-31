@@ -31,7 +31,7 @@ import {
   HOUR_BUCKET_RETENTION_SECONDS,
   advanceHourBucketThrough,
   buildBucketUpsert,
-  readHourBucketThrough,
+  readHourBucketThroughBatch,
   type BucketWrite,
   type HourBucket,
 } from '../../ingest/hour-buckets.ts';
@@ -103,6 +103,10 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
       if (changed > 0) await pacer.pace(changed, deps.signal);
     }
   };
+  const hourBucketThrough =
+    deps.ingestHourBuckets === false
+      ? new Map<number, bigint>()
+      : await readHourBucketThroughBatch(deps.pool, deps.config.chains);
 
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
@@ -114,7 +118,7 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
     // round so one bootstrap cannot pin the lane for the whole 25h window.
     let chainWindowSince = windowSince;
     try {
-      const through = await readHourBucketThrough(deps.pool, chainId);
+      const through = hourBucketThrough.get(chainId) ?? null;
       const earliest = hourStart - HOUR_BUCKET_RETENTION_SECONDS;
       const resumed = through === null ? earliest : through + HOUR_SECONDS;
       // A cursor older than the retention (a long outage) resumes from the
