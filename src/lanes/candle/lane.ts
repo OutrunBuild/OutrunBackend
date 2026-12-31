@@ -42,6 +42,7 @@ export async function runCandleLane(deps: CandleLaneDeps): Promise<CandleLaneRes
   let totalSwaps = 0;
   let totalMinuteBuckets = 0;
   let totalHourBuckets = 0;
+  if (deps.config.chains.length > 0) deps.signal?.throwIfAborted();
   const cursors = await readCandleSyncStateBatch(deps.pool, deps.config.chains);
 
   for (const chainId of deps.config.chains) {
