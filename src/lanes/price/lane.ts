@@ -103,10 +103,18 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
       if (changed > 0) await pacer.pace(changed, deps.signal);
     }
   };
-  const hourBucketThrough =
-    deps.ingestHourBuckets === false
-      ? new Map<number, bigint>()
-      : await readHourBucketThroughBatch(deps.pool, deps.config.chains);
+  let hourBucketThrough: Map<number, bigint> | null = null;
+  if (deps.ingestHourBuckets !== false && deps.config.chains.length > 0) {
+    try {
+      hourBucketThrough = await readHourBucketThroughBatch(deps.pool, deps.config.chains);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error;
+      log.error(
+        { chains: deps.config.chains, error: errorMessage(error) },
+        'price lane hour-bucket cursor read failed; skipping the history fill this round',
+      );
+    }
+  }
 
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
@@ -117,45 +125,47 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
     // hour (a fresh database or a worker outage). Bounded to GAP_FILL_HOURS per
     // round so one bootstrap cannot pin the lane for the whole 25h window.
     let chainWindowSince = windowSince;
-    try {
-      const through = hourBucketThrough.get(chainId) ?? null;
-      const earliest = hourStart - HOUR_BUCKET_RETENTION_SECONDS;
-      const resumed = through === null ? earliest : through + HOUR_SECONDS;
-      // A cursor older than the retention (a long outage) resumes from the
-      // oldest retained hour, not from months of history the rollup prunes.
-      const from = resumed > earliest ? resumed : earliest;
-      if (from <= lastCompletedHour) {
-        const chunkEnd =
-          from + (GAP_FILL_HOURS - 1n) * HOUR_SECONDS < lastCompletedHour
-            ? from + (GAP_FILL_HOURS - 1n) * HOUR_SECONDS
-            : lastCompletedHour;
-        const gap = await deps.reader.fetchHourBuckets(
-          chainId,
-          from,
-          deps.signal,
-          chunkEnd + HOUR_SECONDS,
-        );
-        await upsertBuckets(gap);
-        // Advance only after the rows commit; a failed fill retries the same
-        // range next round.
-        await advanceHourBucketThrough(deps.pool, chainId, chunkEnd);
-        if (chunkEnd === lastCompletedHour && from <= windowSince) {
-          // The committed gap already covers the last completed hour: keep only
-          // in-window buckets as candidates and start the next read at hourStart.
-          for (const bucket of gap) {
-            if (bucket.hourStart >= lastCompletedHour) {
-              windowCandidates.set(bucket.verseId.toString(), bucket.verseId);
+    if (hourBucketThrough !== null) {
+      try {
+        const through = hourBucketThrough.get(chainId) ?? null;
+        const earliest = hourStart - HOUR_BUCKET_RETENTION_SECONDS;
+        const resumed = through === null ? earliest : through + HOUR_SECONDS;
+        // A cursor older than the retention (a long outage) resumes from the
+        // oldest retained hour, not from months of history the rollup prunes.
+        const from = resumed > earliest ? resumed : earliest;
+        if (from <= lastCompletedHour) {
+          const chunkEnd =
+            from + (GAP_FILL_HOURS - 1n) * HOUR_SECONDS < lastCompletedHour
+              ? from + (GAP_FILL_HOURS - 1n) * HOUR_SECONDS
+              : lastCompletedHour;
+          const gap = await deps.reader.fetchHourBuckets(
+            chainId,
+            from,
+            deps.signal,
+            chunkEnd + HOUR_SECONDS,
+          );
+          await upsertBuckets(gap);
+          // Advance only after the rows commit; a failed fill retries the same
+          // range next round.
+          await advanceHourBucketThrough(deps.pool, chainId, chunkEnd);
+          if (chunkEnd === lastCompletedHour && from <= windowSince) {
+            // The committed gap already covers the last completed hour: keep only
+            // in-window buckets as candidates and start the next read at hourStart.
+            for (const bucket of gap) {
+              if (bucket.hourStart >= lastCompletedHour) {
+                windowCandidates.set(bucket.verseId.toString(), bucket.verseId);
+              }
             }
+            chainWindowSince = hourStart;
           }
-          chainWindowSince = hourStart;
         }
+      } catch (error) {
+        if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+        log.error(
+          { chainId, error: errorMessage(error) },
+          'price lane hour-bucket history fill failed; the cursor stays at the previous hour',
+        );
       }
-    } catch (error) {
-      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-      log.error(
-        { chainId, error: errorMessage(error) },
-        'price lane hour-bucket history fill failed; the cursor stays at the previous hour',
-      );
     }
 
     let buckets: HourBucket[];
