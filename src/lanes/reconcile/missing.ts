@@ -344,8 +344,8 @@ export async function queueOmniPending(
   try {
     // No +1 probe: the wrap rule is "empty window only", so an exactly-full
     // window keeps advancing and a short window is not treated as the end.
-    // The supply arm's correlated subqueries run per row on the wrap-to-end
-    // scan over healthy verses, so this is one of the known long scans.
+    // Multi-chain rows still probe sibling rows on the wrap-to-end scan over
+    // healthy verses, so this remains one of the known long scans.
     const page = await queryLong<{ verse_id: string }>(deps.pool, OMNI_PENDING_SQL, [
       chainId,
       cursor.toString(),

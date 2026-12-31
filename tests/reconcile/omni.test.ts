@@ -1,10 +1,11 @@
 import { Pool } from 'pg';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type DirtyRef } from '../../src/ingest/dirty.ts';
-import { LANDED_DIVERGENT_SQL } from '../../src/lanes/reconcile/sql.ts';
+import { LANDED_DIVERGENT_SQL, OMNI_PENDING_SQL } from '../../src/lanes/reconcile/sql.ts';
 import {
   CHAIN_A,
   CHAIN_B,
+  CHAIN_C,
   E18,
   databaseUrl,
   explainPlan,
@@ -409,6 +410,235 @@ describe.skipIf(!databaseUrl)('reconcile lane: omni', () => {
     expect(nodes.filter((node) => node['Node Type'] === 'Aggregate').length).toBeGreaterThanOrEqual(
       2,
     );
+  });
+
+  it('handles omni-pending edge cases and skips sibling scans for single-chain rows', async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('ALTER TABLE verse_totals ALTER COLUMN landed_chain_ids DROP NOT NULL');
+
+      const addMetric = (id: string, chainId: number, supply: string | null) =>
+        client.query(
+          `INSERT INTO verse_metrics (verse_id, chain_id, stage, local_supply)
+           VALUES ($1::numeric, $2, 'locked', $3::numeric)`,
+          [id, chainId, supply],
+        );
+      const addTotal = (
+        id: string,
+        landed: (number | null)[] | null,
+        complete: boolean,
+        raised: string | null,
+        supply: string | null,
+      ) =>
+        client.query(
+          `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, omni_complete, omni_raised, omni_supply)
+           VALUES ($1::numeric, 'UUSD', $2::int[], $3, $4::numeric, $5::numeric)`,
+          [id, landed, complete, raised, supply],
+        );
+
+      // 1: missing verse_totals row -> included
+      await addMetric('1', CHAIN_A, '5');
+      // 2-6: empty landed_chain_ids ('{}') -> expected sum is NULL, never m.local_supply
+      await addMetric('2', CHAIN_A, '5');
+      await addTotal('2', [], true, '1', null);
+      await addMetric('3', CHAIN_A, '5');
+      await addTotal('3', [], true, '1', '0');
+      await addMetric('4', CHAIN_A, '5');
+      await addTotal('4', [], true, '1', '5');
+      await addMetric('5', CHAIN_A, '5');
+      await addTotal('5', [], false, '1', null);
+      await addMetric('6', CHAIN_A, '5');
+      await addTotal('6', [], true, null, null);
+      // 7-10: NULL landed_chain_ids -> expected sum is NULL
+      await addMetric('7', CHAIN_A, '5');
+      await addTotal('7', null, true, '1', null);
+      await addMetric('8', CHAIN_A, '5');
+      await addTotal('8', null, true, '1', '5');
+      await addMetric('9', CHAIN_A, '5');
+      await addTotal('9', null, false, '1', null);
+      await addMetric('10', CHAIN_A, '5');
+      await addTotal('10', null, true, null, null);
+      // 11-16: duplicate and unsorted landed_chain_ids
+      await addMetric('11', CHAIN_A, '5');
+      await addTotal('11', [CHAIN_A, CHAIN_A], true, '1', '5');
+      await addMetric('12', CHAIN_A, '5');
+      await addTotal('12', [CHAIN_A, CHAIN_A], true, '1', '10');
+      await addMetric('13', CHAIN_A, '5');
+      await addMetric('13', CHAIN_B, '7');
+      await addTotal('13', [CHAIN_B, CHAIN_A], true, '1', '12');
+      await addMetric('14', CHAIN_A, '5');
+      await addMetric('14', CHAIN_B, '7');
+      await addTotal('14', [CHAIN_B, CHAIN_A], true, '1', '5');
+      await addMetric('15', CHAIN_A, '5');
+      await addMetric('15', CHAIN_B, '7');
+      await addTotal('15', [CHAIN_A, CHAIN_B, CHAIN_A], true, '1', '12');
+      await addMetric('16', CHAIN_A, '5');
+      await addMetric('16', CHAIN_B, '7');
+      await addTotal('16', [CHAIN_A, CHAIN_B, CHAIN_A], true, '1', '17');
+      // 17-20: landed_chain_ids excludes m.chain_id
+      await addMetric('17', CHAIN_A, '5');
+      await addMetric('17', CHAIN_B, '7');
+      await addTotal('17', [CHAIN_B], true, '1', '7');
+      await addMetric('18', CHAIN_A, '5');
+      await addMetric('18', CHAIN_B, '7');
+      await addTotal('18', [CHAIN_B], true, '1', '5');
+      await addMetric('19', CHAIN_A, '5');
+      await addTotal('19', [CHAIN_B], true, '1', '0');
+      await addMetric('20', CHAIN_A, '5');
+      await addTotal('20', [CHAIN_B], false, null, null);
+      // 21-24: multi-chain with all sibling local_supply NULL
+      await addMetric('21', CHAIN_A, null);
+      await addMetric('21', CHAIN_B, null);
+      await addTotal('21', [CHAIN_A, CHAIN_B], true, '1', null);
+      await addMetric('22', CHAIN_A, null);
+      await addMetric('22', CHAIN_B, null);
+      await addTotal('22', [CHAIN_A, CHAIN_B], true, '1', '0');
+      await addMetric('23', CHAIN_A, null);
+      await addMetric('23', CHAIN_B, null);
+      await addTotal('23', [CHAIN_A, CHAIN_B], false, '1', null);
+      await addMetric('24', CHAIN_A, null);
+      await addMetric('24', CHAIN_B, null);
+      await addTotal('24', [CHAIN_A, CHAIN_B], true, null, null);
+      // 25-27: multi-chain with partial sibling local_supply NULL
+      await addMetric('25', CHAIN_A, null);
+      await addMetric('25', CHAIN_B, '7');
+      await addTotal('25', [CHAIN_A, CHAIN_B], true, '1', '7');
+      await addMetric('26', CHAIN_A, null);
+      await addMetric('26', CHAIN_B, '7');
+      await addTotal('26', [CHAIN_A, CHAIN_B], true, '1', null);
+      await addMetric('27', CHAIN_A, '5');
+      await addMetric('27', CHAIN_B, null);
+      await addTotal('27', [CHAIN_A, CHAIN_B], true, '1', '0');
+      // 28-30: missing sibling row -> excluded regardless of omni flags
+      await addMetric('28', CHAIN_A, '5');
+      await addTotal('28', [CHAIN_A, CHAIN_B], true, '1', '999');
+      await addMetric('29', CHAIN_A, '5');
+      await addTotal('29', [CHAIN_A, CHAIN_B], false, null, null);
+      await addMetric('30', CHAIN_A, '5');
+      await addMetric('30', CHAIN_B, '7');
+      await addTotal('30', [CHAIN_A, CHAIN_B, CHAIN_C], false, null, null);
+      // 31-33: NULL elements inside landed_chain_ids -> excluded
+      await addMetric('31', CHAIN_A, '5');
+      await addTotal('31', [CHAIN_A, null], false, null, null);
+      await addMetric('32', CHAIN_A, '5');
+      await addTotal('32', [null], false, null, null);
+      await addMetric('33', CHAIN_A, '5');
+      await addTotal('33', [CHAIN_A, null, null], true, '1', '99');
+      // 34-41, 100: single-chain fast path + numeric ordering beyond lexicographic
+      await addMetric('34', CHAIN_A, '5');
+      await addTotal('34', [CHAIN_A], true, '1', '5');
+      await addMetric('35', CHAIN_A, '5');
+      await addTotal('35', [CHAIN_A], true, '1', '6');
+      await addMetric('36', CHAIN_A, null);
+      await addTotal('36', [CHAIN_A], true, '1', null);
+      await addMetric('37', CHAIN_A, null);
+      await addTotal('37', [CHAIN_A], true, '1', '0');
+      await addMetric('38', CHAIN_A, '5');
+      await addTotal('38', [CHAIN_A], false, '1', '5');
+      await addMetric('39', CHAIN_A, '5');
+      await addTotal('39', [CHAIN_A], true, null, '5');
+      await addMetric('40', CHAIN_A, '0');
+      await addTotal('40', [CHAIN_A], true, '1', '0');
+      await addMetric('41', CHAIN_A, '0');
+      await addTotal('41', [CHAIN_A], true, '1', null);
+      await addMetric('100', CHAIN_A, '5');
+      await addTotal('100', [CHAIN_A], true, '1', '6');
+
+      const { rows } = await client.query<{ verse_id: string }>(OMNI_PENDING_SQL, [
+        CHAIN_A,
+        '0',
+        1000,
+      ]);
+      expect(rows.map((row) => row.verse_id)).toEqual([
+        '1',
+        '3',
+        '4',
+        '5',
+        '6',
+        '8',
+        '9',
+        '10',
+        '12',
+        '14',
+        '16',
+        '18',
+        '22',
+        '23',
+        '24',
+        '26',
+        '27',
+        '35',
+        '37',
+        '38',
+        '39',
+        '41',
+        '100',
+      ]);
+      const paged = await client.query<{ verse_id: string }>(OMNI_PENDING_SQL, [CHAIN_A, '10', 3]);
+      expect(paged.rows.map((row) => row.verse_id)).toEqual(['10', '12', '14']);
+    } finally {
+      await client.query('ROLLBACK').catch(() => {});
+      client.release();
+    }
+
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, local_supply)
+       SELECT g::numeric, $1, 'locked', (g * 10)::numeric FROM generate_series(1001, 1025) g`,
+      [CHAIN_A],
+    );
+    await pool.query(
+      `INSERT INTO verse_metrics (verse_id, chain_id, stage, local_supply)
+       SELECT g::numeric, $1, 'locked', (g * 20)::numeric FROM generate_series(1021, 1025) g`,
+      [CHAIN_B],
+    );
+    await pool.query(
+      `INSERT INTO verse_totals (verse_id, raise_asset, landed_chain_ids, omni_complete, omni_raised, omni_supply)
+       SELECT
+         g::numeric,
+         'UUSD',
+         CASE WHEN g <= 1020 THEN ARRAY[$1::int] ELSE ARRAY[$2::int, $1::int] END,
+         true,
+         1::numeric,
+         CASE WHEN g <= 1020 THEN (g * 10)::numeric ELSE (g * 30)::numeric END
+       FROM generate_series(1001, 1025) g`,
+      [CHAIN_A, CHAIN_B],
+    );
+    await pool.query('ANALYZE verse_metrics, verse_totals');
+
+    type AnalyzedNode = {
+      'Node Type': string;
+      Alias?: string;
+      'Actual Loops'?: number;
+      'One-Time Filter'?: string;
+      Plans?: AnalyzedNode[];
+    };
+    const collectNodes = (node: AnalyzedNode): AnalyzedNode[] => [
+      node,
+      ...(node.Plans ?? []).flatMap((child) => collectNodes(child)),
+    ];
+    const explainClient = await pool.connect();
+    try {
+      await explainClient.query('BEGIN');
+      await explainClient.query('SET LOCAL enable_seqscan = off');
+      await explainClient.query('SET LOCAL jit = off');
+      const { rows: planRows } = await explainClient.query<{
+        'QUERY PLAN': [{ Plan: AnalyzedNode }];
+      }>(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${OMNI_PENDING_SQL}`, [CHAIN_A, '1000', 1000]);
+      const root = planRows[0]?.['QUERY PLAN'][0]?.Plan;
+      expect(root).toBeDefined();
+      const serializedPlan = JSON.stringify(root);
+      expect(serializedPlan).not.toContain('Subplan Name');
+      expect(serializedPlan).not.toContain('SubPlan');
+      expect(serializedPlan).not.toContain('InitPlan');
+      const nodes = collectNodes(root!);
+      expect(nodes.some((node) => typeof node['One-Time Filter'] === 'string')).toBe(true);
+      const siblingNode = nodes.find((node) => node.Alias === 'sibling');
+      expect(siblingNode?.['Actual Loops']).toBe(5);
+    } finally {
+      await explainClient.query('ROLLBACK').catch(() => {});
+      explainClient.release();
+    }
   });
 
   it('advances the omni cursor through a short window and wraps only on an empty one', async () => {
