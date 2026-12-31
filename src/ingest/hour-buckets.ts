@@ -160,8 +160,9 @@ export async function advanceHourBucketThrough(
     `INSERT INTO hour_bucket_state (chain_id, through_hour, updated_at)
      VALUES ($1, $2::bigint, now())
      ON CONFLICT (chain_id) DO UPDATE
-     SET through_hour = GREATEST(hour_bucket_state.through_hour, EXCLUDED.through_hour),
-         updated_at = now()`,
+     SET through_hour = EXCLUDED.through_hour,
+         updated_at = now()
+     WHERE hour_bucket_state.through_hour < EXCLUDED.through_hour`,
     [chainId, through.toString()],
   );
 }

@@ -12,6 +12,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.ts';
 import { createGraphReader, GraphError } from '../src/ingest/graph.ts';
 import { createDirtyStore, requeueDirty } from '../src/ingest/dirty.ts';
+import { advanceHourBucketThrough } from '../src/ingest/hour-buckets.ts';
 import { beatHeartbeat, createWatermarkStore } from '../src/ingest/watermark.ts';
 import { byKeyset, keysetPage, pickRequested } from './helpers/graph.ts';
 
@@ -1281,4 +1282,74 @@ describe.skipIf(!databaseUrl)('beatHeartbeat (service_heartbeat)', () => {
     const { rows } = await pool.query<{ id: string }>('SELECT id FROM service_heartbeat');
     expect(rows.map((row) => row.id).sort()).toEqual(['backfill', 'worker']);
   });
+});
+
+describe.skipIf(!databaseUrl)('advanceHourBucketThrough (hour_bucket_state)', () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: databaseUrl });
+    await runner({
+      databaseUrl,
+      dir: fileURLToPath(new URL('../migrations', import.meta.url)),
+      direction: 'up',
+      migrationsTable: 'pgmigrations',
+      advisoryLockMode: 'wait',
+      log: () => {},
+    });
+  });
+
+  beforeEach(async () => {
+    await pool.query('TRUNCATE hour_bucket_state');
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  itDb(
+    'skips equal and regressing cursors without touching updated_at or ctid and advances newer ones',
+    async () => {
+      const rowCounts: Array<number | null> = [];
+      const trackedPool = {
+        query: async (text: string, values?: unknown[]) => {
+          const result = await pool.query(text, values);
+          rowCounts.push(result.rowCount);
+          return result;
+        },
+      } as unknown as Pool;
+      const readState = async () =>
+        (
+          await pool.query<{ through_hour: string; updated_at: string; ctid: string }>(
+            `SELECT through_hour::text AS through_hour, updated_at::text AS updated_at, ctid::text AS ctid
+             FROM hour_bucket_state WHERE chain_id = $1`,
+            [421614],
+          )
+        ).rows[0]!;
+
+      await advanceHourBucketThrough(trackedPool, 421614, 1000n);
+      expect(rowCounts.at(-1)).toBe(1);
+
+      await pool.query(
+        "UPDATE hour_bucket_state SET updated_at = now() - interval '1 minute' WHERE chain_id = $1",
+        [421614],
+      );
+      const baseline = await readState();
+
+      await advanceHourBucketThrough(trackedPool, 421614, 1000n);
+      expect(rowCounts.at(-1)).toBe(0);
+      expect(await readState()).toEqual(baseline);
+
+      await advanceHourBucketThrough(trackedPool, 421614, 500n);
+      expect(rowCounts.at(-1)).toBe(0);
+      expect(await readState()).toEqual(baseline);
+
+      await advanceHourBucketThrough(trackedPool, 421614, 1500n);
+      expect(rowCounts.at(-1)).toBe(1);
+      const advanced = await readState();
+      expect(advanced.through_hour).toBe('1500');
+      expect(advanced.updated_at).not.toBe(baseline.updated_at);
+      expect(advanced.ctid).not.toBe(baseline.ctid);
+    },
+  );
 });
