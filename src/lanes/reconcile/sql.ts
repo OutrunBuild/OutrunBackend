@@ -34,34 +34,45 @@ export const ROTATION_SQL = `
   LIMIT $3`;
 
 // Omni backfill channel: rows whose verse-level sum was never written while
-// every landed sibling row exists. The sibling NOT EXISTS keeps legitimately
-// incomplete verses (a landed chain has no row yet) out of the queue. The
-// omni_supply arm compares against the same readable-chain sum the structure
-// lane writes (SUM ignores a chain without a supply, exactly like the lane):
-// it covers never-written sums and sums left stale after the daily re-read or
-// a structure repair moved a chain's supply.
+// every landed sibling row exists. Single-chain rows (exactly ARRAY[m.chain_id])
+// compare directly against m.local_supply and skip sibling lookups via the
+// One-Time Filter inside the lateral subquery. Empty/NULL landed sets also skip
+// sibling lookups and compare against NULL. Other sets deduplicate landed ids
+// before LEFT JOINing sibling rows so duplicate chain_ids cannot double-count
+// SUM, and require present_count = expected_count so verses with a missing
+// sibling row or NULL element stay excluded.
 export const OMNI_PENDING_SQL = `
   SELECT m.verse_id::text AS verse_id
   FROM verse_metrics m
   LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
+  LEFT JOIN LATERAL (
+    SELECT
+      SUM(sibling.local_supply) AS omni_sum,
+      count(*) AS expected_count,
+      count(sibling.chain_id) AS present_count
+    FROM (
+      SELECT DISTINCT landed_id
+      FROM unnest(t.landed_chain_ids) AS u(landed_id)
+    ) AS landed
+    LEFT JOIN verse_metrics sibling
+      ON sibling.verse_id = m.verse_id
+     AND sibling.chain_id = landed.landed_id
+    WHERE t.landed_chain_ids IS DISTINCT FROM ARRAY[m.chain_id]
+      AND COALESCE(cardinality(t.landed_chain_ids), 0) > 0
+  ) agg ON TRUE
   WHERE m.chain_id = $1
     AND m.verse_id >= $2::numeric
     AND (
       COALESCE(t.omni_complete, false) = false
       OR t.omni_raised IS NULL
-      OR t.omni_supply IS DISTINCT FROM (
-        SELECT SUM(sibling.local_supply) FROM verse_metrics sibling
-        WHERE sibling.verse_id = m.verse_id
-          AND sibling.chain_id = ANY(t.landed_chain_ids)
-      )
+      OR t.omni_supply IS DISTINCT FROM CASE
+        WHEN t.landed_chain_ids = ARRAY[m.chain_id] THEN m.local_supply
+        ELSE agg.omni_sum
+      END
     )
-    AND NOT EXISTS (
-      SELECT 1
-      FROM unnest(t.landed_chain_ids) AS landed(chain_id)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM verse_metrics sibling
-        WHERE sibling.verse_id = m.verse_id AND sibling.chain_id = landed.chain_id
-      )
+    AND (
+      t.landed_chain_ids = ARRAY[m.chain_id]
+      OR agg.present_count = agg.expected_count
     )
   ORDER BY m.verse_id
   LIMIT $3`;
