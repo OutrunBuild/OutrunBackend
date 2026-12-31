@@ -137,6 +137,32 @@ export const INSERT_MISSING_SQL = `
     to_timestamp($11::double precision), now())
   ON CONFLICT (verse_id, chain_id) DO NOTHING`;
 
+// Page-shaped variant of INSERT_MISSING_SQL: one payload insert per page
+// instead of one per row. RETURNING reports only rows this statement inserted
+// so the caller can restrict the totals write and pacer billing to them.
+export const INSERT_MISSING_BATCH_SQL = `
+  INSERT INTO verse_metrics (
+    verse_id, chain_id, stage, created_at,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised, local_holders, local_supply,
+    progress_sort, ends_at, unlocks_at, updated_at)
+  SELECT
+    v.verse_id, v.chain_id, v.stage, to_timestamp(v.created_at),
+    v.genesis_raised, v.leverage_interest, v.credit_interest, v.leverage_debt, v.preorder_raised, v.local_holders, NULL,
+    v.progress_sort, to_timestamp(v.ends_at), to_timestamp(v.unlocks_at), now()
+  FROM unnest(
+    $1::numeric[], $2::int[], $3::text[], $4::double precision[],
+    $5::numeric[], $6::numeric[], $7::numeric[], $8::numeric[], $9::numeric[],
+    $10::int[], $11::numeric[],
+    $12::double precision[], $13::double precision[]
+  ) AS v(
+    verse_id, chain_id, stage, created_at,
+    genesis_raised, leverage_interest, credit_interest, leverage_debt, preorder_raised,
+    local_holders, progress_sort, ends_at, unlocks_at
+  )
+  ORDER BY v.verse_id ASC, v.chain_id ASC
+  ON CONFLICT (verse_id, chain_id) DO NOTHING
+  RETURNING verse_id::text AS verse_id, chain_id`;
+
 // landed_chain_ids is derived from stored rows (the chain row above was just
 // inserted), never from the Graph's omnichainIds: the request set is not
 // landing evidence, and a requested chain that never landed must not enter
@@ -151,3 +177,36 @@ export const INSERT_MISSING_TOTALS_SQL = `
     (SELECT COALESCE(SUM(genesis_raised + leverage_interest), 0)
      FROM verse_metrics WHERE verse_id = $1::numeric), now())
   ON CONFLICT (verse_id) DO NOTHING`;
+
+// Page-shaped variant of INSERT_MISSING_TOTALS_SQL: the landed set and size
+// are aggregated for the inserted verse ids in one GROUP BY instead of two
+// correlated subqueries per verse.
+export const INSERT_MISSING_TOTALS_BATCH_SQL = `
+  WITH input AS (
+    SELECT verse_id, raise_asset, flash_genesis
+    FROM unnest($1::numeric[], $2::text[], $3::boolean[])
+      AS v(verse_id, raise_asset, flash_genesis)
+  ),
+  agg AS (
+    SELECT
+      m.verse_id,
+      ARRAY_AGG(m.chain_id ORDER BY m.chain_id) AS landed_chain_ids,
+      COALESCE(SUM(m.genesis_raised + m.leverage_interest), 0) AS size_uasset
+    FROM verse_metrics m
+    WHERE m.verse_id = ANY($1::numeric[])
+    GROUP BY m.verse_id
+  )
+  INSERT INTO verse_totals (
+    verse_id, raise_asset, flash_genesis, landed_chain_ids, size_uasset, updated_at)
+  SELECT
+    i.verse_id,
+    i.raise_asset,
+    i.flash_genesis,
+    COALESCE(a.landed_chain_ids, '{}'::int[]),
+    COALESCE(a.size_uasset, 0),
+    now()
+  FROM input i
+  LEFT JOIN agg a ON a.verse_id = i.verse_id
+  ORDER BY i.verse_id ASC
+  ON CONFLICT (verse_id) DO NOTHING
+  RETURNING verse_id::text AS verse_id`;
