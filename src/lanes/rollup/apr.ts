@@ -90,6 +90,8 @@ type AprPageOutcome = {
   ok: boolean;
   /** Verse ids whose guarded UPDATE matched nothing (values equal, or the row is missing). */
   noWrite: bigint[];
+  /** Missing verse_totals rows newly inserted into dirty(structure) by this page. */
+  missingQueued: number;
   /** Oldest accrual among unsettled rows, for the caller's rewind-to-retry. */
   minUnsettleAnchor: bigint | null;
 };
@@ -117,6 +119,7 @@ export function createAprWriter(ctx: RollupRoundContext): AprPageWriter {
       readFailed: false,
       ok: true,
       noWrite: [],
+      missingQueued: 0,
       minUnsettleAnchor: null,
     };
     const trackUnsettle = (anchor: bigint) => {
@@ -197,23 +200,56 @@ export function createAprWriter(ctx: RollupRoundContext): AprPageWriter {
             code: '22003',
           });
         }
-        const result = await query(
+        const result = await query<{ verse_id: string; kind: 'updated' | 'queued' }>(
           deps.pool,
-          `UPDATE verse_totals
-           SET staking_apr = $2::numeric, last_rate_at = $3::bigint,
-               apr_chain_id = $4::int, updated_at = now()
-           WHERE verse_id = $1::numeric
-             AND (staking_apr IS DISTINCT FROM $2::numeric
-                  OR last_rate_at IS DISTINCT FROM $3::bigint
-                  OR apr_chain_id IS DISTINCT FROM $4::int)`,
+          `WITH existing AS (
+             SELECT $1::numeric AS verse_id, $2::numeric AS apr, $3::bigint AS last_rate_at,
+                    $4::int AS chain_id,
+                    (t.verse_id IS NOT NULL) AS row_exists,
+                    (t.staking_apr IS DISTINCT FROM $2::numeric
+                     OR t.last_rate_at IS DISTINCT FROM $3::bigint
+                     OR t.apr_chain_id IS DISTINCT FROM $4::int) AS changed
+             FROM (SELECT 1) AS _
+             LEFT JOIN verse_totals t ON t.verse_id = $1::numeric
+           ),
+           updated AS (
+             UPDATE verse_totals t
+             SET staking_apr = $2::numeric, last_rate_at = $3::bigint,
+                 apr_chain_id = $4::int, updated_at = now()
+             FROM existing v
+             WHERE v.row_exists AND v.changed
+               AND t.verse_id = $1::numeric
+               AND (t.staking_apr IS DISTINCT FROM $2::numeric
+                    OR t.last_rate_at IS DISTINCT FROM $3::bigint
+                    OR t.apr_chain_id IS DISTINCT FROM $4::int)
+             RETURNING t.verse_id
+           ),
+           queued AS (
+             INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+             SELECT $4::int, $1::numeric, 'structure', 0, now()
+             FROM existing v
+             WHERE NOT v.row_exists
+             ON CONFLICT (chain_id, verse_id, lane) DO NOTHING
+             RETURNING verse_id
+           )
+           SELECT verse_id::text AS verse_id, 'updated' AS kind FROM updated
+           UNION ALL
+           SELECT verse_id::text AS verse_id, 'queued' AS kind FROM queued`,
           [row.key, row.apr, row.lastRateAt, chainId],
         );
-        if ((result.rowCount ?? 0) > 0) {
+        let updated = false;
+        let queued = 0;
+        for (const entry of result.rows) {
+          if (entry.kind === 'updated') updated = true;
+          else queued += 1;
+        }
+        outcome.missingQueued += queued;
+        if (updated) {
           writtenVerses.add(row.key);
-          await pacer.pace(result.rowCount ?? 0, deps.signal);
+          await pacer.pace(1, deps.signal);
         } else {
-          // Equal values (idempotent replay) or the verse_totals row is missing;
-          // the caller tells the two apart with one conditional dirty probe.
+          // Equal values (idempotent replay) or the verse_totals row is missing
+          // (already queued into dirty(structure) by the CTE when absent).
           outcome.noWrite.push(row.verseId);
           trackUnsettle(row.anchor);
         }
@@ -257,20 +293,53 @@ export function createAprWriter(ctx: RollupRoundContext): AprPageWriter {
           `($${first}::numeric, $${first + 1}::numeric, $${first + 2}::bigint, $${first + 3}::int)`,
         );
       }
-      const result = await query<{ verse_id: string }>(
+      // One snapshot probes verse_totals once per batch: changed rows update,
+      // missing rows enqueue dirty(structure) in ascending PK order, and
+      // equal replays stay untouched without a second round trip.
+      const result = await query<{ verse_id: string; kind: 'updated' | 'queued' }>(
         deps.pool,
-        `UPDATE verse_totals t
-         SET staking_apr = v.apr, last_rate_at = v.last_rate_at,
-             apr_chain_id = v.chain_id, updated_at = now()
-         FROM (VALUES ${tuples.join(', ')}) AS v(verse_id, apr, last_rate_at, chain_id)
-         WHERE t.verse_id = v.verse_id
-           AND (t.staking_apr IS DISTINCT FROM v.apr
-                OR t.last_rate_at IS DISTINCT FROM v.last_rate_at
-                OR t.apr_chain_id IS DISTINCT FROM v.chain_id)
-         RETURNING t.verse_id::text AS verse_id`,
+        `WITH existing AS (
+           SELECT v.verse_id, v.apr, v.last_rate_at, v.chain_id,
+                  (t.verse_id IS NOT NULL) AS row_exists,
+                  (t.staking_apr IS DISTINCT FROM v.apr
+                   OR t.last_rate_at IS DISTINCT FROM v.last_rate_at
+                   OR t.apr_chain_id IS DISTINCT FROM v.chain_id) AS changed
+           FROM (VALUES ${tuples.join(', ')}) AS v(verse_id, apr, last_rate_at, chain_id)
+           LEFT JOIN verse_totals t ON t.verse_id = v.verse_id
+         ),
+         updated AS (
+           UPDATE verse_totals t
+           SET staking_apr = v.apr, last_rate_at = v.last_rate_at,
+               apr_chain_id = v.chain_id, updated_at = now()
+           FROM existing v
+           WHERE v.row_exists AND v.changed
+             AND t.verse_id = v.verse_id
+             AND (t.staking_apr IS DISTINCT FROM v.apr
+                  OR t.last_rate_at IS DISTINCT FROM v.last_rate_at
+                  OR t.apr_chain_id IS DISTINCT FROM v.chain_id)
+           RETURNING t.verse_id
+         ),
+         queued AS (
+           INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+           SELECT v.chain_id, v.verse_id, 'structure', 0, now()
+           FROM existing v
+           WHERE NOT v.row_exists
+           ORDER BY v.verse_id ASC
+           ON CONFLICT (chain_id, verse_id, lane) DO NOTHING
+           RETURNING verse_id
+         )
+         SELECT verse_id::text AS verse_id, 'updated' AS kind FROM updated
+         UNION ALL
+         SELECT verse_id::text AS verse_id, 'queued' AS kind FROM queued`,
         params,
       );
-      const updated = new Set(result.rows.map((row) => row.verse_id));
+      const updated = new Set<string>();
+      let queued = 0;
+      for (const row of result.rows) {
+        if (row.kind === 'updated') updated.add(row.verse_id);
+        else queued += 1;
+      }
+      outcome.missingQueued += queued;
       for (const row of batch) {
         if (updated.has(row.key)) {
           writtenVerses.add(row.key);
@@ -279,7 +348,8 @@ export function createAprWriter(ctx: RollupRoundContext): AprPageWriter {
           trackUnsettle(row.anchor);
         }
       }
-      await pacer.pace(result.rowCount ?? 0, deps.signal);
+      // Charge only updated verse_totals rows; dirty bookkeeping is not paced.
+      await pacer.pace(updated.size, deps.signal);
     };
 
     // The test seam forces one row's failure; those rows keep the single-row
@@ -290,59 +360,32 @@ export function createAprWriter(ctx: RollupRoundContext): AprPageWriter {
       if (deps.hooks?.failVerseWrite?.(row.verseId) === true) soloRows.push(row);
       else batchedRows.push(row);
     }
-    for (const row of soloRows) await writeAprRow(row);
-    for (const batch of chunkedBy(batchedRows, APR_WRITE_BATCH_VERSES)) {
-      deps.signal?.throwIfAborted();
-      try {
-        await writeAprBatch(batch);
-      } catch (error) {
-        if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-        if (!canRetryPerRow(error)) throw error;
+    try {
+      for (const row of soloRows) await writeAprRow(row);
+      for (const batch of chunkedBy(batchedRows, APR_WRITE_BATCH_VERSES)) {
+        deps.signal?.throwIfAborted();
+        try {
+          await writeAprBatch(batch);
+        } catch (error) {
+          if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+          if (!canRetryPerRow(error)) throw error;
+          log.warn(
+            { chainId, rows: batch.length, error: errorMessage(error) },
+            'rollup lane APR batch write failed; retrying row by row',
+          );
+          for (const row of batch) await writeAprRow(row);
+        }
+      }
+    } finally {
+      if (outcome.missingQueued > 0) {
         log.warn(
-          { chainId, rows: batch.length, error: errorMessage(error) },
-          'rollup lane APR batch write failed; retrying row by row',
+          { chainId, count: outcome.missingQueued },
+          'rollup lane queued missing verse_totals rows for the structure lane',
         );
-        for (const row of batch) await writeAprRow(row);
       }
     }
     return outcome;
   };
-}
-
-/**
- * Hand verse ids whose verse_totals row is missing to the structure lane
- * (the cross-lane repair channel: the rollup lane cannot insert the row
- * itself — `raise_asset` is first-seen data it does not know). Rows that
- * exist are skipped here, so an idempotent replay never queues noise.
- */
-export async function enqueueMissingVerseRows(
-  ctx: RollupRoundContext,
-  chainId: number,
-  verseIds: readonly bigint[],
-): Promise<number> {
-  const { deps, log } = ctx;
-  if (verseIds.length === 0) return 0;
-  const params: unknown[] = [chainId];
-  const tuples = verseIds.map((verseId) => {
-    params.push(verseId.toString());
-    return `($${params.length}::numeric)`;
-  });
-  const result = await query(
-    deps.pool,
-    `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
-     SELECT $1, refs.verse_id, 'structure', 0, now()
-     FROM (VALUES ${tuples.join(', ')}) AS refs(verse_id)
-     WHERE NOT EXISTS (SELECT 1 FROM verse_totals t WHERE t.verse_id = refs.verse_id)
-     ON CONFLICT (chain_id, verse_id, lane) DO NOTHING`,
-    params,
-  );
-  if ((result.rowCount ?? 0) > 0) {
-    log.warn(
-      { chainId, count: result.rowCount ?? 0 },
-      'rollup lane queued missing verse_totals rows for the structure lane',
-    );
-  }
-  return result.rowCount ?? 0;
 }
 
 /** Decay a quiet accrual to 0 with a local UPDATE, behind the per-chain gate. */
