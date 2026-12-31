@@ -191,11 +191,12 @@ describe.skipIf(!databaseUrl)('synthetic seed', () => {
 // Argument parsing needs no database, so it stays outside the database-gated suite.
 describe('seed statement channel', () => {
   it('runs the seed statement through queryLong', async () => {
+    const beginLong = `BEGIN; SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}; SET LOCAL jit = off`;
     const statements: string[] = [];
     const client = {
       async query(text: string) {
         statements.push(text);
-        if (text === 'BEGIN' || text.startsWith('SET LOCAL') || text === 'COMMIT') {
+        if (text === beginLong || text === 'COMMIT') {
           return { rows: [], rowCount: 0 };
         }
         return { rows: [{ inserted: 3, totals_inserted: 1 }], rowCount: 1 };
@@ -205,13 +206,7 @@ describe('seed statement channel', () => {
     const fakePool = { connect: async () => client } as unknown as Pool;
     const result = await seed(fakePool, { synthetic: 10, chains: [CHAIN_A] });
     expect(result).toEqual({ inserted: 3, totalsInserted: 1 });
-    expect(statements).toEqual([
-      'BEGIN',
-      `SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}`,
-      'SET LOCAL jit = off',
-      expect.stringContaining('WITH params AS'),
-      'COMMIT',
-    ]);
+    expect(statements).toEqual([beginLong, expect.stringContaining('WITH params AS'), 'COMMIT']);
   });
 });
 

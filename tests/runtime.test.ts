@@ -361,4 +361,67 @@ describe('database pool timeouts', () => {
       }
     },
   );
+
+  it.skipIf(!databaseUrl)(
+    'restores statement_timeout and jit after rollback and uses three round trips',
+    async () => {
+      const pool = createDatabasePool(databaseUrl, 1);
+      const statements: string[] = [];
+      const originalConnect = pool.connect.bind(pool);
+      pool.connect = ((callback?: unknown) => {
+        if (typeof callback === 'function') {
+          return (originalConnect as (cb: unknown) => void)(callback);
+        }
+        return originalConnect().then((client) => {
+          const originalQuery = client.query.bind(client);
+          const originalRelease = client.release.bind(client);
+          client.query = ((...args: unknown[]) => {
+            const first = args[0];
+            statements.push(
+              typeof first === 'string' ? first : ((first as { text?: string })?.text ?? ''),
+            );
+            return (originalQuery as (...inner: unknown[]) => unknown)(...args);
+          }) as typeof client.query;
+          client.release = ((...args: unknown[]) => {
+            client.query = originalQuery;
+            client.release = originalRelease;
+            return originalRelease(...(args as [boolean | Error | undefined]));
+          }) as typeof client.release;
+          return client;
+        });
+      }) as typeof pool.connect;
+      try {
+        const before = await pool.query<{ timeout: string; jit: string }>(
+          `SELECT current_setting('statement_timeout') AS timeout, current_setting('jit') AS jit`,
+        );
+        const during = await queryLong<{ timeout: string; jit: string }>(
+          pool,
+          `SELECT current_setting('statement_timeout') AS timeout, current_setting('jit') AS jit`,
+          [],
+        );
+        expect(during.rows[0]).toEqual({ timeout: '2min', jit: 'off' });
+        expect(statements).toEqual([
+          `BEGIN; SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}; SET LOCAL jit = off`,
+          `SELECT current_setting('statement_timeout') AS timeout, current_setting('jit') AS jit`,
+          'COMMIT',
+        ]);
+
+        statements.length = 0;
+        await expect(queryLong(pool, 'SELECT 1 / 0', [])).rejects.toThrow();
+        expect(statements).toEqual([
+          `BEGIN; SET LOCAL statement_timeout = ${String(DB_LONG_STATEMENT_TIMEOUT_MS)}; SET LOCAL jit = off`,
+          'SELECT 1 / 0',
+          'ROLLBACK',
+        ]);
+
+        const after = await pool.query<{ timeout: string; jit: string }>(
+          `SELECT current_setting('statement_timeout') AS timeout, current_setting('jit') AS jit`,
+        );
+        expect(after.rows[0]).toEqual(before.rows[0]);
+        expect(after.rows[0]?.timeout).toBe('5s');
+      } finally {
+        await pool.end();
+      }
+    },
+  );
 });
