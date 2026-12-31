@@ -2,14 +2,20 @@ import type { Logger } from 'pino';
 import type { Address } from 'viem';
 
 import { chunked as chunkBy } from '../../chunk.ts';
-import { queryLong, queryWithRetry as query } from '../../db.ts';
+import { canRetryPerRow, queryLong, queryWithRetry as query } from '../../db.ts';
 import { requeueDirty, requeueDirtyBatch, type DirtyRef } from '../../ingest/dirty.ts';
 import { GRAPH_PAGE_MAX, type VerseRow } from '../../ingest/graph.ts';
 import { progressOf, type FundraisingLegs } from '../../metrics/derive.ts';
 import type { RaiseAssetResolver } from '../../metrics/treasury-assets.ts';
 import type { Pacer } from '../../pacing.ts';
 
-import { INSERT_MISSING_SQL, INSERT_MISSING_TOTALS_SQL, OMNI_PENDING_SQL } from './sql.ts';
+import {
+  INSERT_MISSING_BATCH_SQL,
+  INSERT_MISSING_SQL,
+  INSERT_MISSING_TOTALS_BATCH_SQL,
+  INSERT_MISSING_TOTALS_SQL,
+  OMNI_PENDING_SQL,
+} from './sql.ts';
 import { errorMessage, fail } from './state.ts';
 import { treasuryMissing } from './structure.ts';
 import type { CandidateRow, ChainReportState, InsertOutcome, ReconcileDeps } from './types.ts';
@@ -151,7 +157,7 @@ export async function repairMissingRows(
 ): Promise<Set<string>> {
   const inserted = new Set<string>();
   try {
-    const insertMissing = async (graphRow: VerseRow): Promise<void> => {
+    const insertMissingOne = async (graphRow: VerseRow): Promise<void> => {
       // The inserts bill the shared pacer themselves, one row version per statement.
       const outcome = await insertMissingRow(deps, log, graphRow, thresholds, raiseAssetOf, pacer);
       if (outcome === 'inserted') {
@@ -159,6 +165,193 @@ export async function repairMissingRows(
         inserted.add(graphRow.verseId.toString());
       } else if (outcome === 'failed') {
         fail(state, log, 'reconcile missing-row repair failed');
+      }
+    };
+
+    const insertMissingPage = async (pageRows: readonly VerseRow[]): Promise<void> => {
+      if (pageRows.length === 0) return;
+      const unique = new Map<string, VerseRow>();
+      for (const graphRow of pageRows) {
+        const key = `${graphRow.chainId}:${graphRow.verseId.toString()}`;
+        if (!unique.has(key)) unique.set(key, graphRow);
+      }
+      const rows = [...unique.values()].sort((left, right) =>
+        left.verseId < right.verseId
+          ? -1
+          : left.verseId > right.verseId
+            ? 1
+            : left.chainId - right.chainId,
+      );
+
+      const structureRefs: DirtyRef[] = rows.map((graphRow) => ({
+        chainId: graphRow.chainId,
+        verseId: graphRow.verseId,
+        lane: 'structure',
+      }));
+      try {
+        await requeueDirtyBatch(deps.dirty, structureRefs);
+      } catch (error) {
+        log.error(
+          { chainId, rows: rows.length, error: errorMessage(error) },
+          'reconcile missing-row enqueue failed; insert skipped this round',
+        );
+        for (let remaining = rows.length; remaining > 0; remaining -= 1) {
+          fail(state, log, 'reconcile missing-row repair failed');
+        }
+        return;
+      }
+
+      const treasuryRefs: DirtyRef[] = [];
+      for (const graphRow of rows) {
+        if (
+          (graphRow.stage === 'locked' || graphRow.stage === 'unlocked') &&
+          (deps.config.treasuryWhitelist[graphRow.chainId]?.length ?? 0) > 0
+        ) {
+          treasuryRefs.push({
+            chainId: graphRow.chainId,
+            verseId: graphRow.verseId,
+            lane: 'treasury',
+          });
+        }
+      }
+      if (treasuryRefs.length > 0) {
+        try {
+          await requeueDirtyBatch(deps.dirty, treasuryRefs);
+        } catch (error) {
+          log.warn(
+            { chainId, rows: treasuryRefs.length, error: errorMessage(error) },
+            'reconcile treasury enqueue failed; rotation repair remains the backstop',
+          );
+        }
+      }
+
+      const prepared: {
+        graphRow: VerseRow;
+        raiseAsset: string;
+        progress: string | null;
+      }[] = [];
+      for (const graphRow of rows) {
+        const legs: FundraisingLegs = {
+          normal: graphRow.genesisRaised,
+          leverage: graphRow.leverageInterest,
+          leverageDebt: graphRow.leveragedDebt,
+          preorder: graphRow.preorderRaised,
+        };
+        const resolved = raiseAssetOf(graphRow.chainId, graphRow.uAsset);
+        if (resolved === null) {
+          log.warn(
+            { chainId: graphRow.chainId, uAsset: graphRow.uAsset },
+            'uAsset is not in the treasury whitelist; storing the address as raise_asset',
+          );
+        }
+        const raiseAsset = resolved ?? graphRow.uAsset.toLowerCase();
+        const threshold = thresholds.get(raiseAsset);
+        const progress = progressOf(
+          legs,
+          threshold === undefined ? null : threshold,
+          graphRow.creditInterest,
+        );
+        prepared.push({ graphRow, raiseAsset, progress });
+      }
+
+      const reportInsertFailure = (graphRow: VerseRow, error: unknown): void => {
+        log.error(
+          {
+            chainId: graphRow.chainId,
+            verseId: graphRow.verseId.toString(),
+            error: errorMessage(error),
+          },
+          'reconcile missing-row insert failed; dirty(structure) will repair it',
+        );
+      };
+      const fallBackPerRow = async (): Promise<void> => {
+        for (const graphRow of rows) await insertMissingOne(graphRow);
+      };
+
+      let metricsInserted: { verse_id: string; chain_id: number }[];
+      try {
+        const result = await query<{ verse_id: string; chain_id: number }>(
+          deps.pool,
+          INSERT_MISSING_BATCH_SQL,
+          [
+            prepared.map((item) => item.graphRow.verseId.toString()),
+            prepared.map((item) => item.graphRow.chainId),
+            prepared.map((item) => item.graphRow.stage),
+            prepared.map((item) => item.graphRow.registeredAtTimestamp.toString()),
+            prepared.map((item) => item.graphRow.genesisRaised.toString()),
+            prepared.map((item) => item.graphRow.leverageInterest.toString()),
+            prepared.map((item) => item.graphRow.creditInterest.toString()),
+            prepared.map((item) => item.graphRow.leveragedDebt.toString()),
+            prepared.map((item) => item.graphRow.preorderRaised.toString()),
+            prepared.map((item) => item.graphRow.participantCount),
+            prepared.map((item) => item.progress),
+            prepared.map((item) => item.graphRow.endTime.toString()),
+            prepared.map((item) => item.graphRow.unlockTime.toString()),
+          ],
+        );
+        metricsInserted = result.rows;
+        await pacer.pace(result.rowCount ?? 0, deps.signal);
+      } catch (error) {
+        if (deps.signal?.aborted) throw error;
+        if (canRetryPerRow(error)) {
+          await fallBackPerRow();
+          return;
+        }
+        for (const graphRow of rows) {
+          reportInsertFailure(graphRow, error);
+          fail(state, log, 'reconcile missing-row repair failed');
+        }
+        return;
+      }
+      if (metricsInserted.length === 0) return;
+
+      const preparedByKey = new Map(
+        prepared.map((item) => [
+          `${item.graphRow.chainId}:${item.graphRow.verseId.toString()}`,
+          item,
+        ]),
+      );
+      const insertedRows = metricsInserted
+        .map((row) => preparedByKey.get(`${row.chain_id}:${row.verse_id}`))
+        .filter((item): item is (typeof prepared)[number] => item !== undefined);
+      if (insertedRows.length === 0) return;
+
+      const markInserted = (item: (typeof prepared)[number]): void => {
+        state.missing += 1;
+        inserted.add(item.graphRow.verseId.toString());
+      };
+      try {
+        const totals = await query(deps.pool, INSERT_MISSING_TOTALS_BATCH_SQL, [
+          insertedRows.map((item) => item.graphRow.verseId.toString()),
+          insertedRows.map((item) => item.raiseAsset),
+          insertedRows.map((item) => item.graphRow.flashGenesis),
+        ]);
+        await pacer.pace(totals.rowCount ?? 0, deps.signal);
+        for (const item of insertedRows) markInserted(item);
+      } catch (error) {
+        if (deps.signal?.aborted) throw error;
+        if (canRetryPerRow(error)) {
+          for (const item of insertedRows) {
+            try {
+              const totals = await query(deps.pool, INSERT_MISSING_TOTALS_SQL, [
+                item.graphRow.verseId.toString(),
+                item.raiseAsset,
+                item.graphRow.flashGenesis,
+              ]);
+              await pacer.pace(totals.rowCount ?? 0, deps.signal);
+              markInserted(item);
+            } catch (inner) {
+              if (deps.signal?.aborted) throw inner;
+              reportInsertFailure(item.graphRow, inner);
+              fail(state, log, 'reconcile missing-row repair failed');
+            }
+          }
+          return;
+        }
+        for (const item of insertedRows) {
+          reportInsertFailure(item.graphRow, error);
+          fail(state, log, 'reconcile missing-row repair failed');
+        }
       }
     };
 
@@ -196,6 +389,7 @@ export async function repairMissingRows(
             fetchedById.set(row.verseId.toString(), row);
           }
         }
+        const pageRows: VerseRow[] = [];
         for (const verseId of missingIds) {
           const id = verseId.toString();
           const graphRow = fetchedById.get(id);
@@ -206,8 +400,9 @@ export async function repairMissingRows(
             );
             continue;
           }
-          await insertMissing(graphRow);
+          pageRows.push(graphRow);
         }
+        await insertMissingPage(pageRows);
       }
       return inserted;
     }
@@ -218,10 +413,12 @@ export async function repairMissingRows(
       if (page.verses.length === 0) continue;
       state.graphRows += page.verses.length;
       const present = await findPresent(page.verses.map((row) => row.verseId.toString()));
+      const missingRows: VerseRow[] = [];
       for (const graphRow of page.verses) {
         if (present.has(graphRow.verseId.toString())) continue;
-        await insertMissing(graphRow);
+        missingRows.push(graphRow);
       }
+      await insertMissingPage(missingRows);
     }
   } catch (error) {
     if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
