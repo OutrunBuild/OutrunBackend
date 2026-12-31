@@ -448,6 +448,78 @@ describe.skipIf(!databaseUrl)('rollup lane: volume', () => {
       await world.pool.end();
     }
   });
+
+  it('skips unchanged stored volume, writes NULL-to-zero and decay, and keeps scanned intact', async () => {
+    const world = await setupWorld();
+    const hourStart = (NOW / HOUR) * HOUR;
+    const paced: number[] = [];
+    world.deps.pacer = {
+      pace: async (rows: number) => {
+        paced.push(rows);
+      },
+    } as unknown as Pacer;
+    try {
+      await seedVerse(pool, {
+        verseId: 61n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        volume: (5n * E18).toString(),
+      });
+      await seedBucket(pool, {
+        verseId: 61n,
+        chainId: CHAIN_A,
+        hourStart: hourStart - 2n * HOUR,
+        volume: 5n * E18,
+      });
+
+      await seedVerse(pool, { verseId: 62n, chainId: CHAIN_A, landed: [CHAIN_A], volume: null });
+      await seedBucket(pool, {
+        verseId: 62n,
+        chainId: CHAIN_A,
+        hourStart: hourStart - 2n * HOUR,
+        volume: 0n,
+      });
+
+      await seedVerse(pool, {
+        verseId: 63n,
+        chainId: CHAIN_A,
+        landed: [CHAIN_A],
+        volume: (7n * E18).toString(),
+      });
+
+      await seedVerse(pool, { verseId: 64n, chainId: CHAIN_A, landed: [CHAIN_A], volume: '0' });
+      await seedBucket(pool, {
+        verseId: 64n,
+        chainId: CHAIN_A,
+        hourStart: hourStart - 2n * HOUR,
+        volume: 0n,
+      });
+
+      const volumeWriteParams: number[] = [];
+      const original = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        if (String(text).includes('AS v(verse_id, volume)')) {
+          volumeWriteParams.push(params?.length ?? 0);
+        }
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      const result = await world.run();
+
+      // 61 (unchanged nonzero) is the only skipped candidate; 62 (NULL -> 0)
+      // and 63 (decay 7 -> 0) write one row each, and 64 (stored 0, sum 0)
+      // goes through the guarded update without producing a row version.
+      expect(volumeWriteParams).toEqual([6]);
+      expect(paced).toEqual([2]);
+      expect(result).toMatchObject({ scanned: 4, written: 2, upsertedBuckets: 0 });
+      expect((await metricRow(pool, 61n, CHAIN_A))?.volume_uasset_24h).toBe((5n * E18).toString());
+      expect((await metricRow(pool, 62n, CHAIN_A))?.volume_uasset_24h).toBe('0');
+      expect((await metricRow(pool, 63n, CHAIN_A))?.volume_uasset_24h).toBe('0');
+      expect((await metricRow(pool, 64n, CHAIN_A))?.volume_uasset_24h).toBe('0');
+    } finally {
+      await world.pool.end();
+    }
+  });
 });
 
 afterEach(async () => {
