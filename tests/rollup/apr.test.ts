@@ -809,6 +809,304 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
     }
   });
 
+  it('checks missing verse_totals rows inside the batch CTE without pacing dirty inserts', async () => {
+    const world = await setupWorld();
+    try {
+      await pool.query(
+        `INSERT INTO verse_totals (verse_id, raise_asset, flash_genesis, landed_chain_ids, staking_apr, last_rate_at, apr_chain_id)
+         SELECT g::numeric, 'UUSD', false, ARRAY[421614]::int[], 2.607142, $1::bigint, 421614
+         FROM generate_series(10001, 11000) AS g`,
+        [NOW.toString()],
+      );
+      const vaults = Array.from({ length: 1_000 }, (_, index) => {
+        const id = 10_001 + index;
+        return {
+          id: `${CHAIN_A}-${id}`,
+          vault: `0x${id.toString(16).padStart(40, '0')}`,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        };
+      });
+      const mapping = new Map(vaults.map((row, index) => [row.vault, BigInt(10_001 + index)]));
+      const sqls: string[] = [];
+      const origQuery = world.pool.query.bind(world.pool);
+      const spyPool = {
+        query: (text: string, params?: unknown[]) => {
+          sqls.push(String(text));
+          return origQuery(text as never, params as never);
+        },
+      } as unknown as Pool;
+      let paceRows = 0;
+      const warns: Array<{ obj: unknown; msg: string | undefined }> = [];
+      const log = pino({ enabled: false });
+      log.warn = ((obj: unknown, msg?: string) => {
+        warns.push({ obj, msg });
+      }) as typeof log.warn;
+      const makeWriter = () =>
+        createAprWriter({
+          deps: {
+            pool: spyPool,
+            config: world.deps.config,
+            reader: {
+              fetchHourBuckets: async () => [],
+              fetchVaultsChangedPage: async () => ({
+                rows: [],
+                headTimestamp: NOW,
+                hasIndexingErrors: false,
+              }),
+              fetchVaultsPage: async () => ({
+                rows: [],
+                headTimestamp: NOW,
+                hasIndexingErrors: false,
+              }),
+              fetchVerseIdsByVault: async () => mapping,
+            },
+          },
+          log,
+          now: NOW,
+          pacer: {
+            pace: async (rows: number) => {
+              paceRows += rows;
+            },
+          },
+          resolvedApr: new Set(),
+          aprTouched: new Set(),
+          writtenVerses: new Set(),
+          decayExcludedChains: [],
+        });
+
+      const unchanged = await makeWriter()(CHAIN_A, vaults, true);
+      expect(unchanged.ok).toBe(true);
+      expect(unchanged.noWrite).toHaveLength(1_000);
+      expect(unchanged.missingQueued).toBe(0);
+      expect(unchanged.minUnsettleAnchor).toBe(NOW);
+      expect(sqls).toHaveLength(10);
+      expect(sqls.filter((sql) => sql.trimStart().startsWith('INSERT INTO dirty'))).toHaveLength(0);
+      expect(paceRows).toBe(0);
+      expect(warns).toHaveLength(0);
+
+      await pool.query(`DELETE FROM verse_totals WHERE verse_id IN ('10050', '10950')`);
+      await pool.query(`UPDATE verse_totals SET staking_apr = 1.000000 WHERE verse_id = '10123'`);
+      sqls.length = 0;
+      paceRows = 0;
+      warns.length = 0;
+
+      const withMissing = await makeWriter()(CHAIN_A, vaults, true);
+      expect(withMissing.ok).toBe(true);
+      expect(withMissing.noWrite).toHaveLength(999);
+      expect(withMissing.missingQueued).toBe(2);
+      expect(sqls).toHaveLength(10);
+      expect(sqls.filter((sql) => sql.trimStart().startsWith('INSERT INTO dirty'))).toHaveLength(0);
+      expect(paceRows).toBe(1);
+      expect(warns).toEqual([
+        {
+          obj: { chainId: CHAIN_A, count: 2 },
+          msg: 'rollup lane queued missing verse_totals rows for the structure lane',
+        },
+      ]);
+      const { rows: dirtyRows } = await pool.query<{ verse_id: string }>(
+        `SELECT verse_id::text AS verse_id FROM dirty WHERE lane = 'structure' AND chain_id = $1 ORDER BY verse_id ASC`,
+        [CHAIN_A],
+      );
+      expect(dirtyRows.map((row) => row.verse_id)).toEqual(['10050', '10950']);
+
+      sqls.length = 0;
+      paceRows = 0;
+      warns.length = 0;
+      const replay = await makeWriter()(CHAIN_A, vaults, true);
+      expect(replay.ok).toBe(true);
+      expect(replay.missingQueued).toBe(0);
+      expect(sqls).toHaveLength(10);
+      expect(paceRows).toBe(0);
+      expect(warns).toHaveLength(0);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('enqueues missing rows and paces only updated rows during per-row fallback', async () => {
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, { verseId: 12_001n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await seedVerse(pool, { verseId: 12_002n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await seedVerse(pool, { verseId: 12_003n, chainId: CHAIN_A, landed: [CHAIN_A] });
+      await pool.query(
+        `UPDATE verse_totals SET staking_apr = 1.000000, last_rate_at = $1::bigint, apr_chain_id = $2 WHERE verse_id = '12001'`,
+        [NOW.toString(), CHAIN_A],
+      );
+      await pool.query(
+        `UPDATE verse_totals SET staking_apr = 2.607142, last_rate_at = $1::bigint, apr_chain_id = $2 WHERE verse_id = '12002'`,
+        [NOW.toString(), CHAIN_A],
+      );
+      await pool.query(
+        `UPDATE verse_totals SET staking_apr = 1.500000, last_rate_at = $1::bigint, apr_chain_id = $2 WHERE verse_id = '12003'`,
+        [(NOW - 10n * DAY).toString(), CHAIN_A],
+      );
+      const vaults = [
+        {
+          id: '12001',
+          vault: VAULT_1,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        },
+        {
+          id: '12002',
+          vault: VAULT_2,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        },
+        {
+          id: '12003',
+          vault: VAULT_3,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: E18,
+          startRate7d: 1n,
+        },
+        {
+          id: '12004',
+          vault: VAULT_4,
+          deployedAt: NOW - 30n * DAY,
+          lastRateAt: NOW,
+          lastRate: 1_050n * 10n ** 15n,
+          startRate7d: E18,
+        },
+      ];
+      const mapping = new Map([
+        [VAULT_1, 12_001n],
+        [VAULT_2, 12_002n],
+        [VAULT_3, 12_003n],
+        [VAULT_4, 12_004n],
+      ]);
+      const sqls: string[] = [];
+      const origQuery = world.pool.query.bind(world.pool);
+      const spyPool = {
+        query: (text: string, params?: unknown[]) => {
+          sqls.push(String(text));
+          return origQuery(text as never, params as never);
+        },
+      } as unknown as Pool;
+      let paceCalls = 0;
+      let paceRows = 0;
+      const warns: Array<{ obj: unknown; msg: string | undefined }> = [];
+      const log = pino({ enabled: false });
+      log.warn = ((obj: unknown, msg?: string) => {
+        warns.push({ obj, msg });
+      }) as typeof log.warn;
+      const writeAprPage = createAprWriter({
+        deps: {
+          pool: spyPool,
+          config: world.deps.config,
+          reader: {
+            fetchHourBuckets: async () => [],
+            fetchVaultsChangedPage: async () => ({
+              rows: [],
+              headTimestamp: NOW,
+              hasIndexingErrors: false,
+            }),
+            fetchVaultsPage: async () => ({
+              rows: [],
+              headTimestamp: NOW,
+              hasIndexingErrors: false,
+            }),
+            fetchVerseIdsByVault: async () => mapping,
+          },
+        },
+        log,
+        now: NOW,
+        pacer: {
+          pace: async (rows: number) => {
+            paceCalls += 1;
+            paceRows += rows;
+          },
+        },
+        resolvedApr: new Set(),
+        aprTouched: new Set(),
+        writtenVerses: new Set(),
+        decayExcludedChains: [],
+      });
+
+      const outcome = await writeAprPage(CHAIN_A, vaults, true);
+      expect(outcome.ok).toBe(false);
+      expect(outcome.missingQueued).toBe(1);
+      expect(outcome.noWrite).toEqual([12_002n, 12_004n]);
+      expect(paceCalls).toBe(1);
+      expect(paceRows).toBe(1);
+      expect(sqls.filter((sql) => sql.trimStart().startsWith('INSERT INTO dirty'))).toHaveLength(0);
+      expect(
+        warns.filter((entry) => entry.msg?.includes('queued missing verse_totals rows')),
+      ).toEqual([
+        {
+          obj: { chainId: CHAIN_A, count: 1 },
+          msg: 'rollup lane queued missing verse_totals rows for the structure lane',
+        },
+      ]);
+      expect((await metricRow(pool, 12_001n, CHAIN_A))?.staking_apr).toBe('2.607142');
+      expect((await metricRow(pool, 12_002n, CHAIN_A))?.staking_apr).toBe('2.607142');
+      const { rows: degraded } = await pool.query<{ last_rate_at: string | null }>(
+        `SELECT last_rate_at::text AS last_rate_at FROM verse_totals WHERE verse_id = '12003'`,
+      );
+      expect(degraded[0]?.last_rate_at).toBeNull();
+      const { rows: dirtyRows } = await pool.query<{ verse_id: string }>(
+        `SELECT verse_id::text AS verse_id FROM dirty WHERE lane = 'structure' AND chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(dirtyRows.map((row) => row.verse_id)).toEqual(['12004']);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('holds the sweep cursor when a sweep page queues a missing row, then advances on conflict replay', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = NOW;
+      world.graphA.vaultedVerses.push(vaulted(CHAIN_A, 13_001n, VAULT_1));
+      world.graphA.vaults.push(
+        vaultRow({
+          chainId: CHAIN_A,
+          vault: VAULT_1,
+          deployedAt: NOW - 60n * DAY,
+          lastRateAt: NOW - 30n * DAY,
+        }),
+      );
+      await world.run();
+      const { rows: dirtyRows } = await pool.query<{ verse_id: string }>(
+        `SELECT verse_id::text AS verse_id FROM dirty WHERE lane = 'structure' AND chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(dirtyRows.map((row) => row.verse_id)).toEqual(['13001']);
+      const { rows: firstState } = await pool.query<{
+        sweep_cursor: string | null;
+        swept_at: string | null;
+      }>(
+        `SELECT sweep_cursor, swept_at::text AS swept_at FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(firstState[0]?.sweep_cursor).toBe('');
+      expect(firstState[0]?.swept_at).toBeNull();
+
+      await world.run();
+      const { rows: secondState } = await pool.query<{
+        sweep_cursor: string | null;
+        swept_at: string | null;
+      }>(
+        `SELECT sweep_cursor, swept_at::text AS swept_at FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(secondState[0]?.sweep_cursor).toBeNull();
+      expect(secondState[0]?.swept_at).toBe(NOW.toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('degrades a failed APR row and rewinds to retry it next round', async () => {
     const world = await setupWorld();
     try {
