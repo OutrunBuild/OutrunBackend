@@ -112,6 +112,7 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
     // Older history: only when the cursor has not reached the last completed
     // hour (a fresh database or a worker outage). Bounded to GAP_FILL_HOURS per
     // round so one bootstrap cannot pin the lane for the whole 25h window.
+    let chainWindowSince = windowSince;
     try {
       const through = await readHourBucketThrough(deps.pool, chainId);
       const earliest = hourStart - HOUR_BUCKET_RETENTION_SECONDS;
@@ -134,6 +135,16 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
         // Advance only after the rows commit; a failed fill retries the same
         // range next round.
         await advanceHourBucketThrough(deps.pool, chainId, chunkEnd);
+        if (chunkEnd === lastCompletedHour && from <= windowSince) {
+          // The committed gap already covers the last completed hour: keep only
+          // in-window buckets as candidates and start the next read at hourStart.
+          for (const bucket of gap) {
+            if (bucket.hourStart >= lastCompletedHour) {
+              windowCandidates.set(bucket.verseId.toString(), bucket.verseId);
+            }
+          }
+          chainWindowSince = hourStart;
+        }
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
@@ -145,7 +156,7 @@ export async function runPriceLane(deps: PriceLaneDepsWithClock): Promise<PriceL
 
     let buckets: HourBucket[];
     try {
-      buckets = await deps.reader.fetchHourBuckets(chainId, windowSince, deps.signal);
+      buckets = await deps.reader.fetchHourBuckets(chainId, chainWindowSince, deps.signal);
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
       log.error(

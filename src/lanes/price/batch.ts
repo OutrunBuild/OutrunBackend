@@ -16,6 +16,22 @@ import {
 import { PRICE_BATCH_ROWS, PRICE_WRITE_BATCH_VERSES } from './constants.ts';
 import type { PriceLaneDeps, PricePool, VerseChainRow, VerseWrite } from './types.ts';
 
+function isUnchangedWrite(write: VerseWrite, storedRows: readonly VerseChainRow[]): boolean {
+  const storedByChain = new Map(storedRows.map((row) => [row.chain_id, row]));
+  for (const row of write.rows) {
+    const stored = storedByChain.get(row.chainId);
+    if (stored === undefined) return false;
+    if (stored.local_market_value_uasset !== row.localValue) return false;
+    if (stored.chain_market_cap_uasset !== row.chainCap) return false;
+  }
+  if (write.raiseAsset !== null) {
+    const totalsRow = storedRows.find((row) => row.raise_asset !== null);
+    if (totalsRow === undefined) return false;
+    if (totalsRow.market_cap_uasset !== write.marketCap) return false;
+  }
+  return true;
+}
+
 /**
  * One candidate batch: batch-load the verse rows and the main pools the
  * candidates need, then write batches of `writeBatchSize` verses in ascending
@@ -41,6 +57,9 @@ export async function runPriceBatch(
               m.genesis_raised::text AS genesis_raised, m.leverage_interest::text AS leverage_interest,
               m.leverage_debt::text AS leverage_debt,
               m.preorder_raised::text AS preorder_raised, m.local_supply::text AS local_supply,
+              m.local_market_value_uasset::text AS local_market_value_uasset,
+              m.chain_market_cap_uasset::text AS chain_market_cap_uasset,
+              t.market_cap_uasset::text AS market_cap_uasset,
               COALESCE(t.landed_chain_ids, '{}'::int[]) AS landed_chain_ids
        FROM verse_metrics m
        LEFT JOIN verse_totals t ON t.verse_id = m.verse_id
@@ -196,8 +215,12 @@ export async function runPriceBatch(
       // the per-verse error, and the later success path must not erase that.
       outcomes.set(verseIdStr, null);
       if (write.rows.length > 0) {
-        pendingWrites.push(write);
-        pendingFlush = pendingWrites.length >= writeBatchSize;
+        if (isUnchangedWrite(write, rows)) {
+          written += 1;
+        } else {
+          pendingWrites.push(write);
+          pendingFlush = pendingWrites.length >= writeBatchSize;
+        }
       }
     } catch (error) {
       if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb

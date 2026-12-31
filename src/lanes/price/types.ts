@@ -102,6 +102,10 @@ export type VerseChainRow = {
   leverage_debt: string | null;
   preorder_raised: string;
   local_supply: string | null;
+  local_market_value_uasset: string | null;
+  chain_market_cap_uasset: string | null;
+  /** Verse-level market cap from verse_totals; null if unset or the row is missing. */
+  market_cap_uasset: string | null;
   landed_chain_ids: number[];
 };
 
