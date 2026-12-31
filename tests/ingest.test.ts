@@ -863,6 +863,35 @@ describe.skipIf(!databaseUrl)('dirty store', () => {
   );
 
   itDb(
+    'getDirty returns a due primary-key row and null when missing, backed off, or exhausted',
+    async () => {
+      const store = createDirtyStore(pool);
+      const wideVerseId = (1n << 255n) + 7n;
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at, last_error)
+         VALUES ($1, $2::numeric, 'structure', 2, now() - interval '1 second', 'transient'),
+                ($1, 2, 'structure', 1, now() + interval '1 hour', 'backoff'),
+                ($1, 3, 'structure', 5, now() - interval '1 second', 'exhausted')`,
+        [421614, wideVerseId.toString()],
+      );
+
+      const due = await store.getDirty?.(421614, wideVerseId, 'structure');
+      expect(due).toMatchObject({
+        chainId: 421614,
+        verseId: wideVerseId,
+        lane: 'structure',
+        attempts: 2,
+        lastError: 'transient',
+      });
+      expect(await store.getDirty?.(421614, wideVerseId, 'price')).toBeNull();
+      expect(await store.getDirty?.(84532, wideVerseId, 'structure')).toBeNull();
+      expect(await store.getDirty?.(421614, 2n, 'structure')).toBeNull();
+      expect(await store.getDirty?.(421614, 3n, 'structure')).toBeNull();
+      expect(await store.getDirty?.(421614, 99n, 'structure')).toBeNull();
+    },
+  );
+
+  itDb(
     'enqueue-or-revive inserts missing rows, revives exhausted ones, and keeps healthy backoff',
     async () => {
       const store = createDirtyStore(pool);

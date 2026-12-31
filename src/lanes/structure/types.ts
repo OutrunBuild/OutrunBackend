@@ -73,6 +73,12 @@ export type StructureLaneDeps = {
    */
   applyThresholdChanges?: boolean;
   /**
+   * Walk each ready chain's change stream after draining dirty(structure).
+   * Defaults to true; the /recompute request path sets false because it only
+   * recomputes one verse and does not read the scan watermark.
+   */
+  scanChanges?: boolean;
+  /**
    * The worker's shutdown signal. Once it aborts the round leaves at its next
    * loop boundary, before writing anything more; absent for callers that are
    * not the timed lane (the /recompute request path).

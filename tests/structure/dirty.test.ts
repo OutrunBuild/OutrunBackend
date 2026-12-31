@@ -338,6 +338,53 @@ describe.skipIf(!databaseUrl)('structure lane: dirty queues', () => {
       await world.pool.end();
     }
   });
+
+  it('scanChanges: false drains dirty without reading watermark or scanning changes', async () => {
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 44n, ts: 1_700_000_100n, normal: 100n * E18 }),
+      fakeVerse({ chainId: CHAIN_A, verseId: 45n, ts: 1_700_000_200n, normal: 50n * E18 }),
+    ]);
+    try {
+      await pool.query(
+        `INSERT INTO dirty (chain_id, verse_id, lane, attempts, next_attempt_at)
+         VALUES ($1, '44', 'structure', 0, now())`,
+        [CHAIN_A],
+      );
+      let readWatermarkCalls = 0;
+      let fetchChangedCalls = 0;
+      const baseWatermark = world.deps.watermark;
+      const baseReader = world.deps.reader;
+
+      const result = await runStructureLane({
+        ...world.deps,
+        scanChanges: false,
+        watermark: {
+          ...baseWatermark,
+          async readWatermark(chainId) {
+            readWatermarkCalls += 1;
+            return baseWatermark.readWatermark(chainId);
+          },
+        },
+        reader: {
+          ...baseReader,
+          async *fetchChangedVerses(...args) {
+            fetchChangedCalls += 1;
+            yield* baseReader.fetchChangedVerses(...args);
+          },
+        },
+      });
+
+      expect(result).toEqual({ scanned: 0, written: 1 });
+      expect(readWatermarkCalls).toBe(0);
+      expect(fetchChangedCalls).toBe(0);
+      expect(await metricsRow(pool, 44n, CHAIN_A)).toMatchObject({
+        genesis_raised: (100n * E18).toString(),
+      });
+      expect(await metricsRow(pool, 45n, CHAIN_A)).toBeUndefined();
+    } finally {
+      await world.pool.end();
+    }
+  });
 });
 
 afterEach(async () => {

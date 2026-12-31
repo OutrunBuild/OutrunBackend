@@ -152,13 +152,15 @@ function singleVersePriceReader(reader: PriceGraphReader): PriceGraphReader {
 /**
  * Restrict a lane's queue view to one verse. The forced row is returned even
  * when it is inside a retry backoff (a user-triggered recompute is an explicit
- * retry), while every other due row is left in place for the timed lane.
+ * retry) or excluded, while every other due row is left in place for the timed
+ * lane. Uses a primary-key lookup when the backing store provides `getDirty`,
+ * falling back to `takeDirty` otherwise.
  *
  * Contract the timed lanes lean on: `takeDirty` must never return an empty
  * array for a positive limit — a lane ends its drain on a short take, so an
  * empty view would silently turn the request's own batch into a no-op.
  */
-function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): DirtyStore {
+export function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): DirtyStore {
   const forcedRow = (lane: DirtyLane): DirtyRow => ({
     chainId,
     verseId,
@@ -177,6 +179,11 @@ function scopedDirtyStore(base: DirtyStore, chainId: number, verseId: bigint): D
     },
     async takeDirty(lane, limit, options) {
       if (limit <= 0) return [];
+      if (base.getDirty !== undefined) {
+        if (options?.excludeChainIds?.includes(chainId)) return [forcedRow(lane)];
+        const match = await base.getDirty(chainId, verseId, lane);
+        return [match ?? forcedRow(lane)];
+      }
       const due = await base.takeDirty(lane, limit, options);
       const match = due.find(
         (row) => row.chainId === chainId && row.verseId === verseId && row.lane === lane,
@@ -221,6 +228,7 @@ async function recomputeVerse(
     ports: deps.structure.ports,
     logger: log,
     applyThresholdChanges: false,
+    scanChanges: false,
   });
   // The lane is scoped to the requested chain, so `notReady` names at most it.
   const unready = structure.notReady?.[0];
