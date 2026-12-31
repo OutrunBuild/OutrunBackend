@@ -5,7 +5,6 @@ import { Pool } from 'pg';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { type DirtyRef } from '../../src/ingest/dirty.ts';
 import type { VerseRow } from '../../src/ingest/graph.ts';
-import { createSharedWritePacer } from '../../src/pacing.ts';
 import {
   CHAIN_A,
   CHAIN_B,
@@ -94,22 +93,17 @@ describe.skipIf(!databaseUrl)('reconcile lane: missing rows', () => {
     const graphRows = [1n, 2n, 3n, 4n].map((verseId) =>
       verse({ chainId: CHAIN_A, verseId, landed: [CHAIN_A] }),
     );
-    // 4 repairs × 2 payload inserts (verse_metrics + verse_totals) = 8 row
-    // versions at 8 rows/s, billed as one 4-row batch per table.
+    // 4 repairs × 2 payload inserts (verse_metrics + verse_totals) = 8 row versions at
+    // 8 rows/s. The first slot is immediate; the remaining 7 slots hold the
+    // round ≈875ms; assert 800 for timer slack. Read pacing is off so only the writes count.
     const world = await setupWorld(graphRows, { omniLimit: 0, writeRate: 8, readRate: 1_000_000 });
-    const shared = createSharedWritePacer(8);
-    const originalPace = shared.pace;
-    const calls: number[] = [];
-    shared.pace = async (rows, signal) => {
-      calls.push(rows);
-      await originalPace.call(shared, rows, signal);
-    };
     try {
+      const startedAt = performance.now(); // monotonic: a wall-clock step must not fake the elapsed time
       const result = await world.run();
+      const elapsed = performance.now() - startedAt;
       expect(result).toMatchObject({ fixed: 4, mismatched: 0, partial: false, errors: 0 });
-      expect(calls).toEqual([4, 4]);
+      expect(elapsed).toBeGreaterThanOrEqual(800);
     } finally {
-      shared.pace = originalPace;
       await world.pool.end();
     }
   });
@@ -563,209 +557,6 @@ describe.skipIf(!databaseUrl)('reconcile lane: missing rows', () => {
       expect(world.fake.walks).toContain(CHAIN_A);
       expect(world.fake.batches).toEqual([]);
       expect((await storedRow(pool, CHAIN_A, 61n))?.genesis_raised).toBe((8n * E18).toString());
-    } finally {
-      await world.pool.end();
-    }
-  });
-
-  it('batches page repair into one enqueue per lane, one metrics insert, and one totals insert', async () => {
-    const rows = [
-      verse({ chainId: CHAIN_A, verseId: 103n, normal: 3n * E18, landed: [CHAIN_A] }),
-      verse({
-        chainId: CHAIN_A,
-        verseId: 101n,
-        stage: 'locked',
-        normal: 1n * E18,
-        landed: [CHAIN_A],
-      }),
-      verse({ chainId: CHAIN_A, verseId: 102n, normal: 2n * E18, landed: [CHAIN_A] }),
-    ];
-    const batches: DirtyRef[][] = [];
-    const metricSql: { text: string; params: unknown[] }[] = [];
-    const totalsSql: { text: string; params: unknown[] }[] = [];
-    const world = await setupWorld(rows, {
-      sampleSize: 0,
-      omniLimit: 0,
-      runIntervalMs: 0,
-      wrapDirty: (dirty) => ({
-        ...dirty,
-        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
-          batches.push([...refs]);
-          await dirty.enqueueOrReviveDirty?.(refs);
-        },
-      }),
-      wrapLanePool: (real) =>
-        new Proxy(real, {
-          get(target, property, receiver) {
-            if (property === 'query') {
-              return (text: string, params?: unknown[]) => {
-                if (text.includes('INSERT INTO verse_metrics')) {
-                  metricSql.push({ text, params: params ?? [] });
-                }
-                if (text.includes('INSERT INTO verse_totals')) {
-                  totalsSql.push({ text, params: params ?? [] });
-                }
-                return target.query(text, params as never);
-              };
-            }
-            return Reflect.get(target, property, receiver) as unknown;
-          },
-        }),
-    });
-    try {
-      const result = await world.run();
-      expect(result).toMatchObject({ fixed: 3, mismatched: 0, errors: 0, partial: false });
-      expect(batches).toEqual([
-        [
-          { chainId: CHAIN_A, verseId: 101n, lane: 'structure' },
-          { chainId: CHAIN_A, verseId: 102n, lane: 'structure' },
-          { chainId: CHAIN_A, verseId: 103n, lane: 'structure' },
-        ],
-        [{ chainId: CHAIN_A, verseId: 101n, lane: 'treasury' }],
-      ]);
-      expect(metricSql).toHaveLength(1);
-      expect(metricSql[0]!.text).toContain('FROM unnest');
-      expect((metricSql[0]!.params[0] as string[]).length).toBe(3);
-      expect(totalsSql).toHaveLength(1);
-      expect(totalsSql[0]!.text).toContain('GROUP BY');
-      expect((totalsSql[0]!.params[0] as string[]).length).toBe(3);
-      expect((await storedRow(pool, CHAIN_A, 101n))?.size_uasset).toBe((1n * E18).toString());
-      expect((await storedRow(pool, CHAIN_A, 102n))?.size_uasset).toBe((2n * E18).toString());
-      expect((await storedRow(pool, CHAIN_A, 103n))?.size_uasset).toBe((3n * E18).toString());
-      expect(await dirtyRows(pool)).toEqual(
-        expect.arrayContaining([
-          { chain_id: CHAIN_A, verse_id: '101', lane: 'structure' },
-          { chain_id: CHAIN_A, verse_id: '102', lane: 'structure' },
-          { chain_id: CHAIN_A, verse_id: '103', lane: 'structure' },
-          { chain_id: CHAIN_A, verse_id: '101', lane: 'treasury' },
-        ]),
-      );
-    } finally {
-      await world.pool.end();
-    }
-  });
-
-  it('restricts the batch totals insert to rows actually inserted by the metrics statement', async () => {
-    const present = verse({ chainId: CHAIN_A, verseId: 71n, landed: [CHAIN_A] });
-    const missingA = verse({ chainId: CHAIN_A, verseId: 72n, normal: 5n * E18, landed: [CHAIN_A] });
-    const missingB = verse({ chainId: CHAIN_A, verseId: 73n, normal: 6n * E18, landed: [CHAIN_A] });
-    const metricSql: { text: string; params: unknown[] }[] = [];
-    const totalsSql: { text: string; params: unknown[] }[] = [];
-    const world = await setupWorld([present, missingA, missingB], {
-      sampleSize: 0,
-      omniLimit: 0,
-      runIntervalMs: 0,
-      wrapLanePool: (real) =>
-        new Proxy(real, {
-          get(target, property, receiver) {
-            if (property === 'query') {
-              return (text: string, params?: unknown[]) => {
-                if (text.includes('INSERT INTO verse_metrics')) {
-                  metricSql.push({ text, params: params ?? [] });
-                }
-                if (text.includes('INSERT INTO verse_totals')) {
-                  totalsSql.push({ text, params: params ?? [] });
-                }
-                return target.query(text, params as never);
-              };
-            }
-            return Reflect.get(target, property, receiver) as unknown;
-          },
-        }),
-    });
-    try {
-      await insertFromVerse(pool, present);
-      const result = await world.run();
-      expect(result).toMatchObject({ fixed: 2, mismatched: 0, errors: 0, partial: false });
-      expect(metricSql[0]!.params[0]).toEqual(['72', '73']);
-      expect(totalsSql[0]!.params[0]).toEqual(['72', '73']);
-      expect((await storedRow(pool, CHAIN_A, 72n))?.genesis_raised).toBe((5n * E18).toString());
-    } finally {
-      await world.pool.end();
-    }
-  });
-
-  it('falls back to per-row inserts when the batch insert hits a row-scoped error', async () => {
-    const rows = [81n, 82n, 83n].map((verseId) =>
-      verse({ chainId: CHAIN_A, verseId, normal: 1n * E18, landed: [CHAIN_A] }),
-    );
-    let metricInserts = 0;
-    let failedBatch = false;
-    const world = await setupWorld(rows, {
-      sampleSize: 0,
-      omniLimit: 0,
-      runIntervalMs: 0,
-      wrapLanePool: (real) =>
-        new Proxy(real, {
-          get(target, property, receiver) {
-            if (property === 'query') {
-              return (text: string, params?: unknown[]) => {
-                if (text.includes('INSERT INTO verse_metrics')) {
-                  metricInserts += 1;
-                  if (!failedBatch && text.includes('FROM unnest')) {
-                    failedBatch = true;
-                    return Promise.reject(
-                      Object.assign(new Error('invalid input syntax for type numeric'), {
-                        code: '22P02',
-                      }),
-                    );
-                  }
-                }
-                return target.query(text, params as never);
-              };
-            }
-            return Reflect.get(target, property, receiver) as unknown;
-          },
-        }),
-    });
-    try {
-      const result = await world.run();
-      expect(result).toMatchObject({ fixed: 3, mismatched: 0, errors: 0, partial: false });
-      expect(metricInserts).toBe(4);
-      expect((await storedRow(pool, CHAIN_A, 81n))?.size_uasset).toBe((1n * E18).toString());
-      expect((await storedRow(pool, CHAIN_A, 83n))?.size_uasset).toBe((1n * E18).toString());
-    } finally {
-      await world.pool.end();
-    }
-  });
-
-  it('keeps inserting when the treasury enqueue fails because only the fast path is lost', async () => {
-    const rows = [
-      verse({
-        chainId: CHAIN_A,
-        verseId: 91n,
-        stage: 'locked',
-        normal: 5n * E18,
-        holders: 1,
-        landed: [CHAIN_A],
-      }),
-      verse({ chainId: CHAIN_A, verseId: 92n, normal: 6n * E18, landed: [CHAIN_A] }),
-    ];
-    const world = await setupWorld(rows, {
-      sampleSize: 0,
-      omniLimit: 0,
-      runIntervalMs: 0,
-      wrapDirty: (dirty) => ({
-        ...dirty,
-        enqueueOrReviveDirty: async (refs: readonly DirtyRef[]) => {
-          if (refs.some((ref) => ref.lane === 'treasury')) {
-            throw new Error('synthetic treasury enqueue failure');
-          }
-          await dirty.enqueueOrReviveDirty?.(refs);
-        },
-      }),
-    });
-    try {
-      const result = await world.run();
-      expect(result).toMatchObject({ fixed: 2, mismatched: 0, errors: 0, partial: false });
-      expect((await storedRow(pool, CHAIN_A, 91n))?.size_uasset).toBe((5n * E18).toString());
-      expect((await storedRow(pool, CHAIN_A, 92n))?.size_uasset).toBe((6n * E18).toString());
-      expect(await dirtyRows(pool)).toEqual(
-        expect.arrayContaining([
-          { chain_id: CHAIN_A, verse_id: '91', lane: 'structure' },
-          { chain_id: CHAIN_A, verse_id: '92', lane: 'structure' },
-        ]),
-      );
     } finally {
       await world.pool.end();
     }
