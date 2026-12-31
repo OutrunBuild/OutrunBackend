@@ -1391,6 +1391,108 @@ describe.skipIf(!databaseUrl)('rollup lane: APR', () => {
       await world.pool.end();
     }
   });
+
+  it('reads a cold-start APR state once and skips state writes when nothing changed', async () => {
+    const world = await setupWorld();
+    let phase = 1;
+    const stateReads: number[] = [];
+    const stateInserts: string[] = [];
+    const mergedUpdates: { phase: number; rowCount: number | null }[] = [];
+    const original = world.pool.query.bind(world.pool);
+    vi.spyOn(world.pool, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
+      const result = await original(text as never, params as never);
+      const sql = String(text);
+      if (sql.includes('FROM rollup_apr_state WHERE chain_id')) stateReads.push(phase);
+      if (sql.includes('INSERT INTO rollup_apr_state')) stateInserts.push(sql);
+      if (sql.includes('SET changed_through = COALESCE')) {
+        mergedUpdates.push({ phase, rowCount: result.rowCount ?? null });
+      }
+      return result;
+    }) as typeof world.pool.query);
+    try {
+      await world.run();
+      expect(stateReads.filter((entry) => entry === 1)).toHaveLength(3);
+      expect(stateInserts).toHaveLength(3);
+      expect(stateInserts.every((sql) => sql.includes('RETURNING chain_id'))).toBe(true);
+      expect(
+        mergedUpdates.filter((entry) => entry.phase === 1 && entry.rowCount === 1),
+      ).toHaveLength(3);
+
+      phase = 2;
+      const before = await pool.query<{ chain_id: number; xmin: string; ctid: string }>(
+        'SELECT chain_id, xmin::text AS xmin, ctid::text AS ctid FROM rollup_apr_state ORDER BY chain_id',
+      );
+      await world.run();
+      const after = await pool.query<{ chain_id: number; xmin: string; ctid: string }>(
+        'SELECT chain_id, xmin::text AS xmin, ctid::text AS ctid FROM rollup_apr_state ORDER BY chain_id',
+      );
+      expect(after.rows).toEqual(before.rows);
+      expect(
+        mergedUpdates.filter((entry) => entry.phase === 2 && entry.rowCount === 0),
+      ).toHaveLength(3);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('merges changed_through and failures into one guarded UPDATE per chain', async () => {
+    const world = await setupWorld();
+    try {
+      world.graphA.headTimestamp = NOW;
+      await world.run();
+      world.clock.now = NOW + 60n;
+      world.graphA.headTimestamp = NOW + 60n;
+      const updates: number[] = [];
+      const original = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation((async (
+        text: string,
+        params?: unknown[],
+      ) => {
+        const result = await original(text as never, params as never);
+        if (String(text).includes('SET changed_through = COALESCE')) {
+          updates.push(result.rowCount ?? 0);
+        }
+        return result;
+      }) as typeof world.pool.query);
+      await world.run();
+      expect(updates).toEqual([1, 1, 1]);
+      const { rows } = await pool.query<{ changed_through: string }>(
+        `SELECT changed_through::text AS changed_through FROM rollup_apr_state WHERE chain_id = $1`,
+        [CHAIN_A],
+      );
+      expect(rows[0]?.changed_through).toBe((NOW + 60n).toString());
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('skips applyAprDecay when no chain can pass the decay gate, unless an unconfigured state row can', async () => {
+    const world = await setupWorld();
+    const dueSql: string[] = [];
+    const original = world.pool.query.bind(world.pool);
+    vi.spyOn(world.pool, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
+      if (String(text).includes('WITH due AS')) dueSql.push(String(text));
+      return original(text as never, params as never);
+    }) as typeof world.pool.query);
+    try {
+      world.graphA.failVaultReads = true;
+      world.graphB.failVaultReads = true;
+      world.graphC.failVaultReads = true;
+      await expect(world.run()).rejects.toThrow('APR read failed on every chain');
+      expect(dueSql).toHaveLength(0);
+
+      await pool.query(
+        `INSERT INTO rollup_apr_state (chain_id, failures, swept_at, swept_head)
+         VALUES (999999, 0, $1, $1)`,
+        [NOW.toString()],
+      );
+      await expect(world.run()).rejects.toThrow('APR read failed on every chain');
+      expect(dueSql).toHaveLength(1);
+    } finally {
+      await pool.query('DELETE FROM rollup_apr_state WHERE chain_id = 999999');
+      await world.pool.end();
+    }
+  });
 });
 
 describe('rollup graph reader: yieldVault -> verseId cache', () => {
