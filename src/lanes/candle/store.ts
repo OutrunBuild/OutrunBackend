@@ -48,6 +48,37 @@ export async function readCandleSyncState(
   };
 }
 
+export async function readCandleSyncStateBatch(
+  db: CandleDb,
+  chainIds: readonly number[],
+): Promise<Map<number, CandleSyncCursor>> {
+  const cursors = new Map<number, CandleSyncCursor>();
+  if (chainIds.length === 0) return cursors;
+  const { rows } = await query<{
+    chain_id: number;
+    last_block_number: string;
+    last_log_index: number;
+    last_swap_ts: string;
+  }>(
+    db,
+    `SELECT chain_id,
+            last_block_number::text AS last_block_number,
+            last_log_index,
+            last_swap_ts::text AS last_swap_ts
+     FROM candle_sync_state
+     WHERE chain_id = ANY($1::int[])`,
+    [[...chainIds]],
+  );
+  for (const row of rows) {
+    cursors.set(row.chain_id, {
+      lastBlockNumber: BigInt(row.last_block_number),
+      lastLogIndex: row.last_log_index,
+      lastSwapTs: BigInt(row.last_swap_ts),
+    });
+  }
+  return cursors;
+}
+
 export async function advanceCandleSyncState(
   db: CandleDb,
   chainId: number,
@@ -268,7 +299,27 @@ export async function rollupHourCandles(
       const i = params.length;
       return `($${i - 2}::int, $${i - 1}::numeric, TIMESTAMPTZ 'epoch' + $${i}::bigint * INTERVAL '1 second')`;
     });
-    const res = await query(
+    const deleteCte = pruneEmptyHours
+      ? `,
+       deleted AS (
+         DELETE FROM verse_candle_1h h
+         USING targets t
+         WHERE h.chain_id = t.chain_id
+           AND h.verse_id = t.verse_id
+           AND h.bucket_start = t.hour_start
+           AND NOT EXISTS (
+             SELECT 1
+             FROM verse_candle_1m c
+             WHERE c.chain_id = t.chain_id
+               AND c.verse_id = t.verse_id
+               AND c.bucket_start >= t.hour_start
+               AND c.bucket_start < t.hour_start + INTERVAL '1 hour'
+           )
+         RETURNING 1
+       )`
+      : '';
+    const deletedCount = pruneEmptyHours ? '(SELECT count(*)::int FROM deleted)' : '0';
+    const res = await query<{ upserted: number; deleted: number }>(
       db,
       `WITH targets(chain_id, verse_id, hour_start) AS (VALUES ${tuples.join(', ')}),
        rolled AS (
@@ -292,61 +343,45 @@ export async function rollupHourCandles(
           AND c.bucket_start >= t.hour_start
           AND c.bucket_start < t.hour_start + INTERVAL '1 hour'
          GROUP BY t.chain_id, t.verse_id, t.hour_start
-       )
-       INSERT INTO verse_candle_1h (
-         chain_id, verse_id, bucket_start,
-         open_price, high_price, low_price, close_price,
-         volume_uasset, uasset_decimals, swap_count, first_swap_key, last_swap_key
-       )
-       SELECT chain_id, verse_id, bucket_start,
-              open_price, high_price, low_price, close_price,
-              volume_uasset, uasset_decimals, swap_count, first_swap_key, last_swap_key
-       FROM rolled
-       ON CONFLICT (chain_id, verse_id, bucket_start) DO UPDATE
-       SET open_price     = EXCLUDED.open_price,
-           high_price     = EXCLUDED.high_price,
-           low_price      = EXCLUDED.low_price,
-           close_price    = EXCLUDED.close_price,
-           volume_uasset  = EXCLUDED.volume_uasset,
-           uasset_decimals = EXCLUDED.uasset_decimals,
-           swap_count     = EXCLUDED.swap_count,
-           first_swap_key = EXCLUDED.first_swap_key,
-           last_swap_key  = EXCLUDED.last_swap_key
-       WHERE verse_candle_1h.open_price     IS DISTINCT FROM EXCLUDED.open_price
-          OR verse_candle_1h.high_price     IS DISTINCT FROM EXCLUDED.high_price
-          OR verse_candle_1h.low_price      IS DISTINCT FROM EXCLUDED.low_price
-          OR verse_candle_1h.close_price    IS DISTINCT FROM EXCLUDED.close_price
-          OR verse_candle_1h.volume_uasset  IS DISTINCT FROM EXCLUDED.volume_uasset
-          OR verse_candle_1h.uasset_decimals IS DISTINCT FROM EXCLUDED.uasset_decimals
-          OR verse_candle_1h.swap_count     IS DISTINCT FROM EXCLUDED.swap_count
-          OR verse_candle_1h.first_swap_key IS DISTINCT FROM EXCLUDED.first_swap_key
-          OR verse_candle_1h.last_swap_key  IS DISTINCT FROM EXCLUDED.last_swap_key`,
+       ),
+       upserted AS (
+         INSERT INTO verse_candle_1h (
+           chain_id, verse_id, bucket_start,
+           open_price, high_price, low_price, close_price,
+           volume_uasset, uasset_decimals, swap_count, first_swap_key, last_swap_key
+         )
+         SELECT chain_id, verse_id, bucket_start,
+                open_price, high_price, low_price, close_price,
+                volume_uasset, uasset_decimals, swap_count, first_swap_key, last_swap_key
+         FROM rolled
+         ON CONFLICT (chain_id, verse_id, bucket_start) DO UPDATE
+         SET open_price     = EXCLUDED.open_price,
+             high_price     = EXCLUDED.high_price,
+             low_price      = EXCLUDED.low_price,
+             close_price    = EXCLUDED.close_price,
+             volume_uasset  = EXCLUDED.volume_uasset,
+             uasset_decimals = EXCLUDED.uasset_decimals,
+             swap_count     = EXCLUDED.swap_count,
+             first_swap_key = EXCLUDED.first_swap_key,
+             last_swap_key  = EXCLUDED.last_swap_key
+         WHERE verse_candle_1h.open_price     IS DISTINCT FROM EXCLUDED.open_price
+            OR verse_candle_1h.high_price     IS DISTINCT FROM EXCLUDED.high_price
+            OR verse_candle_1h.low_price      IS DISTINCT FROM EXCLUDED.low_price
+            OR verse_candle_1h.close_price    IS DISTINCT FROM EXCLUDED.close_price
+            OR verse_candle_1h.volume_uasset  IS DISTINCT FROM EXCLUDED.volume_uasset
+            OR verse_candle_1h.uasset_decimals IS DISTINCT FROM EXCLUDED.uasset_decimals
+            OR verse_candle_1h.swap_count     IS DISTINCT FROM EXCLUDED.swap_count
+            OR verse_candle_1h.first_swap_key IS DISTINCT FROM EXCLUDED.first_swap_key
+            OR verse_candle_1h.last_swap_key  IS DISTINCT FROM EXCLUDED.last_swap_key
+         RETURNING 1
+       )${deleteCte}
+       SELECT (SELECT count(*)::int FROM upserted) AS upserted,
+              ${deletedCount} AS deleted`,
       params,
     );
-    const upsertCount = res.rowCount ?? 0;
+    const upsertCount = res.rows[0]?.upserted ?? 0;
+    const deleteCount = res.rows[0]?.deleted ?? 0;
     written += upsertCount;
-    let deleteCount = 0;
-    if (pruneEmptyHours) {
-      const deleted = await query(
-        db,
-        `WITH targets(chain_id, verse_id, hour_start) AS (VALUES ${tuples.join(', ')})
-         DELETE FROM verse_candle_1h h
-         USING targets t
-         WHERE h.chain_id = t.chain_id
-           AND h.verse_id = t.verse_id
-           AND h.bucket_start = t.hour_start
-           AND NOT EXISTS (
-             SELECT 1
-             FROM verse_candle_1m c
-             WHERE c.chain_id = t.chain_id
-               AND c.verse_id = t.verse_id
-               AND c.bucket_start >= t.hour_start
-               AND c.bucket_start < t.hour_start + INTERVAL '1 hour'
-           )`,
-        params,
-      );
-      deleteCount = deleted.rowCount ?? 0;
-    }
     const billed = upsertCount + deleteCount;
     if (pacer !== undefined && billed > 0) await pacer.pace(billed, signal);
   }

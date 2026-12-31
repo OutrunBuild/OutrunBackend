@@ -94,6 +94,30 @@ describe.skipIf(!databaseUrl)('price lane: hour buckets', () => {
     }
   });
 
+  it('reads every chain hour-bucket cursor in one query', async () => {
+    const world = await setupWorld({ clock: () => NOW_SEC });
+    try {
+      const original = world.pool.query.bind(world.pool);
+      const cursorReads: unknown[][] = [];
+      vi.spyOn(world.pool, 'query').mockImplementation((async (
+        text: string,
+        params?: unknown[],
+      ) => {
+        const sql = String(text);
+        if (sql.includes('FROM hour_bucket_state') && !sql.includes('INSERT INTO')) {
+          cursorReads.push(params ?? []);
+        }
+        return original(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      await world.run();
+      expect(cursorReads).toHaveLength(1);
+      expect(cursorReads[0]![0]).toEqual(world.deps.config.chains);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
   it('fills older hours once through the persisted cursor and advances it', async () => {
     const world = await setupWorld({ clock: () => NOW_SEC });
     try {

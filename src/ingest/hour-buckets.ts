@@ -146,6 +146,23 @@ export async function readHourBucketThrough(pool: Pool, chainId: number): Promis
   return value === undefined ? null : BigInt(value);
 }
 
+export async function readHourBucketThroughBatch(
+  pool: Pool,
+  chainIds: readonly number[],
+): Promise<Map<number, bigint>> {
+  const result = new Map<number, bigint>();
+  if (chainIds.length === 0) return result;
+  const { rows } = await query<{ chain_id: number; through_hour: string }>(
+    pool,
+    `SELECT chain_id, through_hour::text AS through_hour
+     FROM hour_bucket_state
+     WHERE chain_id = ANY($1::int[])`,
+    [[...chainIds]],
+  );
+  for (const row of rows) result.set(row.chain_id, BigInt(row.through_hour));
+  return result;
+}
+
 /**
  * Advance monotonically: a retried/replayed chunk must never move the cursor
  * backwards and re-open hours another round already covered.
