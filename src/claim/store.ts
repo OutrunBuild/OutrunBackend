@@ -113,6 +113,25 @@ interface ClaimRecord {
   orphanedAt: string | null;
 }
 
+export interface AccountClaimState {
+  snapshot: {
+    snapshotUtc: string;
+    merkleRoot: Hex;
+    evmTotalWei: bigint;
+    solanaPoolId: bigint;
+    solanaTotalWei: bigint;
+  } | null;
+  allocation: {
+    amountUsd: string;
+    amountWei: bigint;
+    tier: string;
+    primaryChain: string;
+    protocols: string[];
+  } | null;
+  lock: { targetChainId: number; lockedAt: string } | null;
+  claimRecord: { chainId: number; txHash: Hex; amountWei: bigint; blockNumber: bigint } | null;
+}
+
 interface VoucherRecord {
   environment: string;
   poolId: bigint;
@@ -691,6 +710,103 @@ export async function findEligibleAllocation(
   return mapAllocation(rows[0] as Record<string, unknown>);
 }
 
+export async function findEligibleAllocations(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  accounts: readonly EvmAddress[],
+): Promise<Map<EvmAddress, AllocationRecord>> {
+  const normalized = [...new Set(accounts.map((account) => account.toLowerCase()))];
+  const result = new Map<EvmAddress, AllocationRecord>();
+  for (let offset = 0; offset < normalized.length; offset += 1_000) {
+    const { rows } = await db.query(
+      `SELECT * FROM claim_evm_allocation
+       WHERE environment = $1 AND campaign_id = $2::numeric AND account = ANY($3::text[])`,
+      [environment, campaignId.toString(), normalized.slice(offset, offset + 1_000)],
+    );
+    for (const row of rows) {
+      const record = mapAllocation(row as Record<string, unknown>);
+      result.set(record.account, record);
+    }
+  }
+  return result;
+}
+
+export async function findAccountClaimState(
+  db: Queryable,
+  environment: string,
+  campaignId: bigint,
+  account: EvmAddress,
+): Promise<AccountClaimState> {
+  const { rows } = await db.query(
+    `WITH active AS (
+       SELECT snapshot_utc, merkle_root, evm_total_wei::text AS evm_total_wei,
+              solana_pool_id::text AS solana_pool_id,
+              solana_total_wei::text AS solana_total_wei
+       FROM claim_snapshot
+       WHERE environment = $1 AND campaign_id = $2::numeric AND active = true
+       LIMIT 1
+     )
+     SELECT a.snapshot_utc, a.merkle_root, a.evm_total_wei, a.solana_pool_id,
+            a.solana_total_wei, al.amount_usd, al.amount_wei::text AS amount_wei,
+            al.tier, al.primary_chain, al.protocols, l.target_chain_id, l.locked_at,
+            r.chain_id, r.tx_hash, r.amount_wei::text AS claim_amount_wei,
+            r.block_number AS claim_block_number
+     FROM (SELECT 1) AS anchor
+     LEFT JOIN active a ON true
+     LEFT JOIN claim_evm_allocation al
+       ON a.snapshot_utc IS NOT NULL
+      AND al.environment = $1 AND al.campaign_id = $2::numeric AND al.account = $3
+     LEFT JOIN claim_chain_lock l
+       ON a.snapshot_utc IS NOT NULL
+      AND l.environment = $1 AND l.campaign_id = $2::numeric AND l.account = $3
+     LEFT JOIN claim_record r
+       ON a.snapshot_utc IS NOT NULL
+      AND r.environment = $1 AND r.campaign_id = $2::numeric AND r.account = $3
+      AND r.orphaned_at IS NULL`,
+    [environment, campaignId.toString(), account.toLowerCase()],
+  );
+  const row = rows[0] as Record<string, unknown> | undefined;
+  if (row === undefined || row.snapshot_utc === null || row.snapshot_utc === undefined) {
+    return { snapshot: null, allocation: null, lock: null, claimRecord: null };
+  }
+  return {
+    snapshot: {
+      snapshotUtc: toIso(row.snapshot_utc),
+      merkleRoot: String(row.merkle_root).toLowerCase() as Hex,
+      evmTotalWei: BigInt(String(row.evm_total_wei)),
+      solanaPoolId: BigInt(String(row.solana_pool_id)),
+      solanaTotalWei: BigInt(String(row.solana_total_wei)),
+    },
+    allocation:
+      row.amount_wei === null || row.amount_wei === undefined
+        ? null
+        : {
+            amountUsd: String(row.amount_usd),
+            amountWei: BigInt(String(row.amount_wei)),
+            tier: String(row.tier),
+            primaryChain: String(row.primary_chain),
+            protocols: (row.protocols as string[] | null) ?? [],
+          },
+    lock:
+      row.target_chain_id === null || row.target_chain_id === undefined
+        ? null
+        : {
+            targetChainId: Number(row.target_chain_id),
+            lockedAt: toIso(row.locked_at),
+          },
+    claimRecord:
+      row.tx_hash === null || row.tx_hash === undefined
+        ? null
+        : {
+            chainId: Number(row.chain_id),
+            txHash: String(row.tx_hash).toLowerCase() as Hex,
+            amountWei: BigInt(String(row.claim_amount_wei)),
+            blockNumber: BigInt(String(row.claim_block_number)),
+          },
+  };
+}
+
 export async function findSolanaAllocation(
   db: Queryable,
   environment: string,
@@ -719,6 +835,29 @@ export async function findSolanaAllocationByVoucherId(
   );
   if (rows.length === 0) return null;
   return mapSolanaAllocation(rows[0] as Record<string, unknown>);
+}
+
+export async function findSolanaAllocationsByVoucherIds(
+  db: Queryable,
+  environment: string,
+  poolId: bigint,
+  voucherIds: readonly Hex[],
+): Promise<Map<Hex, SolanaAllocationRecord>> {
+  const normalized = [...new Set(voucherIds.map((voucherId) => voucherId.toLowerCase()))];
+  const result = new Map<Hex, SolanaAllocationRecord>();
+  for (let offset = 0; offset < normalized.length; offset += 1_000) {
+    const { rows } = await db.query(
+      `SELECT * FROM claim_solana_allocation
+       WHERE environment = $1 AND pool_id = $2::numeric AND voucher_id = ANY($3::text[])`,
+      [environment, poolId.toString(), normalized.slice(offset, offset + 1_000)],
+    );
+    for (const row of rows) {
+      const record = row as Record<string, unknown>;
+      const voucherId = String(record.voucher_id).toLowerCase() as Hex;
+      result.set(voucherId, mapSolanaAllocation(record));
+    }
+  }
+  return result;
 }
 
 export async function backfillVoucherIds(pool: Pool, batchSize = 1000): Promise<number> {

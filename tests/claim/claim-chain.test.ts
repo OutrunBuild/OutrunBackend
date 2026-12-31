@@ -1,7 +1,14 @@
-import { encodeFunctionResult, parseAbi, toFunctionSelector, type Hex } from 'viem';
+import {
+  decodeFunctionData,
+  encodeFunctionResult,
+  parseAbi,
+  toFunctionSelector,
+  type Hex,
+} from 'viem';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  MULTICALL3_ADDRESS,
   createViemChainReader,
   isBlockRangeLimitError,
   isPrunedHistoryError,
@@ -26,6 +33,10 @@ const CREDIT_ABI = parseAbi([
   'function symbol() view returns (string)',
   'function decimals() view returns (uint8)',
   'function mintCap(address minter) view returns (uint256)',
+]);
+
+const MULTICALL3_ABI = parseAbi([
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
 ]);
 
 const SELECTORS = new Map<string, string>();
@@ -241,6 +252,188 @@ describe('createViemChainReader reads', () => {
     expect(await chain.hasCode(ETH_DISTRIBUTOR)).toBe(true);
     expect(await chain.hasCode(BASE_DISTRIBUTOR)).toBe(false);
     expect(await chain.hasCode(BASE_CREDIT)).toBe(false);
+  });
+
+  it('batches validation and config reads through Multicall3', async () => {
+    const signer = BASE_DISTRIBUTOR;
+    const merkleRoot = `0x${'ab'.repeat(32)}` as Hex;
+    const values: Record<string, unknown> = {
+      [callKey(ETH_DISTRIBUTOR, 'paused')]: false,
+      [callKey(ETH_DISTRIBUTOR, 'getMerkleCampaign')]: [
+        ETH_CREDIT,
+        100n,
+        true,
+        false,
+        signer,
+        200n,
+        merkleRoot,
+        1000n,
+        10n,
+      ],
+      [callKey(ETH_DISTRIBUTOR, 'getVoucherPool')]: [
+        ETH_CREDIT,
+        100n,
+        false,
+        signer,
+        200n,
+        2000n,
+        20n,
+        300n,
+      ],
+      [callKey(ETH_CREDIT, 'symbol')]: 'crUUSD',
+      [callKey(ETH_CREDIT, 'decimals')]: 18,
+      [callKey(ETH_CREDIT, 'mintCap')]: 500n,
+    };
+    installFetch((request) => {
+      if (request.method !== 'eth_call') return errorResponse(1, -32601, 'unexpected method');
+      const call = request.params[0] as { to: string; data: Hex };
+      if (call.to.toLowerCase() !== MULTICALL3_ADDRESS) {
+        return errorResponse(1, -32601, 'expected Multicall3');
+      }
+      const decoded = decodeFunctionData({ abi: MULTICALL3_ABI, data: call.data });
+      const calls = decoded.args[0] as readonly {
+        target: string;
+        allowFailure: boolean;
+        callData: Hex;
+      }[];
+      const results = calls.map((subcall) => {
+        const fn = SELECTORS.get(subcall.callData.slice(0, 10)) ?? 'unknown';
+        const key = `${subcall.target.toLowerCase()}:${fn}`;
+        const value = values[key];
+        if (value === undefined) return { success: false, returnData: '0x' as Hex };
+        const abi =
+          fn === 'symbol' || fn === 'decimals' || fn === 'mintCap' ? CREDIT_ABI : DISTRIBUTOR_ABI;
+        return {
+          success: true,
+          returnData: encodeFunctionResult({ abi, functionName: fn, result: value } as never),
+        };
+      });
+      return jsonResponse(
+        1,
+        encodeFunctionResult({
+          abi: MULTICALL3_ABI,
+          functionName: 'aggregate3',
+          result: results as never,
+        }),
+      );
+    });
+    const chain = reader();
+    expect(
+      await chain.readValidationBundle!({
+        campaignId: 1n,
+        voucherPoolId: 1n,
+        credit: ETH_CREDIT,
+        minter: ETH_DISTRIBUTOR,
+      }),
+    ).toEqual({
+      symbol: 'crUUSD',
+      decimals: 18,
+      campaign: {
+        credit: ETH_CREDIT,
+        startTime: 100,
+        requireSigner: true,
+        paused: false,
+        signer,
+        endTime: 200,
+        merkleRoot,
+        cap: 1000n,
+        minted: 10n,
+      },
+      voucherPool: {
+        credit: ETH_CREDIT,
+        startTime: 100,
+        paused: false,
+        signer,
+        endTime: 200,
+        cap: 2000n,
+        minted: 20n,
+        maxClaimAmount: 300n,
+      },
+      mintCap: 500n,
+      failed: {
+        symbol: false,
+        decimals: false,
+        campaign: false,
+        voucherPool: false,
+        mintCap: false,
+      },
+    });
+    expect(requests).toHaveLength(1);
+    expect(await chain.readConfigState!({ campaignId: 1n, voucherPoolId: 1n })).toEqual({
+      paused: false,
+      campaign: {
+        credit: ETH_CREDIT,
+        startTime: 100,
+        requireSigner: true,
+        paused: false,
+        signer,
+        endTime: 200,
+        merkleRoot,
+        cap: 1000n,
+        minted: 10n,
+      },
+      voucherPool: {
+        credit: ETH_CREDIT,
+        startTime: 100,
+        paused: false,
+        signer,
+        endTime: 200,
+        cap: 2000n,
+        minted: 20n,
+        maxClaimAmount: 300n,
+      },
+    });
+    expect(requests).toHaveLength(2);
+  });
+
+  it('keeps successful Multicall3 legs when another leg fails', async () => {
+    installFetch((request) => {
+      if (request.method !== 'eth_call') return errorResponse(1, -32601, 'unexpected method');
+      const call = request.params[0] as { to: string; data: Hex };
+      if (call.to.toLowerCase() !== MULTICALL3_ADDRESS) {
+        return errorResponse(1, -32601, 'expected Multicall3');
+      }
+      const decoded = decodeFunctionData({ abi: MULTICALL3_ABI, data: call.data });
+      const calls = decoded.args[0] as readonly {
+        target: string;
+        allowFailure: boolean;
+        callData: Hex;
+      }[];
+      const results = calls.map((subcall) => {
+        const fn = SELECTORS.get(subcall.callData.slice(0, 10)) ?? 'unknown';
+        if (fn !== 'symbol') return { success: false, returnData: '0x' as Hex };
+        return {
+          success: true,
+          returnData: encodeFunctionResult({
+            abi: CREDIT_ABI,
+            functionName: 'symbol',
+            result: 'crUUSD',
+          }),
+        };
+      });
+      return jsonResponse(
+        1,
+        encodeFunctionResult({
+          abi: MULTICALL3_ABI,
+          functionName: 'aggregate3',
+          result: results as never,
+        }),
+      );
+    });
+    const state = await reader().readValidationBundle!({
+      campaignId: 1n,
+      voucherPoolId: 1n,
+      credit: ETH_CREDIT,
+      minter: ETH_DISTRIBUTOR,
+    });
+    expect(state.symbol).toBe('crUUSD');
+    expect(state.failed).toEqual({
+      symbol: false,
+      decimals: true,
+      campaign: true,
+      voucherPool: true,
+      mintCap: true,
+    });
   });
 });
 

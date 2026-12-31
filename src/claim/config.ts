@@ -82,6 +82,7 @@ export interface ClaimConfig extends ClaimPolicyConfig {
   signerServiceTls?: SignerServiceTlsClientConfig | undefined;
   rateLimit: RateLimitConfig;
   accountCacheMs?: number | undefined;
+  maxInFlight?: number | undefined;
 }
 
 export class ClaimConfigError extends Error {
@@ -730,5 +731,6 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
       'CLAIM_ACCOUNT_CACHE_MS',
       env.NODE_ENV === 'test' ? 0 : 3_000,
     ),
+    maxInFlight: parsePositiveIntEnv(env, 'CLAIM_MAX_IN_FLIGHT', 16),
   };
 }

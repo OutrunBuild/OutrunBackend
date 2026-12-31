@@ -17,7 +17,7 @@ import { ClaimConfigError } from '../../src/claim/config.ts';
 import { ClaimError } from '../../src/claim/errors.ts';
 import { parseReconcileIntervalMs } from '../../src/claim/reconcile-loop.ts';
 import { createClaimService } from '../../src/claim/service.ts';
-import { createUnavailableSigner } from '../../src/claim/signer.ts';
+import { createLocalSigner, createUnavailableSigner } from '../../src/claim/signer.ts';
 import {
   buildSigner,
   createSdkKmsClient,
@@ -29,7 +29,11 @@ import {
   BASE_DISTRIBUTOR,
   ETH_CREDIT,
   ETH_DISTRIBUTOR,
+  EVM_TOTAL,
+  FIXTURE_EVM_0,
   FIXTURE_GLOBAL,
+  MERKLE_ROOT,
+  SOLANA_TOTAL,
   buildChains,
   buildConfig,
   createProductionSnapshotDir,
@@ -290,9 +294,9 @@ describe('buildClaimRuntime and CLI', () => {
     );
     expect(() => parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '-1' })).toThrow(ClaimConfigError);
 
-    expect(parseStartupCacheMs({})).toBe(5000);
-    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '' })).toBe(5000);
-    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '   ' })).toBe(5000);
+    expect(parseStartupCacheMs({})).toBe(30_000);
+    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '' })).toBe(30_000);
+    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '   ' })).toBe(30_000);
     expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '0' })).toBe(0);
     expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '2500' })).toBe(2500);
     expect(() => parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: 'abc' })).toThrow(
@@ -490,6 +494,173 @@ describe('buildClaimRuntime and CLI', () => {
     ]);
     expect(first).toBe(second);
     expect(delayedChains.ethereum.count('readCampaign')).toBe(1);
+  });
+
+  it('prefers Multicall3 batch reads for startup validation and config', async () => {
+    const evmSigner = createLocalSigner({
+      privateKey: generatePrivateKey(),
+      environment: 'testnet',
+      nodeEnv: 'test',
+    });
+    const voucherSigner = createLocalSigner({
+      privateKey: generatePrivateKey(),
+      environment: 'testnet',
+      nodeEnv: 'test',
+    });
+    const evmAddress = await evmSigner.getAddress();
+    const voucherAddress = await voucherSigner.getAddress();
+    const chains = buildChains(evmAddress, voucherAddress);
+    let validationCalls = 0;
+    let configCalls = 0;
+    Object.assign(chains.ethereum, {
+      readValidationBundle: async () => {
+        validationCalls += 1;
+        return {
+          symbol: chains.ethereum.symbol,
+          decimals: chains.ethereum.decimals,
+          campaign: chains.ethereum.campaign,
+          voucherPool: chains.ethereum.voucherPool,
+          mintCap: chains.ethereum.mintCap,
+          failed: {
+            symbol: false,
+            decimals: false,
+            campaign: false,
+            voucherPool: false,
+            mintCap: false,
+          },
+        };
+      },
+      readConfigState: async () => {
+        configCalls += 1;
+        return {
+          paused: chains.ethereum.distributorPaused,
+          campaign: chains.ethereum.campaign,
+          voucherPool: chains.ethereum.voucherPool,
+        };
+      },
+    });
+    const pool = fakePool();
+    const service = createClaimService({
+      config: buildConfig(evmAddress, voucherAddress),
+      pool,
+      evmSigner,
+      voucherSigner,
+      readers: new Map([
+        [11155111, chains.ethereum],
+        [84532, chains.base],
+      ]),
+      startupCacheMs: 30_000,
+    });
+    expect(await service.validateStartup()).toEqual([]);
+    expect(validationCalls).toBe(1);
+    expect(chains.ethereum.count('readCampaign')).toBe(0);
+    expect(chains.ethereum.count('readVoucherPool')).toBe(0);
+    expect(chains.ethereum.count('readMintCap')).toBe(0);
+
+    const config = await service.getConfig();
+    expect(config.campaignStatus).toBe('active');
+    expect(configCalls).toBe(1);
+    expect(chains.ethereum.count('readCampaign')).toBe(0);
+    expect(chains.ethereum.count('readVoucherPool')).toBe(0);
+    expect(chains.ethereum.count('readDistributorPaused')).toBe(0);
+  });
+
+  it('does not cache a failed startup validation', async () => {
+    const evmSigner = createLocalSigner({
+      privateKey: generatePrivateKey(),
+      environment: 'testnet',
+      nodeEnv: 'test',
+    });
+    const voucherSigner = createLocalSigner({
+      privateKey: generatePrivateKey(),
+      environment: 'testnet',
+      nodeEnv: 'test',
+    });
+    const evmAddress = await evmSigner.getAddress();
+    const voucherAddress = await voucherSigner.getAddress();
+    const chains = buildChains(evmAddress, voucherAddress);
+    const snapshotUtc = new Date(1_800_000_000 * 1000);
+    const pool = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('WITH active AS')) {
+          return {
+            rows: [
+              {
+                snapshot_utc: snapshotUtc,
+                merkle_root: MERKLE_ROOT,
+                evm_total_wei: EVM_TOTAL.toString(),
+                solana_pool_id: '1',
+                solana_total_wei: SOLANA_TOTAL.toString(),
+                amount_usd: '25',
+                amount_wei: (25n * 10n ** 18n).toString(),
+                tier: 'T1',
+                primary_chain: 'ethereum',
+                protocols: ['pump_fun'],
+                target_chain_id: null,
+                locked_at: null,
+                chain_id: null,
+                tx_hash: null,
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM claim_snapshot')) {
+          return {
+            rows: [
+              {
+                id: 1,
+                environment: 'testnet',
+                campaign_id: '1',
+                solana_pool_id: '1',
+                snapshot_utc: snapshotUtc,
+                manifest_sha256: 'a'.repeat(64),
+                review_sha256: null,
+                merkle_root: MERKLE_ROOT,
+                evm_leaf_count: 3,
+                evm_total_wei: EVM_TOTAL.toString(),
+                solana_count: 1,
+                solana_total_wei: SOLANA_TOTAL.toString(),
+                source_dir: 'fixture',
+                allocation_sha256: null,
+                active: true,
+                approved_by: null,
+                approval_ref: null,
+                approved_at: null,
+                created_at: snapshotUtc,
+              },
+            ],
+          };
+        }
+        return { rows: [] };
+      }),
+      connect: vi.fn(async () => {
+        throw new Error('connect should not be used');
+      }),
+      end: vi.fn(async () => {}),
+      on: vi.fn(),
+    } as unknown as Pool;
+    const service = createClaimService({
+      config: buildConfig(evmAddress, voucherAddress),
+      pool,
+      evmSigner,
+      voucherSigner,
+      readers: new Map([
+        [11155111, chains.ethereum],
+        [84532, chains.base],
+      ]),
+      nowSeconds: () => 1_800_000_000,
+      startupCacheMs: 30_000,
+    });
+    chains.ethereum.campaign!.credit = BASE_CREDIT;
+    const failed = await service.getAccount(FIXTURE_EVM_0);
+    expect(failed.reasonCode).toBe('CONFIG_MISMATCH');
+    const failedValidationReads = chains.ethereum.count('hasCode');
+    expect(failedValidationReads).toBe(2);
+
+    chains.ethereum.campaign!.credit = ETH_CREDIT;
+    const recovered = await service.getAccount(FIXTURE_EVM_0);
+    expect(recovered.claimable).toBe(true);
+    expect(chains.ethereum.count('hasCode')).toBe(failedValidationReads + 2);
   });
 
   it('dispatches CLI commands and guards fixture seeding', async () => {

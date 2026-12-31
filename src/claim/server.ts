@@ -139,7 +139,10 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
         })
       : fallbackReadLimiter);
   const accountCache = new Map<string, { expiresAt: number; value: unknown }>();
+  const accountInFlight = new Map<string, Promise<unknown>>();
+  let accountCacheGeneration = 0;
   const inFlight = new Set<Promise<void>>();
+  const maxInFlight = config.maxInFlight ?? 16;
 
   const getCachedAccount = (key: string): unknown | undefined => {
     const cacheMs = config.accountCacheMs ?? 0;
@@ -174,8 +177,33 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
     evmAddress?: string | null,
     solanaAddress?: string | null,
   ): void => {
-    if (evmAddress) accountCache.delete(`evm:${evmAddress.toLowerCase()}`);
-    if (solanaAddress) accountCache.delete(`solana:${solanaAddress}`);
+    const keys: string[] = [];
+    if (evmAddress) keys.push(`evm:${evmAddress.toLowerCase()}`);
+    if (solanaAddress) keys.push(`solana:${solanaAddress}`);
+    if (keys.length === 0) return;
+    accountCacheGeneration += 1;
+    for (const key of keys) {
+      accountCache.delete(key);
+      accountInFlight.delete(key);
+    }
+  };
+
+  const loadCachedAccount = async (key: string, load: () => Promise<unknown>): Promise<unknown> => {
+    const cached = getCachedAccount(key);
+    if (cached !== undefined) return cached;
+    const pending = accountInFlight.get(key);
+    if (pending !== undefined) return pending;
+    const generation = accountCacheGeneration;
+    const promise = load()
+      .then((value) => {
+        if (accountCacheGeneration === generation) setCachedAccount(key, value);
+        return value;
+      })
+      .finally(() => {
+        if (accountInFlight.get(key) === promise) accountInFlight.delete(key);
+      });
+    accountInFlight.set(key, promise);
+    return promise;
   };
 
   const consumeGlobal = async (isWriteRoute: boolean): Promise<'allowed' | 'store_unavailable'> => {
@@ -294,6 +322,12 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
           }
           throw error;
         }
+        if (inFlight.size > maxInFlight) {
+          rateLimitResult = 'global_limited';
+          throw new ClaimError('RATE_LIMITED', 'claim service is busy', {
+            retryAfter: 1,
+          });
+        }
         let result: { status: number; body: unknown };
         if (method === 'GET' && pathname === `${BASE_PATH}/config`) {
           result = { status: 200, body: await service.getConfig() };
@@ -304,26 +338,21 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
             const address = safeDecodeSegment(accountMatch[1]!);
             if (isValidEvmAddress(address)) actor = address.toLowerCase();
             const cacheKey = isValidEvmAddress(address) ? `evm:${address.toLowerCase()}` : null;
-            const cached = cacheKey === null ? undefined : getCachedAccount(cacheKey);
-            if (cached !== undefined) {
-              result = { status: 200, body: cached };
-            } else {
-              const payload = await service.getAccount(address);
-              if (cacheKey !== null) setCachedAccount(cacheKey, payload);
-              result = { status: 200, body: payload };
-            }
+            result = {
+              status: 200,
+              body:
+                cacheKey === null
+                  ? await service.getAccount(address)
+                  : await loadCachedAccount(cacheKey, () => service.getAccount(address)),
+            };
           } else if (solanaMatch !== null) {
             const address = safeDecodeSegment(solanaMatch[1]!);
             actor = address.slice(0, 64);
             const cacheKey = `solana:${address}`;
-            const cached = getCachedAccount(cacheKey);
-            if (cached !== undefined) {
-              result = { status: 200, body: cached };
-            } else {
-              const payload = await service.getSolanaAccount(address);
-              setCachedAccount(cacheKey, payload);
-              result = { status: 200, body: payload };
-            }
+            result = {
+              status: 200,
+              body: await loadCachedAccount(cacheKey, () => service.getSolanaAccount(address)),
+            };
           } else {
             throw new ClaimError('NOT_FOUND', 'route not found');
           }

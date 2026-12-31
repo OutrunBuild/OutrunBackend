@@ -23,9 +23,12 @@ import {
   isBlockRangeLimitError,
   isPrunedHistoryError,
   type ChainLog,
+  type ChainValidationState,
   type ChainReader,
+  type ChainConfigState,
   type MerkleCampaignView,
   type TxReceipt,
+  type VoucherPoolView,
 } from './chain.ts';
 import {
   campaignStatus,
@@ -47,15 +50,18 @@ import {
   acquireChainLease,
   activateSnapshot,
   applyReconcileChunk,
+  findAccountClaimState,
   findActiveSnapshot,
   findBinding,
   findClaimRecord,
   findEligibleAllocation,
+  findEligibleAllocations,
   findIntent,
   findLatestAuthorizationIntent,
   findLock,
   findSolanaAllocation,
   findSolanaAllocationByVoucherId,
+  findSolanaAllocationsByVoucherIds,
   findVoucherRecord,
   importValidatedSnapshot,
   insertBinding,
@@ -296,6 +302,14 @@ const AUTH_REUSE_MARGIN_SECONDS = 120;
 const MIN_LOG_BLOCK_RANGE = 100n;
 const MAX_LOG_CHUNKS_PER_ROUND = 50;
 const DEFAULT_CONFIG_STATUS_TIMEOUT_MS = 4000;
+
+function invokeSettled<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return run();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout: () => T): Promise<T> {
   return new Promise<T>((resolvePromise) => {
@@ -695,6 +709,15 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   let configCache: { at: number; value: ClaimConfigResponse } | null = null;
   let configInFlight: Promise<ClaimConfigResponse> | null = null;
   let configCacheGeneration = 0;
+  const chainCampaignCache = new Map<
+    number,
+    { at: number; value: { campaign: MerkleCampaignView; paused: boolean } }
+  >();
+  const chainCampaignInFlight = new Map<
+    number,
+    Promise<{ campaign: MerkleCampaignView; paused: boolean }>
+  >();
+  let chainCampaignCacheGeneration = 0;
   const environment = config.environment;
   const chainById = new Map<number, ClaimChainConfig>(
     config.chains.map((chain) => [chain.chainId, chain]),
@@ -728,7 +751,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   const checkCampaignConfig = async (
     chain: ClaimChainConfig,
     campaign: MerkleCampaignView,
-    snapshot: SnapshotRow | null,
+    snapshot: Pick<SnapshotRow, 'merkleRoot' | 'evmTotalWei'> | null,
     evmAddress: EvmAddress | null,
   ): Promise<StartupIssue[]> => {
     const issues: StartupIssue[] = [];
@@ -786,6 +809,69 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     return issues;
   };
 
+  const checkVoucherPoolConfig = (
+    chain: ClaimChainConfig,
+    voucherPool: VoucherPoolView,
+    snapshot: Pick<SnapshotRow, 'solanaPoolId' | 'solanaTotalWei'> | null,
+    voucherAddress: EvmAddress | null,
+  ): StartupIssue[] => {
+    const poolConfig = chain.voucherPool;
+    if (poolConfig === undefined) return [];
+    const issues: StartupIssue[] = [];
+    if (voucherPool.credit !== chain.credit) {
+      issues.push({
+        code: 'CONFIG_MISMATCH',
+        chainId: chain.chainId,
+        message: 'VoucherPool credit does not match configured credit',
+      });
+    }
+    if (voucherAddress !== null && voucherPool.signer !== voucherAddress) {
+      issues.push({
+        code: 'CONFIG_MISMATCH',
+        chainId: chain.chainId,
+        message: 'VoucherPool signer does not match the configured signer provider',
+      });
+    }
+    if (voucherPool.startTime !== chain.startTime || voucherPool.endTime !== chain.endTime) {
+      issues.push({
+        code: 'CONFIG_MISMATCH',
+        chainId: chain.chainId,
+        message: 'VoucherPool time window does not match configuration',
+      });
+    }
+    if (voucherPool.cap !== poolConfig.capWei) {
+      issues.push({
+        code: 'CONFIG_MISMATCH',
+        chainId: chain.chainId,
+        message: 'VoucherPool cap does not match configuration',
+      });
+    }
+    if (voucherPool.maxClaimAmount !== poolConfig.maxClaimAmountWei) {
+      issues.push({
+        code: 'CONFIG_MISMATCH',
+        chainId: chain.chainId,
+        message: 'VoucherPool maxClaimAmount does not match configuration',
+      });
+    }
+    if (snapshot !== null) {
+      if (poolConfig.poolId !== snapshot.solanaPoolId) {
+        issues.push({
+          code: 'CONFIG_MISMATCH',
+          chainId: chain.chainId,
+          message: 'VoucherPool id does not match the active snapshot',
+        });
+      }
+      if (voucherPool.cap !== snapshot.solanaTotalWei) {
+        issues.push({
+          code: 'CONFIG_MISMATCH',
+          chainId: chain.chainId,
+          message: 'VoucherPool cap does not equal the active snapshot Solana total',
+        });
+      }
+    }
+    return issues;
+  };
+
   const validateChain = async (
     chain: ClaimChainConfig,
     snapshot: SnapshotRow | null,
@@ -801,17 +887,18 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       });
       return issues;
     }
-    try {
-      await reader.isReachable();
-    } catch {
-      issues.push({
-        code: 'RPC_UNAVAILABLE',
-        chainId: chain.chainId,
-        message: 'RPC is unreachable',
-      });
+    if (!chain.enabled) {
+      try {
+        await reader.isReachable();
+      } catch {
+        issues.push({
+          code: 'RPC_UNAVAILABLE',
+          chainId: chain.chainId,
+          message: 'RPC is unreachable',
+        });
+      }
       return issues;
     }
-    if (!chain.enabled) return issues;
     if (isZeroAddress(chain.distributor) || isZeroAddress(chain.credit)) {
       issues.push({
         code: 'CONFIG_MISMATCH',
@@ -821,8 +908,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       return issues;
     }
     try {
-      const hasDistributor = await reader.hasCode(chain.distributor);
-      const hasCredit = await reader.hasCode(chain.credit);
+      const [hasDistributor, hasCredit] = await Promise.all([
+        reader.hasCode(chain.distributor),
+        reader.hasCode(chain.credit),
+      ]);
       if (!hasDistributor || !hasCredit) {
         issues.push({
           code: 'CONFIG_MISMATCH',
@@ -831,106 +920,110 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         });
         return issues;
       }
-      const symbol = await reader.readSymbol(chain.credit);
-      const decimals = await reader.readDecimals(chain.credit);
-      if (symbol !== TOKEN_SYMBOL || decimals !== TOKEN_DECIMALS) {
+      const state: ChainValidationState =
+        reader.readValidationBundle !== undefined
+          ? await reader.readValidationBundle({
+              campaignId: config.campaignId,
+              voucherPoolId: chain.voucherPool?.poolId,
+              credit: chain.credit,
+              minter: chain.distributor,
+            })
+          : {
+              symbol: await reader.readSymbol(chain.credit),
+              decimals: await reader.readDecimals(chain.credit),
+              campaign: await reader.readCampaign(config.campaignId),
+              voucherPool:
+                chain.voucherPool === undefined
+                  ? null
+                  : await reader.readVoucherPool(chain.voucherPool.poolId),
+              mintCap: await reader.readMintCap(chain.credit, chain.distributor),
+              failed: {
+                symbol: false,
+                decimals: false,
+                campaign: false,
+                voucherPool: false,
+                mintCap: false,
+              },
+            };
+      const rpcReadFailed =
+        state.failed.symbol ||
+        state.failed.decimals ||
+        state.failed.campaign ||
+        state.failed.voucherPool ||
+        state.failed.mintCap;
+      const { symbol, decimals, campaign } = state;
+      if (
+        (symbol !== null && symbol !== TOKEN_SYMBOL) ||
+        (decimals !== null && decimals !== TOKEN_DECIMALS)
+      ) {
         issues.push({
           code: 'CONFIG_MISMATCH',
           chainId: chain.chainId,
           message: `credit metadata must be ${TOKEN_SYMBOL}/${TOKEN_DECIMALS}`,
         });
       }
-      const campaign = await reader.readCampaign(config.campaignId);
-      if (campaign === null) {
+      if (!state.failed.campaign && campaign === null) {
         issues.push({
           code: 'CONFIG_MISMATCH',
           chainId: chain.chainId,
           message: 'MerkleCampaign is missing on chain',
         });
-      } else {
+      } else if (campaign !== null) {
         issues.push(
           ...(await checkCampaignConfig(chain, campaign, snapshot, addresses?.evmAddress ?? null)),
         );
       }
       let expectedMintCap = chain.capWei;
       if (chain.voucherPool !== undefined) {
-        const poolConfig = chain.voucherPool;
-        const voucherPool = await reader.readVoucherPool(poolConfig.poolId);
-        if (voucherPool === null) {
+        const voucherPool = state.voucherPool;
+        if (!state.failed.voucherPool && voucherPool === null) {
           issues.push({
             code: 'CONFIG_MISMATCH',
             chainId: chain.chainId,
             message: 'VoucherPool is missing on chain',
           });
-        } else {
-          if (voucherPool.credit !== chain.credit) {
-            issues.push({
-              code: 'CONFIG_MISMATCH',
-              chainId: chain.chainId,
-              message: 'VoucherPool credit does not match configured credit',
-            });
-          }
-          if (addresses !== null && voucherPool.signer !== addresses.voucherAddress) {
-            issues.push({
-              code: 'CONFIG_MISMATCH',
-              chainId: chain.chainId,
-              message: 'VoucherPool signer does not match the configured signer provider',
-            });
-          }
-          if (voucherPool.startTime !== chain.startTime || voucherPool.endTime !== chain.endTime) {
-            issues.push({
-              code: 'CONFIG_MISMATCH',
-              chainId: chain.chainId,
-              message: 'VoucherPool time window does not match configuration',
-            });
-          }
-          if (voucherPool.cap !== poolConfig.capWei) {
-            issues.push({
-              code: 'CONFIG_MISMATCH',
-              chainId: chain.chainId,
-              message: 'VoucherPool cap does not match configuration',
-            });
-          }
-          if (voucherPool.maxClaimAmount !== poolConfig.maxClaimAmountWei) {
-            issues.push({
-              code: 'CONFIG_MISMATCH',
-              chainId: chain.chainId,
-              message: 'VoucherPool maxClaimAmount does not match configuration',
-            });
-          }
-          if (snapshot !== null) {
-            if (poolConfig.poolId !== snapshot.solanaPoolId) {
-              issues.push({
-                code: 'CONFIG_MISMATCH',
-                chainId: chain.chainId,
-                message: 'VoucherPool id does not match the active snapshot',
-              });
-            }
-            if (voucherPool.cap !== snapshot.solanaTotalWei) {
-              issues.push({
-                code: 'CONFIG_MISMATCH',
-                chainId: chain.chainId,
-                message: 'VoucherPool cap does not equal the active snapshot Solana total',
-              });
-            }
-          }
+        } else if (voucherPool !== null) {
+          issues.push(
+            ...checkVoucherPoolConfig(
+              chain,
+              voucherPool,
+              snapshot,
+              addresses?.voucherAddress ?? null,
+            ),
+          );
         }
-        expectedMintCap += poolConfig.capWei;
+        expectedMintCap += chain.voucherPool.capWei;
       }
-      const mintCap = await reader.readMintCap(chain.credit, chain.distributor);
-      if (mintCap < expectedMintCap) {
+      const mintCap = state.mintCap;
+      if (!state.failed.mintCap && mintCap !== null && mintCap < expectedMintCap) {
         issues.push({
           code: 'CONFIG_MISMATCH',
           chainId: chain.chainId,
           message: 'credit mintCap is below the chain campaign/pool caps',
         });
       }
+      if (rpcReadFailed) {
+        issues.push({
+          code: 'RPC_UNAVAILABLE',
+          chainId: chain.chainId,
+          message: 'RPC read failed during startup validation',
+        });
+      }
     } catch {
-      issues.push({
-        code: 'RPC_UNAVAILABLE',
-        chainId: chain.chainId,
-        message: 'RPC read failed during startup validation',
-      });
+      try {
+        await reader.isReachable();
+        issues.push({
+          code: 'RPC_UNAVAILABLE',
+          chainId: chain.chainId,
+          message: 'RPC read failed during startup validation',
+        });
+      } catch {
+        issues.push({
+          code: 'RPC_UNAVAILABLE',
+          chainId: chain.chainId,
+          message: 'RPC is unreachable',
+        });
+      }
     }
     return issues;
   };
@@ -981,8 +1074,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     );
     for (const chainIssues of chainIssueGroups) issues.push(...chainIssues);
     startupIssues = issues;
-    startupCacheValid = true;
-    startupCacheAt = Date.now();
+    startupCacheValid = issues.length === 0;
+    startupCacheAt = startupCacheValid ? Date.now() : 0;
     return issues;
   };
 
@@ -1006,9 +1099,13 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
 
   const invalidateStartupCache = (): void => {
     startupCacheValid = false;
+    startupCacheAt = 0;
     configCache = null;
     configCacheGeneration += 1;
     configInFlight = null;
+    chainCampaignCacheGeneration += 1;
+    chainCampaignCache.clear();
+    chainCampaignInFlight.clear();
   };
 
   const assertSigningReady = async (): Promise<{
@@ -1044,10 +1141,15 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   ): Promise<{ campaign: MerkleCampaignView; paused: boolean }> => {
     const reader = requireReader(chain.chainId);
     try {
-      const [campaign, distributorPaused] = await Promise.all([
-        reader.readCampaign(config.campaignId),
-        pausedPromise ?? reader.readDistributorPaused(),
-      ]);
+      const [campaign, distributorPaused] =
+        pausedPromise === undefined && reader.readCampaignWithPaused !== undefined
+          ? await reader
+              .readCampaignWithPaused(config.campaignId)
+              .then((result) => [result.campaign, result.paused] as const)
+          : await Promise.all([
+              reader.readCampaign(config.campaignId),
+              pausedPromise ?? reader.readDistributorPaused(),
+            ]);
       if (campaign === null) {
         throw new ClaimError('CONFIG_MISMATCH', 'MerkleCampaign is missing on chain', {
           chainId: chain.chainId,
@@ -1060,6 +1162,33 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     }
   };
 
+  const readCachedChainCampaign = (
+    chain: ClaimChainConfig,
+  ): Promise<{ campaign: MerkleCampaignView; paused: boolean }> => {
+    if (startupCacheMs <= 0) return readChainCampaign(chain);
+    const cached = chainCampaignCache.get(chain.chainId);
+    if (cached !== undefined && Date.now() - cached.at < startupCacheMs) {
+      return Promise.resolve(cached.value);
+    }
+    const existing = chainCampaignInFlight.get(chain.chainId);
+    if (existing !== undefined) return existing;
+    const generation = chainCampaignCacheGeneration;
+    const run = readChainCampaign(chain).then((value) => {
+      if (generation === chainCampaignCacheGeneration) {
+        chainCampaignCache.set(chain.chainId, { at: Date.now(), value });
+      }
+      return value;
+    });
+    chainCampaignInFlight.set(chain.chainId, run);
+    const clear = (): void => {
+      if (chainCampaignInFlight.get(chain.chainId) === run) {
+        chainCampaignInFlight.delete(chain.chainId);
+      }
+    };
+    run.then(clear, clear);
+    return run;
+  };
+
   const readChainVoucherPool = async (
     chain: ClaimChainConfig,
     pausedPromise?: Promise<boolean>,
@@ -1070,10 +1199,15 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       throw new ClaimError('CHAIN_NOT_SUPPORTED', 'voucher pool is not configured');
     }
     try {
-      const [voucherPool, distributorPaused] = await Promise.all([
-        reader.readVoucherPool(poolConfig.poolId),
-        pausedPromise ?? reader.readDistributorPaused(),
-      ]);
+      const [voucherPool, distributorPaused] =
+        pausedPromise === undefined && reader.readVoucherPoolWithPaused !== undefined
+          ? await reader
+              .readVoucherPoolWithPaused(poolConfig.poolId)
+              .then((result) => [result.voucherPool, result.paused] as const)
+          : await Promise.all([
+              reader.readVoucherPool(poolConfig.poolId),
+              pausedPromise ?? reader.readDistributorPaused(),
+            ]);
       if (voucherPool === null) {
         throw new ClaimError('CONFIG_MISMATCH', 'VoucherPool is missing on chain', {
           chainId: chain.chainId,
@@ -1178,6 +1312,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       const generation = configCacheGeneration;
       const run = (async (): Promise<ClaimConfigResponse> => {
         const pausedByChain = new Map<number, Promise<boolean>>();
+        const stateByChain = new Map<number, Promise<ChainConfigState>>();
         const pausedFor = (chain: ClaimChainConfig): Promise<boolean> => {
           let promise = pausedByChain.get(chain.chainId);
           if (promise === undefined) {
@@ -1190,6 +1325,56 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           }
           return promise;
         };
+        const stateFor = (chain: ClaimChainConfig): Promise<ChainConfigState> | null => {
+          const reader = readers.get(chain.chainId);
+          if (reader?.readConfigState === undefined) return null;
+          let promise = stateByChain.get(chain.chainId);
+          if (promise === undefined) {
+            promise = reader.readConfigState({
+              campaignId: config.campaignId,
+              voucherPoolId: chain.voucherPool?.poolId,
+            });
+            promise.catch(() => {});
+            stateByChain.set(chain.chainId, promise);
+          }
+          return promise;
+        };
+        const chainStatusFor = async (chain: ClaimChainConfig): Promise<ClaimChainStatus> => {
+          const statePromise = stateFor(chain);
+          if (statePromise === null) {
+            return await chainStatusForConfig(chain, pausedFor(chain));
+          }
+          try {
+            const state = await statePromise;
+            if (state.paused === null || state.campaign === null) return 'unavailable';
+            return chainStatus(
+              nowSeconds(),
+              state.paused || state.campaign.paused,
+              chain.startTime,
+              chain.endTime,
+            );
+          } catch {
+            return 'unavailable';
+          }
+        };
+        const voucherStatusFor = async (chain: ClaimChainConfig): Promise<ClaimChainStatus> => {
+          const statePromise = stateFor(chain);
+          if (statePromise === null) {
+            return await voucherStatusForConfig(pausedFor(chain));
+          }
+          try {
+            const state = await statePromise;
+            if (state.paused === null || state.voucherPool === null) return 'unavailable';
+            return chainStatus(
+              nowSeconds(),
+              state.paused || state.voucherPool.paused,
+              chain.startTime,
+              chain.endTime,
+            );
+          } catch {
+            return 'unavailable';
+          }
+        };
         const solanaDisplayed =
           voucherChain !== undefined &&
           voucherChain.enabled &&
@@ -1198,7 +1383,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           Promise.all(
             enabledChains.map(async (chain) => {
               const status = await withTimeout(
-                chainStatusForConfig(chain, pausedFor(chain)),
+                chainStatusFor(chain),
                 configStatusTimeoutMs,
                 () => 'unavailable' as const,
               );
@@ -1207,7 +1392,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           ),
           solanaDisplayed
             ? withTimeout(
-                voucherStatusForConfig(pausedFor(voucherChain!)),
+                voucherStatusFor(voucherChain!),
                 configStatusTimeoutMs,
                 () => 'unavailable' as const,
               )
@@ -1276,7 +1461,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       const enabledIds = enabledChains.map((chain) => chain.chainId);
       const fallbackDefault =
         enabledChains.find((chain) => chain.key === 'ethereum')?.chainId ?? enabledIds[0] ?? null;
-      const snapshot = await findActiveSnapshot(pool, environment, config.campaignId);
+      const { snapshot, allocation, lock, claimRecord } = await findAccountClaimState(
+        pool,
+        environment,
+        config.campaignId,
+        account,
+      );
       if (snapshot === null) {
         return {
           environment,
@@ -1292,33 +1482,31 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           claimed: { status: 'unclaimed', chainId: null, txHash: null },
         };
       }
-      const allocation = await findEligibleAllocation(
-        pool,
-        environment,
-        config.campaignId,
-        account,
-      );
-      const lock = await findLock(pool, environment, config.campaignId, account);
-      const claimRecord = await findClaimRecord(pool, environment, config.campaignId, account);
       let claimed: ClaimAccountResponse['claimed'] =
         claimRecord === null
           ? { status: 'unclaimed', chainId: null, txHash: null }
           : { status: 'claimed', chainId: claimRecord.chainId, txHash: claimRecord.txHash };
       let rpcUnavailable = false;
       if (claimRecord === null && allocation !== null) {
-        for (const chain of trackedChains) {
-          const reader = readers.get(chain.chainId);
-          if (reader === undefined) {
-            rpcUnavailable = true;
-            continue;
-          }
-          try {
-            const amount = await reader.readClaimed(config.campaignId, account);
-            if (amount > 0n) {
-              claimed = { status: 'claimed', chainId: chain.chainId, txHash: null };
-              break;
+        const outcomes = await Promise.allSettled(
+          trackedChains.map(async (chain) => {
+            const reader = readers.get(chain.chainId);
+            if (reader === undefined) {
+              throw new ClaimError('RPC_UNAVAILABLE', 'missing tracked chain reader', {
+                chainId: chain.chainId,
+              });
             }
-          } catch {
+            return await reader.readClaimed(config.campaignId, account);
+          }),
+        );
+        for (let index = 0; index < trackedChains.length; index += 1) {
+          const outcome = outcomes[index]!;
+          if (outcome.status === 'fulfilled' && outcome.value > 0n) {
+            claimed = { status: 'claimed', chainId: trackedChains[index]!.chainId, txHash: null };
+            rpcUnavailable = false;
+            break;
+          }
+          if (outcome.status === 'rejected') {
             rpcUnavailable = true;
           }
         }
@@ -1355,7 +1543,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
               reasonCode = lock !== null ? 'LOCKED_CHAIN_DISABLED' : 'NO_ACTIVE_CHAIN';
             } else {
               try {
-                const { campaign, paused } = await readChainCampaign(chain);
+                const { campaign, paused } = await readCachedChainCampaign(chain);
                 const addresses = await signerAddresses();
                 const issues = await checkCampaignConfig(
                   chain,
@@ -1949,17 +2137,19 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       if (chain === undefined || !chain.tracked) {
         throw new ClaimError('CHAIN_NOT_SUPPORTED', 'chain is not tracked for this campaign');
       }
-      const snapshot = await findActiveSnapshot(pool, environment, campaignId);
+      const {
+        snapshot,
+        allocation,
+        lock,
+        claimRecord: existing,
+      } = await findAccountClaimState(pool, environment, campaignId, account);
       if (snapshot === null) throw new ClaimError('SNAPSHOT_NOT_ACTIVE', 'snapshot is not active');
-      const allocation = await findEligibleAllocation(pool, environment, campaignId, account);
       if (allocation === null) {
         throw new ClaimError('ELIGIBILITY_NOT_FOUND', 'account has no claimable allocation');
       }
-      const lock = await findLock(pool, environment, campaignId, account);
       if (lock === null || lock.targetChainId !== chainId) {
         throw new ClaimError('CHAIN_LOCK_CONFLICT', 'chain lock does not point to this chain');
       }
-      const existing = await findClaimRecord(pool, environment, campaignId, account);
       if (existing !== null) {
         if (existing.txHash.toLowerCase() === txHash.toLowerCase()) {
           return {
@@ -1976,12 +2166,14 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
       await options?.reserveReport?.();
       const reader = requireReader(chain.chainId);
-      let receipt: TxReceipt | null;
-      try {
-        receipt = await reader.getReceipt(txHash);
-      } catch {
+      const [receiptResult, finalizedResult] = await Promise.allSettled([
+        invokeSettled(() => reader.getReceipt(txHash)),
+        invokeSettled(() => reader.getFinalizedBlock()),
+      ]);
+      if (receiptResult.status === 'rejected') {
         throw new ClaimError('RPC_UNAVAILABLE', 'failed to read transaction receipt');
       }
+      const receipt = receiptResult.value;
       if (receipt === null)
         throw new ClaimError('TX_PENDING', 'transaction receipt is not available');
       if (receipt.transactionHash.toLowerCase() !== txHash.toLowerCase()) {
@@ -1990,12 +2182,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           'transaction receipt hash does not match the reported transaction',
         );
       }
-      let finalizedBlock: bigint;
-      try {
-        finalizedBlock = await reader.getFinalizedBlock();
-      } catch {
+      if (finalizedResult.status === 'rejected') {
         throw new ClaimError('RPC_UNAVAILABLE', 'failed to read finalized block');
       }
+      const finalizedBlock = finalizedResult.value;
       if (receipt.blockNumber > finalizedBlock) {
         throw new ClaimError('TX_PENDING', 'transaction is not finalized yet');
       }
@@ -3087,11 +3277,21 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
             const finalized = await callRpc(chain.chainId, () => reader.getFinalizedBlock());
             const storedState = await recoverStoredCursor();
             const blockHashCache = new Map<bigint, Hex | null>();
+            const blockHashInFlight = new Map<bigint, Promise<Hex | null>>();
             const canonicalBlockHash = async (blockNumber: bigint): Promise<Hex | null> => {
               if (blockHashCache.has(blockNumber)) return blockHashCache.get(blockNumber) ?? null;
-              const hash = await callRpc(chain.chainId, () => reader.getBlockHash!(blockNumber));
-              blockHashCache.set(blockNumber, hash);
-              return hash;
+              const pending = blockHashInFlight.get(blockNumber);
+              if (pending !== undefined) return pending;
+              const promise = callRpc(chain.chainId, () => reader.getBlockHash!(blockNumber))
+                .then((hash) => {
+                  blockHashCache.set(blockNumber, hash);
+                  return hash;
+                })
+                .finally(() => {
+                  blockHashInFlight.delete(blockNumber);
+                });
+              blockHashInFlight.set(blockNumber, promise);
+              return promise;
             };
             const verifyLogAnchor = async (
               logEntry: ChainLog,
@@ -3250,18 +3450,25 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                 blockHash: Hex | null;
                 logIndex: number;
               }> = [];
+              const decodedMerkle: Array<{
+                logEntry: ChainLog;
+                decoded: NonNullable<ReturnType<typeof decodeMerkleLog>>;
+              }> = [];
               for (const logEntry of merkleLogs) {
                 await verifyLogAnchor(logEntry, cursor, chunkEnd);
                 const decoded = decodeMerkleLog(logEntry, chain, config.campaignId);
-                if (decoded === null) continue;
-                const allocation = await findEligibleAllocation(
-                  pool,
-                  environment,
-                  config.campaignId,
-                  decoded.account,
-                );
+                if (decoded !== null) decodedMerkle.push({ logEntry, decoded });
+              }
+              const merkleAllocations = await findEligibleAllocations(
+                pool,
+                environment,
+                config.campaignId,
+                decodedMerkle.map((item) => item.decoded.account),
+              );
+              for (const { logEntry, decoded } of decodedMerkle) {
+                const allocation = merkleAllocations.get(decoded.account);
                 if (
-                  allocation === null ||
+                  allocation === undefined ||
                   allocation.amountWei !== decoded.amountWei ||
                   decoded.to !== decoded.account
                 ) {
@@ -3293,6 +3500,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                 merkleCount += 1;
               }
               if (voucherPoolId !== undefined) {
+                const decodedVouchers: Array<{
+                  logEntry: ChainLog;
+                  decoded: NonNullable<ReturnType<typeof decodeVoucherLog>>;
+                }> = [];
                 for (const logEntry of voucherLogs) {
                   await verifyLogAnchor(logEntry, cursor, chunkEnd);
                   const decoded = decodeVoucherLog(logEntry, chain, voucherPoolId);
@@ -3304,13 +3515,17 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
                       { chainId: chain.chainId, txHash: decoded.txHash },
                     );
                   }
-                  const allocation = await findSolanaAllocationByVoucherId(
-                    pool,
-                    environment,
-                    voucherPoolId,
-                    decoded.voucherId,
-                  );
-                  if (allocation === null || decoded.amountWei !== allocation.amountWei) {
+                  decodedVouchers.push({ logEntry, decoded });
+                }
+                const voucherAllocations = await findSolanaAllocationsByVoucherIds(
+                  pool,
+                  environment,
+                  voucherPoolId,
+                  decodedVouchers.map((item) => item.decoded.voucherId),
+                );
+                for (const { logEntry, decoded } of decodedVouchers) {
+                  const allocation = voucherAllocations.get(decoded.voucherId);
+                  if (allocation === undefined || decoded.amountWei !== allocation.amountWei) {
                     throw new ClaimError(
                       'CONFIG_MISMATCH',
                       'reconciled voucher event disagrees with the active snapshot',
