@@ -118,7 +118,7 @@ export type RollupLaneResult = {
   deletedBuckets: number;
 };
 
-export type CandidateRow = { verse_id: string };
+export type CandidateRow = { verse_id: string; volume_uasset_24h: string };
 export type VolumeSumRow = { verse_id: string; volume: string | null };
 
 /** Shared state of one rollup round; the Sets and the array mutate by reference. */

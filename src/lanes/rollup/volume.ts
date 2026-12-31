@@ -14,9 +14,16 @@ export async function writeVolume(
   volumeByVerse: ReadonlyMap<string, string>,
   candidateIds: ReadonlySet<string>,
   writtenVerses: Set<string>,
+  storedVolumeByVerse: ReadonlyMap<string, bigint>,
 ): Promise<void> {
   const { deps, log, pacer } = ctx;
-  const sortedCandidates = [...candidateIds].map((id) => BigInt(id)).sort(byBigint);
+  const sortedCandidates = [...candidateIds]
+    .filter((id) => {
+      const stored = storedVolumeByVerse.get(id);
+      return stored === undefined || stored !== BigInt(volumeByVerse.get(id) ?? '0');
+    })
+    .map((id) => BigInt(id))
+    .sort(byBigint);
   const writeVolumeBatch = async (ids: readonly bigint[]): Promise<void> => {
     const params: unknown[] = [];
     const tuples: string[] = [];

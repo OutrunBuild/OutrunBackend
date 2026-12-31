@@ -111,9 +111,14 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   // (volume_uasset_24h defaults to 0), so no bucket-table scan is needed to
   // publish it; in-window candidates come from the sums keys below.
   const candidates = await deps.pool.query<CandidateRow>(
-    `SELECT verse_id::text AS verse_id FROM verse_totals
+    `SELECT verse_id::text AS verse_id, volume_uasset_24h::text AS volume_uasset_24h
+     FROM verse_totals
      WHERE volume_uasset_24h IS NOT NULL AND volume_uasset_24h <> 0`,
   );
+  const storedVolumeByVerse = new Map<string, bigint>();
+  for (const row of candidates.rows) {
+    storedVolumeByVerse.set(row.verse_id, BigInt(row.volume_uasset_24h));
+  }
 
   const sums = await deps.pool.query<VolumeSumRow>(
     `SELECT verse_id::text AS verse_id, SUM(volume_uasset)::text AS volume
@@ -435,7 +440,7 @@ export async function runRollupLane(deps: RollupLaneDeps): Promise<RollupLaneRes
   await applyAprDecay(ctx, decayBatchRows);
 
   // --- 4. Recompute + commit, THEN prune (the order is load-bearing). -------
-  await writeVolume(ctx, volumeByVerse, candidateIds, ctx.writtenVerses);
+  await writeVolume(ctx, volumeByVerse, candidateIds, ctx.writtenVerses, storedVolumeByVerse);
 
   await deps.hooks?.beforePrune?.();
   deps.signal?.throwIfAborted();
