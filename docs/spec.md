@@ -627,8 +627,16 @@ The browser never receives the Claim API URL, service token, or bearer token.
   `CLAIM_END_TIME` (default `0`). Claim API `validateStartup` compares the
   campaign/pool parameters against on-chain campaign/VoucherPool values and
   reports `CONFIG_MISMATCH`; such issues are logged and keep signing
-  fail-closed. Signer Service compares them when a signing request arrives
-  (`validateSignerRequest`) and rejects the request with `CONFIG_MISMATCH`.
+  fail-closed. Per-chain validation, `getConfig`, account preflight, and Signer
+  Service campaign/pool reads batch their `eth_call`s through the canonical
+  Multicall3 deployment at
+  `0xcA11bde05977b3631167028862bE2a173976CA11`; `eth_getCode` and block probes
+  remain separate RPC methods. A failed Multicall3 leg is reported as
+  `RPC_UNAVAILABLE`, and cached startup failures are never reused. Signer
+  Service compares them when a signing request arrives
+  (`validateSignerRequest`), reads tracked `claimed` state concurrently, and
+  rejects the request with `CONFIG_MISMATCH` or `ALREADY_CLAIMED` as
+  appropriate.
   `claim-reconcile` loads the same shared configuration without comparing
   campaign/pool parameters against chain state.
   Offline `activate` falls back to `CLAIM_APPROVED_BY` and
@@ -645,12 +653,14 @@ The browser never receives the Claim API URL, service token, or bearer token.
   past chain finality. `reportMerkleClaim` and `reportVoucherClaim` verify that
   the receipt `blockHash` matches the canonical finalized chain block hash
   before writing irreversible records; receipts above the finalized head return
-  `TX_PENDING` with HTTP 202. Reconciliation persists `finalized_block_hash`
+  `TX_PENDING` with HTTP 202. Report preconditions use one CTE query and the
+  receipt/finality reads run concurrently. Reconciliation persists `finalized_block_hash`
   alongside `finalized_block` and verifies stored cursor hash continuity on
   every round, failing closed with `CONFIG_MISMATCH` without advancing the
   cursor if a mismatch occurs. Reconcile also verifies each fetched log's block
   hash against the canonical chain, rejects logs outside the requested block
-  range, and re-checks the previous chunk hash before advancing. A stored cursor
+  range, batch-loads allocation lookups per chunk, deduplicates block-hash
+  reads, and re-checks the previous chunk hash before advancing. A stored cursor
   with a NULL hash fails closed and must be reset to replay from `startBlock`.
 - Snapshot imports validate the `claim_manifest.json` file hashes, rebuild the
   EVM Merkle root from double-hash leaves, verify every proof, validate Solana
@@ -694,7 +704,11 @@ The browser never receives the Claim API URL, service token, or bearer token.
   10-minute deadline) and `POST /v1/airdrop/solana/lookup` (Phantom Ed25519
   `OutrunAirdropLookup`, max 10-minute deadline). The lookup nonce is consumed
   atomically with the subject rate-limit buckets for the remaining deadline
-  window, so a signed lookup cannot be replayed.
+  window, so a signed lookup cannot be replayed. `GET /accounts` loads the
+  active snapshot, EVM allocation, chain lock, and active claim record in one
+  CTE query, reads tracked `claimed` state concurrently, reuses per-chain
+  campaign/paused reads for the startup-cache window, and shares one in-flight
+  lookup for concurrent requests of the same address.
 - Claim API and Signer Service use separate configuration and trust boundaries.
   `loadClaimConfig` requires the Claim API credentials, validates rate-limit
   settings, and requires `CLAIM_SIGNER_PROVIDER=signer-service` in production.
@@ -757,11 +771,15 @@ The browser never receives the Claim API URL, service token, or bearer token.
   fields cannot bypass it. `GET /accounts` and `GET /solana`
   do not key buckets by arbitrary addresses and support an optional short-TTL
   read cache (`CLAIM_ACCOUNT_CACHE_MS`) invalidated on writes; `getConfig` uses
-  the short `CLAIM_STARTUP_CACHE_MS` cache. All routes
+  the `CLAIM_STARTUP_CACHE_MS` success cache (default 30 seconds), while failed
+  startup validation is not cached. All routes
   support either in-memory or shared Upstash Redis REST rate limiting
   (`CLAIM_RATE_LIMIT_REDIS_REST_URL` / `CLAIM_RATE_LIMIT_REDIS_REST_TOKEN`),
   failing closed with HTTP `503` on write/sign/private-query routes when Redis
-  is unavailable. Production Redis REST and chain RPC URLs must use HTTPS.
+  is unavailable. Authenticated handlers are bounded by `CLAIM_MAX_IN_FLIGHT`
+  (default `16`); requests above the bound fail fast with `429` instead of
+  waiting behind the connection pool. Production Redis REST and chain RPC URLs
+  must use HTTPS.
 - Reconciliation is a separate process, not part of the Claim API server.
   `pnpm claim-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
   tracked chains from the persisted cursor/finalized cursor and writes

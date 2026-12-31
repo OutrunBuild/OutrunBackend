@@ -329,6 +329,55 @@ describe('claim HTTP routes and auth', () => {
     });
   });
 
+  it('coalesces concurrent account reads for the same address', async () => {
+    const gate = deferred<{ account: string; eligible: boolean }>();
+    const started = deferred<void>();
+    const fake = fakeService({
+      getAccount: async () => {
+        started.resolve();
+        return await gate.promise;
+      },
+    });
+    await withServer(fake, makeConfig(), async (baseUrl) => {
+      const first = fetch(`${baseUrl}/v1/airdrop/accounts/${EVM_1}`, {
+        headers: authHeaders(),
+      });
+      await started.promise;
+      const second = fetch(`${baseUrl}/v1/airdrop/accounts/${EVM_1}`, {
+        headers: authHeaders(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      gate.resolve({ account: EVM_1, eligible: true });
+      const responses = await Promise.all([first, second]);
+      expect(responses.map((response) => response.status)).toEqual([200, 200]);
+      expect(fake.calls.getAccount).toHaveBeenCalledOnce();
+    });
+  });
+
+  it('fails fast when the in-flight handler bound is reached', async () => {
+    const gate = deferred<{ account: string; eligible: boolean }>();
+    const started = deferred<void>();
+    const fake = fakeService({
+      getAccount: async () => {
+        started.resolve();
+        return await gate.promise;
+      },
+    });
+    await withServer(fake, { ...makeConfig(), maxInFlight: 1 }, async (baseUrl) => {
+      const first = fetch(`${baseUrl}/v1/airdrop/accounts/${EVM_1}`, {
+        headers: authHeaders(),
+      });
+      await started.promise;
+      const busy = await fetch(`${baseUrl}/v1/airdrop/accounts/${EVM_2}`, {
+        headers: authHeaders(),
+      });
+      expect(busy.status).toBe(429);
+      expect(busy.headers.get('retry-after')).toBe('1');
+      gate.resolve({ account: EVM_1, eligible: true });
+      expect((await first).status).toBe(200);
+    });
+  });
+
   it('bounds unauthenticated request flood and suppresses repeated unauthorized audit logs', async () => {
     const fake = fakeService();
     const log = fakeLog();

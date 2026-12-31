@@ -33,6 +33,37 @@ export interface VoucherPoolView {
   paused: boolean;
 }
 
+export interface ChainValidationState {
+  symbol: string | null;
+  decimals: number | null;
+  campaign: MerkleCampaignView | null;
+  voucherPool: VoucherPoolView | null;
+  mintCap: bigint | null;
+  failed: {
+    symbol: boolean;
+    decimals: boolean;
+    campaign: boolean;
+    voucherPool: boolean;
+    mintCap: boolean;
+  };
+}
+
+export interface ChainConfigState {
+  paused: boolean | null;
+  campaign: MerkleCampaignView | null;
+  voucherPool: VoucherPoolView | null;
+}
+
+export interface CampaignWithPaused {
+  campaign: MerkleCampaignView | null;
+  paused: boolean;
+}
+
+export interface VoucherPoolWithPaused {
+  voucherPool: VoucherPoolView | null;
+  paused: boolean;
+}
+
 export interface ChainLog {
   address: EvmAddress;
   topics: readonly Hex[];
@@ -61,6 +92,18 @@ export interface ChainReader {
   readDistributorPaused(): Promise<boolean>;
   readCampaign(campaignId: bigint): Promise<MerkleCampaignView | null>;
   readVoucherPool(poolId: bigint): Promise<VoucherPoolView | null>;
+  readCampaignWithPaused?(campaignId: bigint): Promise<CampaignWithPaused>;
+  readVoucherPoolWithPaused?(poolId: bigint): Promise<VoucherPoolWithPaused>;
+  readConfigState?(input: {
+    campaignId: bigint;
+    voucherPoolId?: bigint | undefined;
+  }): Promise<ChainConfigState>;
+  readValidationBundle?(input: {
+    campaignId: bigint;
+    voucherPoolId?: bigint | undefined;
+    credit: EvmAddress;
+    minter: EvmAddress;
+  }): Promise<ChainValidationState>;
   readClaimed(campaignId: bigint, account: EvmAddress): Promise<bigint>;
   readUsedVoucher(poolId: bigint, voucherId: Hex): Promise<boolean>;
   getFinalizedBlock(): Promise<bigint>;
@@ -88,8 +131,59 @@ const CREDIT_ABI = parseAbi([
   'function mintCap(address minter) view returns (uint256)',
 ]);
 
+const MULTICALL3_ABI = parseAbi([
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
+]);
+
+export const MULTICALL3_ADDRESS = '0xca11bde05977b3631167028862be2a173976ca11' as EvmAddress;
+
 function toAddress(value: unknown): EvmAddress {
   return String(value).toLowerCase() as EvmAddress;
+}
+
+type CampaignTuple = readonly [
+  string,
+  bigint,
+  boolean,
+  boolean,
+  string,
+  bigint,
+  Hex,
+  bigint,
+  bigint,
+];
+
+type VoucherPoolTuple = readonly [string, bigint, boolean, string, bigint, bigint, bigint, bigint];
+
+function campaignFromTuple(result: CampaignTuple): MerkleCampaignView | null {
+  const credit = toAddress(result[0]);
+  if (credit === '0x0000000000000000000000000000000000000000') return null;
+  return {
+    credit,
+    startTime: Number(result[1]),
+    requireSigner: Boolean(result[2]),
+    paused: Boolean(result[3]),
+    signer: toAddress(result[4]),
+    endTime: Number(result[5]),
+    merkleRoot: result[6],
+    cap: BigInt(result[7]),
+    minted: BigInt(result[8]),
+  };
+}
+
+function voucherPoolFromTuple(result: VoucherPoolTuple): VoucherPoolView | null {
+  const credit = toAddress(result[0]);
+  if (credit === '0x0000000000000000000000000000000000000000') return null;
+  return {
+    credit,
+    startTime: Number(result[1]),
+    paused: Boolean(result[2]),
+    signer: toAddress(result[3]),
+    endTime: Number(result[4]),
+    cap: BigInt(result[5]),
+    minted: BigInt(result[6]),
+    maxClaimAmount: BigInt(result[7]),
+  };
 }
 
 interface ViemChainReaderOptions {
@@ -178,6 +272,65 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
   const readCredit = (credit: EvmAddress, functionName: string, args: readonly unknown[] = []) =>
     readContract(credit, CREDIT_ABI, functionName, args);
 
+  const multicall3Raw = async (
+    requests: readonly { target: EvmAddress; callData: Hex }[],
+  ): Promise<readonly { success: boolean; returnData: Hex }[]> => {
+    const data = await client.call({
+      to: MULTICALL3_ADDRESS,
+      data: encodeFunctionData({
+        abi: MULTICALL3_ABI,
+        functionName: 'aggregate3',
+        args: [
+          requests.map((request) => ({
+            target: request.target,
+            allowFailure: true,
+            callData: request.callData,
+          })),
+        ],
+      } as never),
+    });
+    const results = decodeFunctionResult({
+      abi: MULTICALL3_ABI,
+      functionName: 'aggregate3',
+      data: data.data ?? '0x',
+    } as never) as readonly { success: boolean; returnData: Hex }[];
+    return results;
+  };
+
+  const multicall3 = async (
+    requests: readonly { target: EvmAddress; callData: Hex }[],
+  ): Promise<Hex[]> => {
+    const results = await multicall3Raw(requests);
+    return results.map((result) => {
+      if (!result.success) throw new Error('multicall3 call failed');
+      return result.returnData;
+    });
+  };
+
+  const encodeCall = (
+    target: EvmAddress,
+    abi: typeof DISTRIBUTOR_ABI | typeof CREDIT_ABI,
+    functionName: string,
+    args: readonly unknown[] = [],
+  ): { target: EvmAddress; callData: Hex } => ({
+    target,
+    callData: encodeFunctionData({ abi, functionName, args } as never),
+  });
+
+  const decodeCredit = (functionName: string, returnData: Hex): unknown =>
+    decodeFunctionResult({
+      abi: CREDIT_ABI,
+      functionName,
+      data: returnData,
+    } as never);
+
+  const decodeDistributor = (functionName: string, returnData: Hex): unknown =>
+    decodeFunctionResult({
+      abi: DISTRIBUTOR_ABI,
+      functionName,
+      data: returnData,
+    } as never);
+
   return {
     chainId: options.chainId,
     async isReachable() {
@@ -201,53 +354,138 @@ export function createViemChainReader(options: ViemChainReaderOptions): ChainRea
       return Boolean(await readDistributor('paused'));
     },
     async readCampaign(campaignId) {
-      const result = (await readDistributor('getMerkleCampaign', [campaignId])) as readonly [
-        string,
-        bigint,
-        boolean,
-        boolean,
-        string,
-        bigint,
-        Hex,
-        bigint,
-        bigint,
-      ];
-      const credit = toAddress(result[0]);
-      if (credit === '0x0000000000000000000000000000000000000000') return null;
+      return campaignFromTuple(
+        (await readDistributor('getMerkleCampaign', [campaignId])) as CampaignTuple,
+      );
+    },
+    async readCampaignWithPaused(campaignId) {
+      const returnData = await multicall3([
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'paused'),
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'getMerkleCampaign', [campaignId]),
+      ]);
       return {
-        credit,
-        startTime: Number(result[1]),
-        requireSigner: Boolean(result[2]),
-        paused: Boolean(result[3]),
-        signer: toAddress(result[4]),
-        endTime: Number(result[5]),
-        merkleRoot: result[6],
-        cap: BigInt(result[7]),
-        minted: BigInt(result[8]),
+        paused: Boolean(decodeDistributor('paused', returnData[0]!)),
+        campaign: campaignFromTuple(
+          decodeDistributor('getMerkleCampaign', returnData[1]!) as CampaignTuple,
+        ),
       };
     },
     async readVoucherPool(poolId) {
-      const result = (await readDistributor('getVoucherPool', [poolId])) as readonly [
-        string,
-        bigint,
-        boolean,
-        string,
-        bigint,
-        bigint,
-        bigint,
-        bigint,
-      ];
-      const credit = toAddress(result[0]);
-      if (credit === '0x0000000000000000000000000000000000000000') return null;
+      return voucherPoolFromTuple(
+        (await readDistributor('getVoucherPool', [poolId])) as VoucherPoolTuple,
+      );
+    },
+    async readVoucherPoolWithPaused(poolId) {
+      const returnData = await multicall3([
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'paused'),
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'getVoucherPool', [poolId]),
+      ]);
       return {
-        credit,
-        startTime: Number(result[1]),
-        paused: Boolean(result[2]),
-        signer: toAddress(result[3]),
-        endTime: Number(result[4]),
-        cap: BigInt(result[5]),
-        minted: BigInt(result[6]),
-        maxClaimAmount: BigInt(result[7]),
+        paused: Boolean(decodeDistributor('paused', returnData[0]!)),
+        voucherPool: voucherPoolFromTuple(
+          decodeDistributor('getVoucherPool', returnData[1]!) as VoucherPoolTuple,
+        ),
+      };
+    },
+    async readConfigState(input) {
+      const requests = [
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'paused'),
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'getMerkleCampaign', [input.campaignId]),
+      ];
+      if (input.voucherPoolId !== undefined) {
+        requests.push(
+          encodeCall(options.distributor, DISTRIBUTOR_ABI, 'getVoucherPool', [input.voucherPoolId]),
+        );
+      }
+      const results = await multicall3Raw(requests);
+      const decode = (index: number, fn: string): unknown => {
+        const result = results[index];
+        if (result === undefined || !result.success) return null;
+        try {
+          return decodeDistributor(fn, result.returnData);
+        } catch {
+          return null;
+        }
+      };
+      return {
+        paused: (() => {
+          const value = decode(0, 'paused');
+          return value === null ? null : Boolean(value);
+        })(),
+        campaign: (() => {
+          const value = results[1]?.success === true ? decode(1, 'getMerkleCampaign') : null;
+          return value === null ? null : campaignFromTuple(value as CampaignTuple);
+        })(),
+        voucherPool:
+          input.voucherPoolId === undefined
+            ? null
+            : (() => {
+                const value = results[2]?.success === true ? decode(2, 'getVoucherPool') : null;
+                return value === null ? null : voucherPoolFromTuple(value as VoucherPoolTuple);
+              })(),
+      };
+    },
+    async readValidationBundle(input) {
+      const requests = [
+        encodeCall(input.credit, CREDIT_ABI, 'symbol'),
+        encodeCall(input.credit, CREDIT_ABI, 'decimals'),
+        encodeCall(options.distributor, DISTRIBUTOR_ABI, 'getMerkleCampaign', [input.campaignId]),
+      ];
+      if (input.voucherPoolId !== undefined) {
+        requests.push(
+          encodeCall(options.distributor, DISTRIBUTOR_ABI, 'getVoucherPool', [input.voucherPoolId]),
+        );
+      }
+      requests.push(encodeCall(input.credit, CREDIT_ABI, 'mintCap', [input.minter]));
+      const results = await multicall3Raw(requests);
+      let index = 0;
+      const take = () => results[index++];
+      const decode = (
+        result: { success: boolean; returnData: Hex } | undefined,
+        fn: string,
+        distributor = false,
+      ): { ok: boolean; value: unknown } => {
+        if (result === undefined || !result.success) return { ok: false, value: null };
+        try {
+          return {
+            ok: true,
+            value: distributor
+              ? decodeDistributor(fn, result.returnData)
+              : decodeCredit(fn, result.returnData),
+          };
+        } catch {
+          return { ok: false, value: null };
+        }
+      };
+      const symbolRaw = take();
+      const decimalsRaw = take();
+      const campaignRaw = take();
+      const voucherPoolRaw = input.voucherPoolId === undefined ? undefined : take();
+      const mintCapRaw = take();
+      const symbolResult = decode(symbolRaw, 'symbol');
+      const decimalsResult = decode(decimalsRaw, 'decimals');
+      const campaignResult = decode(campaignRaw, 'getMerkleCampaign', true);
+      const voucherPoolResult =
+        voucherPoolRaw === undefined ? undefined : decode(voucherPoolRaw, 'getVoucherPool', true);
+      const mintCapResult = decode(mintCapRaw, 'mintCap');
+      return {
+        symbol: symbolResult.ok ? String(symbolResult.value) : null,
+        decimals: decimalsResult.ok ? Number(decimalsResult.value) : null,
+        campaign: campaignResult.ok
+          ? campaignFromTuple(campaignResult.value as CampaignTuple)
+          : null,
+        voucherPool:
+          voucherPoolResult === undefined || !voucherPoolResult.ok
+            ? null
+            : voucherPoolFromTuple(voucherPoolResult.value as VoucherPoolTuple),
+        mintCap: mintCapResult.ok ? BigInt(mintCapResult.value as bigint) : null,
+        failed: {
+          symbol: !symbolResult.ok,
+          decimals: !decimalsResult.ok,
+          campaign: !campaignResult.ok,
+          voucherPool: voucherPoolResult === undefined ? false : !voucherPoolResult.ok,
+          mintCap: !mintCapResult.ok,
+        },
       };
     },
     async readClaimed(campaignId, account) {

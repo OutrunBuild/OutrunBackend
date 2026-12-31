@@ -499,10 +499,15 @@ async function validateSignerRequest(
     let campaign: MerkleCampaignView | null;
     let distributorPaused: boolean;
     try {
-      [campaign, distributorPaused] = await Promise.all([
-        reader.readCampaign(deps.claimConfig.campaignId),
-        reader.readDistributorPaused(),
-      ]);
+      const state =
+        reader.readCampaignWithPaused !== undefined
+          ? await reader.readCampaignWithPaused(deps.claimConfig.campaignId)
+          : await Promise.all([
+              reader.readCampaign(deps.claimConfig.campaignId),
+              reader.readDistributorPaused(),
+            ]).then(([value, paused]) => ({ campaign: value, paused }));
+      campaign = state.campaign;
+      distributorPaused = state.paused;
     } catch {
       throw new ClaimError('RPC_UNAVAILABLE', 'failed to read campaign state');
     }
@@ -522,20 +527,25 @@ async function validateSignerRequest(
     if (campaign.minted + allocationAmountWei > campaign.cap) {
       throw new ClaimError('CAMPAIGN_NOT_ACTIVE', 'campaign cap exhausted');
     }
-    for (const tracked of deps.claimConfig.chains.filter((candidate) => candidate.tracked)) {
-      const reader = deps.readers.get(tracked.chainId);
-      if (reader === undefined) {
-        throw new ClaimError('RPC_UNAVAILABLE', 'tracked chain reader is unavailable');
-      }
-      let claimed: bigint;
-      try {
-        claimed = await reader.readClaimed(deps.claimConfig.campaignId, request.account);
-      } catch {
-        throw new ClaimError('RPC_UNAVAILABLE', 'failed to read claimed state');
-      }
-      if (claimed > 0n) {
-        throw new ClaimError('ALREADY_CLAIMED', 'account is already claimed on a tracked chain');
-      }
+    const trackedReaders = deps.claimConfig.chains
+      .filter((candidate) => candidate.tracked)
+      .map((tracked) => {
+        const reader = deps.readers.get(tracked.chainId);
+        if (reader === undefined) {
+          throw new ClaimError('RPC_UNAVAILABLE', 'tracked chain reader is unavailable');
+        }
+        return reader;
+      });
+    const claimedResults = await Promise.allSettled(
+      trackedReaders.map(async (reader) =>
+        reader.readClaimed(deps.claimConfig.campaignId, request.account),
+      ),
+    );
+    if (claimedResults.some((result) => result.status === 'rejected')) {
+      throw new ClaimError('RPC_UNAVAILABLE', 'failed to read claimed state');
+    }
+    if (claimedResults.some((result) => result.status === 'fulfilled' && result.value > 0n)) {
+      throw new ClaimError('ALREADY_CLAIMED', 'account is already claimed on a tracked chain');
     }
     return;
   }
@@ -616,10 +626,15 @@ async function validateSignerRequest(
   let voucherPool: VoucherPoolView | null;
   let distributorPaused: boolean;
   try {
-    [voucherPool, distributorPaused] = await Promise.all([
-      reader.readVoucherPool(poolConfig.poolId),
-      reader.readDistributorPaused(),
-    ]);
+    const state =
+      reader.readVoucherPoolWithPaused !== undefined
+        ? await reader.readVoucherPoolWithPaused(poolConfig.poolId)
+        : await Promise.all([
+            reader.readVoucherPool(poolConfig.poolId),
+            reader.readDistributorPaused(),
+          ]).then(([value, paused]) => ({ voucherPool: value, paused }));
+    voucherPool = state.voucherPool;
+    distributorPaused = state.paused;
   } catch {
     throw new ClaimError('RPC_UNAVAILABLE', 'failed to read VoucherPool state');
   }

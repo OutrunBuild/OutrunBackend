@@ -25,6 +25,7 @@ import {
   NOW,
   buildBindingMessage,
   createHarness,
+  deferred,
   fixtureAccount,
   randomNonce,
   signBindingMessage,
@@ -581,6 +582,32 @@ describe.skipIf(!databaseUrl)('independent signer service', () => {
       expect(sqls[0]).toContain('LEFT JOIN solana_binding');
       expect(sqls[0]).not.toContain('protocols');
       expect(sqls[0]).not.toContain('allocation_sha256');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reads tracked claimed state in parallel', async () => {
+    const harness = await createHarness(getPool());
+    const { server, baseUrl } = await startSignerService(harness);
+    try {
+      const request = await merkleRequest(harness);
+      await harness.pool.query(
+        `INSERT INTO claim_chain_lease
+           (environment, campaign_id, account, target_chain_id, nonce, deadline, expires_at)
+         VALUES ('testnet', '1', $1, 11155111, $2, $3::bigint, to_timestamp($4::double precision))`,
+        [FIXTURE_EVM_0, request.nonce, request.deadline, request.deadline],
+      );
+      const gate = deferred<void>();
+      harness.chains.ethereum.setGate('readClaimed', gate.promise);
+      const pending = postSign(baseUrl, request);
+      const deadline = Date.now() + 2_000;
+      while (harness.chains.base.count('readClaimed') === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(harness.chains.base.count('readClaimed')).toBe(1);
+      gate.resolve();
+      expect((await pending).status).toBe(200);
     } finally {
       await server.close();
     }

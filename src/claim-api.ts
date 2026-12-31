@@ -72,7 +72,7 @@ function parseNonNegativeIntegerEnv(
 }
 
 export function parseStartupCacheMs(env: Record<string, string | undefined>): number {
-  return parseNonNegativeIntegerEnv(env.CLAIM_STARTUP_CACHE_MS, 'CLAIM_STARTUP_CACHE_MS', 5000);
+  return parseNonNegativeIntegerEnv(env.CLAIM_STARTUP_CACHE_MS, 'CLAIM_STARTUP_CACHE_MS', 30_000);
 }
 
 export function parseShutdownGraceMs(env: Record<string, string | undefined>): number {
