@@ -367,9 +367,22 @@ describe.skipIf(!databaseUrl)('price lane: batch writes', () => {
           charges.push(rows);
         },
       };
+      const priceWrites = { metrics: 0, totals: 0 };
+      const origQuery = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        const sql = String(text);
+        if (sql.includes('UPDATE verse_metrics') && sql.includes('local_market_value_uasset')) {
+          priceWrites.metrics += 1;
+        }
+        if (sql.includes('INSERT INTO verse_totals') && sql.includes('market_cap_uasset')) {
+          priceWrites.totals += 1;
+        }
+        return origQuery(text as never, params as never);
+      }) as typeof world.pool.query);
       const singleReplay = await world.run();
       expect(singleReplay).toEqual({ scanned: 1, written: 1, staleKept: 0 });
       expect(charges).toEqual([]);
+      expect(priceWrites).toEqual({ metrics: 0, totals: 0 });
 
       const singleMetrics = await pool.query<{ updated_at: string }>(
         `SELECT updated_at::text AS updated_at FROM verse_metrics ORDER BY chain_id`,
@@ -399,9 +412,12 @@ describe.skipIf(!databaseUrl)('price lane: batch writes', () => {
       await pool.query(`UPDATE verse_totals SET updated_at = $1::timestamptz`, [OLD_UPDATED_AT]);
 
       charges.length = 0;
+      priceWrites.metrics = 0;
+      priceWrites.totals = 0;
       const batchReplay = await world.run();
       expect(batchReplay).toEqual({ scanned: 2, written: 2, staleKept: 0 });
       expect(charges).toEqual([]);
+      expect(priceWrites).toEqual({ metrics: 0, totals: 0 });
 
       const batchMetrics = await pool.query<{ updated_at: string }>(
         `SELECT updated_at::text AS updated_at FROM verse_metrics ORDER BY verse_id, chain_id`,
@@ -543,6 +559,154 @@ describe.skipIf(!databaseUrl)('price lane: batch writes', () => {
         { verse_id: '91', market_cap_uasset: (6n * E18).toString() },
         { verse_id: '92', market_cap_uasset: (7n * E18).toString() },
       ]);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('writes only changed verses in a mixed batch', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const oldMs = new Date(OLD_UPDATED_AT).getTime();
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 10n * E18,
+      });
+      await seedVerse(pool, {
+        verseId: 2n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 20n * E18,
+      });
+      world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n), hour(CHAIN_A, 2n, now - 60n));
+      await world.run();
+      await pool.query(`UPDATE verse_metrics SET updated_at = $1::timestamptz`, [OLD_UPDATED_AT]);
+      await pool.query(`UPDATE verse_totals SET updated_at = $1::timestamptz`, [OLD_UPDATED_AT]);
+      await pool.query(
+        `UPDATE verse_metrics SET genesis_raised = $1::numeric WHERE verse_id = '2'`,
+        [(30n * E18).toString()],
+      );
+
+      const charges: number[] = [];
+      world.deps.pacer = {
+        pace: async (rows: number) => {
+          charges.push(rows);
+        },
+      };
+      const writes = { metricParams: [] as number[], totalsParams: [] as number[] };
+      const origQuery = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        const sql = String(text);
+        if (sql.includes('UPDATE verse_metrics') && sql.includes('local_market_value_uasset')) {
+          writes.metricParams.push(params?.length ?? 0);
+        }
+        if (sql.includes('INSERT INTO verse_totals') && sql.includes('market_cap_uasset')) {
+          writes.totalsParams.push(params?.length ?? 0);
+        }
+        return origQuery(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      const result = await world.run();
+      expect(result).toEqual({ scanned: 2, written: 2, staleKept: 0 });
+      expect(writes).toEqual({ metricParams: [4], totalsParams: [3] });
+      expect(charges).toEqual([2]);
+
+      const totals = await pool.query<{
+        verse_id: string;
+        market_cap_uasset: string;
+        updated_at: string;
+      }>(
+        `SELECT verse_id::text AS verse_id, market_cap_uasset::text AS market_cap_uasset,
+                updated_at::text AS updated_at
+         FROM verse_totals ORDER BY verse_id`,
+      );
+      expect(totals.rows[0]?.market_cap_uasset).toBe((7n * E18).toString());
+      expect(new Date(totals.rows[0]!.updated_at).getTime()).toBe(oldMs);
+      expect(totals.rows[1]?.market_cap_uasset).toBe((21n * E18).toString());
+      expect(new Date(totals.rows[1]!.updated_at).getTime()).toBeGreaterThan(oldMs);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('distinguishes null from zero and still writes when only market_cap_uasset differs', async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const world = await setupWorld();
+    try {
+      await seedVerse(pool, {
+        verseId: 1n,
+        chainId: CHAIN_A,
+        stage: 'genesis',
+        landed: [CHAIN_A],
+        normal: 0n,
+      });
+      world.graphA.hours.push(hour(CHAIN_A, 1n, now - 60n));
+
+      const charges: number[] = [];
+      world.deps.pacer = {
+        pace: async (rows: number) => {
+          charges.push(rows);
+        },
+      };
+      const priceWrites = { metrics: 0, totals: 0 };
+      const origQuery = world.pool.query.bind(world.pool);
+      vi.spyOn(world.pool, 'query').mockImplementation(((text: string, params?: unknown[]) => {
+        const sql = String(text);
+        if (sql.includes('UPDATE verse_metrics') && sql.includes('local_market_value_uasset')) {
+          priceWrites.metrics += 1;
+        }
+        if (sql.includes('INSERT INTO verse_totals') && sql.includes('market_cap_uasset')) {
+          priceWrites.totals += 1;
+        }
+        return origQuery(text as never, params as never);
+      }) as typeof world.pool.query);
+
+      // null -> '0' must write both rows.
+      expect(await world.run()).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+      expect(priceWrites).toEqual({ metrics: 1, totals: 1 });
+      expect(charges).toEqual([1, 2]);
+
+      // null === null and '0' === '0' skips both SQL writes.
+      priceWrites.metrics = 0;
+      priceWrites.totals = 0;
+      charges.length = 0;
+      expect(await world.run()).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+      expect(priceWrites).toEqual({ metrics: 0, totals: 0 });
+      expect(charges).toEqual([]);
+
+      // '0' -> null on local_market_value_uasset must write.
+      await pool.query(
+        `UPDATE verse_metrics SET local_market_value_uasset = 0 WHERE verse_id = '1'`,
+      );
+      priceWrites.metrics = 0;
+      priceWrites.totals = 0;
+      charges.length = 0;
+      expect(await world.run()).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+      expect(priceWrites).toEqual({ metrics: 1, totals: 1 });
+      expect(charges).toEqual([1]);
+      const afterNull = await pool.query<{ local_market_value_uasset: string | null }>(
+        `SELECT local_market_value_uasset::text AS local_market_value_uasset
+         FROM verse_metrics WHERE verse_id = '1'`,
+      );
+      expect(afterNull.rows[0]?.local_market_value_uasset).toBeNull();
+
+      // null -> '0' on verse_totals.market_cap_uasset alone must write.
+      await pool.query(`UPDATE verse_totals SET market_cap_uasset = NULL WHERE verse_id = '1'`);
+      priceWrites.metrics = 0;
+      priceWrites.totals = 0;
+      charges.length = 0;
+      expect(await world.run()).toEqual({ scanned: 1, written: 1, staleKept: 0 });
+      expect(priceWrites).toEqual({ metrics: 1, totals: 1 });
+      expect(charges).toEqual([1]);
+      const afterCap = await pool.query<{ market_cap_uasset: string | null }>(
+        `SELECT market_cap_uasset::text AS market_cap_uasset FROM verse_totals WHERE verse_id = '1'`,
+      );
+      expect(afterCap.rows[0]?.market_cap_uasset).toBe('0');
     } finally {
       await world.pool.end();
     }

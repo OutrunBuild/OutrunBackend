@@ -650,7 +650,7 @@ describe.skipIf(databaseUrl === '')('recompute endpoint', () => {
       return result;
     }) as typeof world.pool.query);
     expect((await world.post({ chainId: CHAIN_A, verseId: '7' })).status).toBe(200);
-    expect(priceRowCounts).toEqual({ metrics: [0], totals: [0] });
+    expect(priceRowCounts).toEqual({ metrics: [], totals: [] });
     const second = await metricsRow(world.pool, 7n);
 
     expect(second).toEqual(first);
