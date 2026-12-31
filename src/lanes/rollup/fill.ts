@@ -4,7 +4,7 @@ import { GraphError } from '../../ingest/graph.ts';
 import {
   BUCKET_BATCH_ROWS,
   buildBucketUpsert,
-  readHourBucketThroughBatch,
+  readHourBucketThrough,
   type BucketWrite,
 } from '../../ingest/hour-buckets.ts';
 
@@ -33,21 +33,19 @@ export async function fillHourGap(
   const { deps, log, pacer } = ctx;
   const lastCompletedHour = hourStart - HOUR_SECONDS;
   let upsertedBuckets = 0;
-  deps.signal?.throwIfAborted();
-  let hourBucketThrough: Map<number, bigint>;
-  try {
-    hourBucketThrough = await readHourBucketThroughBatch(deps.pool, deps.config.chains);
-  } catch (error) {
-    if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
-    log.error(
-      { chains: deps.config.chains, error: errorMessage(error) },
-      'rollup lane hour-bucket cursor read failed; aborting the round',
-    );
-    throw error;
-  }
   for (const chainId of deps.config.chains) {
     deps.signal?.throwIfAborted();
-    const through = hourBucketThrough.get(chainId) ?? null;
+    let through: bigint | null;
+    try {
+      through = await readHourBucketThrough(deps.pool, chainId);
+    } catch (error) {
+      if (deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      log.error(
+        { chainId, error: errorMessage(error) },
+        'rollup lane hour-bucket cursor read failed; aborting the round',
+      );
+      throw error;
+    }
     if (through !== null && through >= lastCompletedHour) continue;
     // A null cursor is a fresh database: read the whole retention window. A
     // lagging cursor is a gap: read only the hours after it, clamped to the

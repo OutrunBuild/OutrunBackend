@@ -26,7 +26,7 @@ import type { Logger } from 'pino';
 import { DB_CONNECTION_TIMEOUT_MS, readDatabaseNowPrecise } from '../db.ts';
 import { treasuryEventFeedError, WORKER_START_ID } from '../health/records.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
-import { openBackfillGateIfReady, readOpenBackfillGateChains } from '../ingest/gate.ts';
+import { openBackfillGateIfReady } from '../ingest/gate.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
 import { CANDLE_LANE_MS, createCandleGraphReader, runCandleLane } from '../lanes/candle.ts';
 import { runPriceLane } from '../lanes/price.ts';
@@ -373,33 +373,16 @@ export function startWorker(deps: WorkerDeps): Worker {
           // evaluating it. Re-derive every tick so a closed gate cannot outlive
           // the facts; a failure is reported, never thrown, so the completed
           // valuation and drain tally survive.
-          let allGatesOpen = false;
-          if (runtime.deps.config.chains.length > 0) {
+          for (const chainId of runtime.deps.config.chains) {
             try {
-              const openGates = await readOpenBackfillGateChains(
-                runtime.deps.pool,
-                runtime.deps.config.chains,
-              );
-              allGatesOpen = runtime.deps.config.chains.every((chainId) => openGates.has(chainId));
+              if ((await openBackfillGateIfReady(runtime.deps.pool, chainId)) === 'opened') {
+                runtime.log.info({ chainId }, 'backfill gate opened');
+              }
             } catch (error) {
               runtime.log.warn(
-                { error: errorMessageOf(error) },
-                'backfill gate batch read failed; evaluating every chain',
+                { chainId, error: errorMessageOf(error) },
+                'backfill gate evaluation failed',
               );
-            }
-          }
-          if (!allGatesOpen) {
-            for (const chainId of runtime.deps.config.chains) {
-              try {
-                if ((await openBackfillGateIfReady(runtime.deps.pool, chainId)) === 'opened') {
-                  runtime.log.info({ chainId }, 'backfill gate opened');
-                }
-              } catch (error) {
-                runtime.log.warn(
-                  { chainId, error: errorMessageOf(error) },
-                  'backfill gate evaluation failed',
-                );
-              }
             }
           }
           // The lane persists its own note (unpriced tally, cursor, pacing);

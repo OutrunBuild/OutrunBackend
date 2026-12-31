@@ -69,21 +69,6 @@ async function readBackfillGateState(pool: Pool, chainId: number): Promise<Backf
   return { finished, open: row?.backfill_done === true };
 }
 
-export async function readOpenBackfillGateChains(
-  pool: Pool,
-  chainIds: readonly number[],
-): Promise<Set<number>> {
-  const open = new Set<number>();
-  if (chainIds.length === 0) return open;
-  const { rows } = await pool.query<{ chain_id: number }>(
-    `SELECT chain_id FROM sync_state
-     WHERE chain_id = ANY($1::int[]) AND backfill_done IS TRUE`,
-    [[...chainIds]],
-  );
-  for (const row of rows) open.add(row.chain_id);
-  return open;
-}
-
 /**
  * Re-derive `sync_state.backfill_done` from persisted state. An open gate is
  * terminal — it records that a chain's backfill completed once, not that it is
