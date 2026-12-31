@@ -560,9 +560,9 @@ changing an applied migration's hash fails the gate. `pnpm coverage` runs
 (`.github/workflows/ci.yml`) provisions
 Postgres 16, sets `DATABASE_URL_TEST` to a TCP URL, runs `pnpm audit:deps`
 (production advisories vs `docs/security/accepted-advisories.json`), then
-`pnpm verify`, and uploads the coverage report; a `security` job runs gitleaks
-over the full history, and a `docker` job builds the image and renders the
-compose configuration. A lefthook
+`pnpm verify`, and uploads the coverage report; a `docker` job builds the image
+and renders the compose configuration. Repository-level secret detection uses
+GitHub Secret Scanning with Push Protection. A lefthook
 pre-commit hook runs `biome check --write` on staged `.ts`/`.js`/`.json` files
 (`pnpm hooks` installs it).
 
