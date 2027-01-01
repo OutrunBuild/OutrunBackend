@@ -79,15 +79,15 @@ function mainnetChainTemplate(): ClaimChainConfig[] {
 
 function baseEnv(): Record<string, string | undefined> {
   return {
-    CLAIM_ENVIRONMENT: 'testnet',
-    CLAIM_API_TOKEN: API_TOKEN,
-    CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
-    CLAIM_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
-    CLAIM_ETHEREUM_CREDIT: ETH_CREDIT,
-    CLAIM_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
-    CLAIM_BASE_CREDIT: BASE_CREDIT,
-    CLAIM_ETHEREUM_START_BLOCK: '100',
-    CLAIM_BASE_START_BLOCK: '200',
+    AIRDROP_ENVIRONMENT: 'testnet',
+    AIRDROP_API_TOKEN: API_TOKEN,
+    AIRDROP_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+    AIRDROP_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
+    AIRDROP_ETHEREUM_CREDIT: ETH_CREDIT,
+    AIRDROP_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
+    AIRDROP_BASE_CREDIT: BASE_CREDIT,
+    AIRDROP_ETHEREUM_START_BLOCK: '100',
+    AIRDROP_BASE_START_BLOCK: '200',
   };
 }
 
@@ -95,9 +95,9 @@ function jsonEnv(
   extra: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
   return {
-    CLAIM_ENVIRONMENT: 'testnet',
-    CLAIM_API_TOKEN: API_TOKEN,
-    CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+    AIRDROP_ENVIRONMENT: 'testnet',
+    AIRDROP_API_TOKEN: API_TOKEN,
+    AIRDROP_APP_DOMAIN: 'airdrop-testnet.outrun.local',
     ...extra,
   };
 }
@@ -303,27 +303,27 @@ describe('loadClaimConfig', () => {
 
     const overridden = loadClaimConfig({
       ...baseEnv(),
-      CLAIM_API_PORT: '5000',
-      CLAIM_CAMPAIGN_ID: '9',
-      CLAIM_SIGNING_ENABLED: 'true',
-      CLAIM_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
-      CLAIM_SIGNER_VOUCHER_ADDRESS: BASE_DISTRIBUTOR,
-      CLAIM_FINALITY_CONFIRMATIONS: '0',
-      CLAIM_LOG_BLOCK_RANGE: '500',
-      CLAIM_RATE_WINDOW_MS: '1000',
-      CLAIM_RATE_GLOBAL_MAX: '10',
-      CLAIM_RATE_ADDRESS_MAX: '2',
-      CLAIM_RATE_SOLANA_MAX: '3',
-      CLAIM_ETHEREUM_ENABLED: 'false',
-      CLAIM_ETHEREUM_RPC: 'http://override-eth',
-      CLAIM_BASE_RPC: 'http://override-base',
-      CLAIM_START_TIME: '10',
-      CLAIM_END_TIME: '20',
-      CLAIM_CAMPAIGN_CAP_WEI: '123',
-      CLAIM_SOLANA_POOL_CAP_WEI: '456',
-      CLAIM_SOLANA_MAX_CLAIM_WEI: '789',
-      CLAIM_EVM_KMS_KEY_ARN: 'arn:aws:kms:evm',
-      CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:aws:kms:voucher',
+      AIRDROP_API_PORT: '5000',
+      AIRDROP_CAMPAIGN_ID: '9',
+      AIRDROP_SIGNING_ENABLED: 'true',
+      AIRDROP_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
+      AIRDROP_SIGNER_VOUCHER_ADDRESS: BASE_DISTRIBUTOR,
+      AIRDROP_FINALITY_CONFIRMATIONS: '0',
+      AIRDROP_LOG_BLOCK_RANGE: '500',
+      AIRDROP_RATE_WINDOW_MS: '1000',
+      AIRDROP_RATE_GLOBAL_MAX: '10',
+      AIRDROP_RATE_ADDRESS_MAX: '2',
+      AIRDROP_RATE_SOLANA_MAX: '3',
+      AIRDROP_ETHEREUM_ENABLED: 'false',
+      AIRDROP_ETHEREUM_RPC: 'http://override-eth',
+      AIRDROP_BASE_RPC: 'http://override-base',
+      AIRDROP_START_TIME: '10',
+      AIRDROP_END_TIME: '20',
+      AIRDROP_CAMPAIGN_CAP_WEI: '123',
+      AIRDROP_SOLANA_POOL_CAP_WEI: '456',
+      AIRDROP_SOLANA_MAX_CLAIM_WEI: '789',
+      AIRDROP_EVM_KMS_KEY_ARN: 'arn:aws:kms:evm',
+      AIRDROP_VOUCHER_KMS_KEY_ARN: 'arn:aws:kms:voucher',
     });
     expect(overridden.apiPort).toBe(5000);
     expect(overridden.campaignId).toBe(9n);
@@ -334,7 +334,7 @@ describe('loadClaimConfig', () => {
     expect(overridden.voucherKmsKeyArn).toBe('arn:aws:kms:voucher');
     expect(overridden.finalityConfirmations).toBe(0);
     expect(overridden.logBlockRange).toBe(500n);
-    expect(() => loadClaimConfig({ ...baseEnv(), CLAIM_API_HOST: '0.0.0.0' })).toThrow(
+    expect(() => loadClaimConfig({ ...baseEnv(), AIRDROP_API_HOST: '0.0.0.0' })).toThrow(
       /must bind loopback/,
     );
     expect(overridden.rateLimit).toEqual({
@@ -357,114 +357,114 @@ describe('loadClaimConfig', () => {
 
   it('rejects static configuration errors', () => {
     const env = baseEnv();
-    expect(() => loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: 'mainnet' })).toThrow(
-      /CLAIM_ENVIRONMENT must be testnet/,
+    expect(() => loadClaimConfig({ ...env, AIRDROP_ENVIRONMENT: 'mainnet' })).toThrow(
+      /AIRDROP_ENVIRONMENT must be testnet/,
     );
-    expect(loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: '' }).environment).toBe('testnet');
-    expect(loadClaimConfig({ ...env, CLAIM_ENVIRONMENT: '   ' }).environment).toBe('testnet');
-    expect(() => loadClaimConfig({ ...env, CLAIM_API_TOKEN: 'short' })).toThrow(
+    expect(loadClaimConfig({ ...env, AIRDROP_ENVIRONMENT: '' }).environment).toBe('testnet');
+    expect(loadClaimConfig({ ...env, AIRDROP_ENVIRONMENT: '   ' }).environment).toBe('testnet');
+    expect(() => loadClaimConfig({ ...env, AIRDROP_API_TOKEN: 'short' })).toThrow(
       /at least 32 bytes/,
     );
-    expect(() => loadClaimConfig({ ...env, CLAIM_API_TOKEN: undefined })).toThrow(
-      /CLAIM_API_TOKEN is required/,
+    expect(() => loadClaimConfig({ ...env, AIRDROP_API_TOKEN: undefined })).toThrow(
+      /AIRDROP_API_TOKEN is required/,
     );
-    expect(() => loadClaimConfig({ ...env, CLAIM_APP_DOMAIN: '' })).toThrow(/required/);
+    expect(() => loadClaimConfig({ ...env, AIRDROP_APP_DOMAIN: '' })).toThrow(/required/);
     for (const port of ['abc', '0', '-1', '65536', '1.5', '']) {
-      expect(() => loadClaimConfig({ ...env, CLAIM_API_PORT: port }), `port=${port}`).toThrow(
+      expect(() => loadClaimConfig({ ...env, AIRDROP_API_PORT: port }), `port=${port}`).toThrow(
         /valid port/i,
       );
     }
     for (const campaignId of ['0', 'abc', '1'.repeat(79), '9'.repeat(78)]) {
-      expect(() => loadClaimConfig({ ...env, CLAIM_CAMPAIGN_ID: campaignId })).toThrow(
-        /CLAIM_CAMPAIGN_ID/,
+      expect(() => loadClaimConfig({ ...env, AIRDROP_CAMPAIGN_ID: campaignId })).toThrow(
+        /AIRDROP_CAMPAIGN_ID/,
       );
     }
     for (const poolId of ['0', 'abc', '1'.repeat(79), '9'.repeat(78)]) {
-      expect(() => loadClaimConfig({ ...env, CLAIM_POOL_ID: poolId })).toThrow(/CLAIM_POOL_ID/);
+      expect(() => loadClaimConfig({ ...env, AIRDROP_POOL_ID: poolId })).toThrow(/AIRDROP_POOL_ID/);
     }
-    for (const key of ['CLAIM_CAMPAIGN_CAP_WEI', 'CLAIM_ETHEREUM_START_BLOCK']) {
+    for (const key of ['AIRDROP_CAMPAIGN_CAP_WEI', 'AIRDROP_ETHEREUM_START_BLOCK']) {
       expect(() => loadClaimConfig({ ...env, [key]: '9'.repeat(78) })).toThrow(
         /uint256 decimal string/,
       );
     }
-    expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_PROVIDER: 'nope' })).toThrow(
-      /CLAIM_SIGNER_PROVIDER/,
+    expect(() => loadClaimConfig({ ...env, AIRDROP_SIGNER_PROVIDER: 'nope' })).toThrow(
+      /AIRDROP_SIGNER_PROVIDER/,
     );
     expect(() =>
-      loadClaimConfig({ ...env, NODE_ENV: 'production', CLAIM_SIGNER_PROVIDER: 'local' }),
+      loadClaimConfig({ ...env, NODE_ENV: 'production', AIRDROP_SIGNER_PROVIDER: 'local' }),
     ).toThrow(/signer-service/);
     expect(() =>
       loadClaimConfig({
         ...env,
         NODE_ENV: 'production',
-        CLAIM_SIGNER_PROVIDER: 'aws-kms',
-        CLAIM_EVM_KMS_KEY_ARN: 'arn:evm',
-        CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
+        AIRDROP_SIGNER_PROVIDER: 'aws-kms',
+        AIRDROP_EVM_KMS_KEY_ARN: 'arn:evm',
+        AIRDROP_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
       }),
     ).toThrow(/signer-service/);
-    expect(() => loadClaimConfig({ ...env, CLAIM_RATE_GLOBAL_MAX: '1x' })).toThrow(
-      /CLAIM_RATE_GLOBAL_MAX/,
+    expect(() => loadClaimConfig({ ...env, AIRDROP_RATE_GLOBAL_MAX: '1x' })).toThrow(
+      /AIRDROP_RATE_GLOBAL_MAX/,
     );
-    expect(loadClaimConfig({ ...env, CLAIM_RATE_GLOBAL_MAX: '' }).rateLimit.globalMax).toBe(600);
+    expect(loadClaimConfig({ ...env, AIRDROP_RATE_GLOBAL_MAX: '' }).rateLimit.globalMax).toBe(600);
     for (const key of [
-      'CLAIM_RATE_WINDOW_MS',
-      'CLAIM_RATE_GLOBAL_MAX',
-      'CLAIM_RATE_ADDRESS_MAX',
-      'CLAIM_RATE_SOLANA_MAX',
+      'AIRDROP_RATE_WINDOW_MS',
+      'AIRDROP_RATE_GLOBAL_MAX',
+      'AIRDROP_RATE_ADDRESS_MAX',
+      'AIRDROP_RATE_SOLANA_MAX',
     ]) {
       expect(() => loadClaimConfig({ ...env, [key]: 'abc' })).toThrow(new RegExp(key));
       expect(() => loadClaimConfig({ ...env, [key]: '0' })).toThrow(new RegExp(key));
       expect(() => loadClaimConfig({ ...env, [key]: '-1' })).toThrow(new RegExp(key));
     }
-    expect(() => loadClaimConfig({ ...env, CLAIM_LOG_BLOCK_RANGE: '0' })).toThrow(
-      /CLAIM_LOG_BLOCK_RANGE/,
+    expect(() => loadClaimConfig({ ...env, AIRDROP_LOG_BLOCK_RANGE: '0' })).toThrow(
+      /AIRDROP_LOG_BLOCK_RANGE/,
     );
     for (const confirmations of ['abc', '-1', '1.5', '0x10']) {
       expect(() =>
-        loadClaimConfig({ ...env, CLAIM_FINALITY_CONFIRMATIONS: confirmations }),
-      ).toThrow(/CLAIM_FINALITY_CONFIRMATIONS/);
+        loadClaimConfig({ ...env, AIRDROP_FINALITY_CONFIRMATIONS: confirmations }),
+      ).toThrow(/AIRDROP_FINALITY_CONFIRMATIONS/);
     }
     expect(
-      loadClaimConfig({ ...env, CLAIM_FINALITY_CONFIRMATIONS: '' }).finalityConfirmations,
+      loadClaimConfig({ ...env, AIRDROP_FINALITY_CONFIRMATIONS: '' }).finalityConfirmations,
     ).toBe(12);
     expect(
-      loadClaimConfig({ ...env, CLAIM_FINALITY_CONFIRMATIONS: '   ' }).finalityConfirmations,
+      loadClaimConfig({ ...env, AIRDROP_FINALITY_CONFIRMATIONS: '   ' }).finalityConfirmations,
     ).toBe(12);
-    expect(() => loadClaimConfig({ ...env, CLAIM_ETHEREUM_ENABLED: 'yes' })).toThrow(
-      /CLAIM_ETHEREUM_ENABLED must be true or false/,
+    expect(() => loadClaimConfig({ ...env, AIRDROP_ETHEREUM_ENABLED: 'yes' })).toThrow(
+      /AIRDROP_ETHEREUM_ENABLED must be true or false/,
     );
     expect(() =>
       loadClaimConfig({
         ...env,
-        CLAIM_ETHEREUM_ENABLED: 'false',
-        CLAIM_BASE_ENABLED: 'false',
+        AIRDROP_ETHEREUM_ENABLED: 'false',
+        AIRDROP_BASE_ENABLED: 'false',
       }),
     ).toThrow(/at least one enabled claim chain/);
-    expect(() => loadClaimConfig({ ...env, CLAIM_ETHEREUM_START_BLOCK: undefined })).toThrow(
+    expect(() => loadClaimConfig({ ...env, AIRDROP_ETHEREUM_START_BLOCK: undefined })).toThrow(
       /tracked chain 11155111 requires startBlock/,
     );
-    expect(() => loadClaimConfig({ ...env, CLAIM_BASE_START_BLOCK: '0x10' })).toThrow(
+    expect(() => loadClaimConfig({ ...env, AIRDROP_BASE_START_BLOCK: '0x10' })).toThrow(
       /uint256 decimal string/,
     );
-    expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_EVM_ADDRESS: 'not-address' })).toThrow(
+    expect(() => loadClaimConfig({ ...env, AIRDROP_SIGNER_EVM_ADDRESS: 'not-address' })).toThrow(
       /not an address/,
     );
     expect(() =>
       loadClaimConfig({
         ...env,
-        CLAIM_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
-        CLAIM_SIGNER_VOUCHER_ADDRESS: ETH_DISTRIBUTOR.toUpperCase().replace('0X', '0x'),
+        AIRDROP_SIGNER_EVM_ADDRESS: ETH_DISTRIBUTOR,
+        AIRDROP_SIGNER_VOUCHER_ADDRESS: ETH_DISTRIBUTOR.toUpperCase().replace('0X', '0x'),
       }),
     ).toThrow(/must be distinct/);
-    expect(() => loadClaimConfig({ ...env, CLAIM_SIGNER_PROVIDER: 'aws-kms' })).toThrow(
+    expect(() => loadClaimConfig({ ...env, AIRDROP_SIGNER_PROVIDER: 'aws-kms' })).toThrow(
       /KMS_KEY_ARN/,
     );
     expect(() =>
       loadClaimConfig({
         ...env,
-        CLAIM_SIGNER_PROVIDER: 'aws-kms',
-        CLAIM_EVM_KMS_KEY_ARN: 'arn:same',
-        CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:same',
+        AIRDROP_SIGNER_PROVIDER: 'aws-kms',
+        AIRDROP_EVM_KMS_KEY_ARN: 'arn:same',
+        AIRDROP_VOUCHER_KMS_KEY_ARN: 'arn:same',
       }),
     ).toThrow(/must be distinct/);
   });
@@ -472,7 +472,7 @@ describe('loadClaimConfig', () => {
   it('loads JSON chain configs and rejects conflicting dedicated env keys', () => {
     const config = loadClaimConfig(
       jsonEnv({
-        CLAIM_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
+        AIRDROP_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
       }),
     );
     expect(config.chains.map((chain) => chain.chainId)).toEqual([11155111, 84532]);
@@ -480,7 +480,7 @@ describe('loadClaimConfig', () => {
 
     const disabledVoucher = loadClaimConfig(
       jsonEnv({
-        CLAIM_CHAINS_JSON: JSON.stringify({
+        AIRDROP_CHAINS_JSON: JSON.stringify({
           chains: [
             { ...ethChainJson, enabled: false, tracked: true },
             { ...baseChainJson, enabled: true, tracked: true },
@@ -493,7 +493,7 @@ describe('loadClaimConfig', () => {
 
     const untrackedNoStartBlock = loadClaimConfig(
       jsonEnv({
-        CLAIM_CHAINS_JSON: JSON.stringify({
+        AIRDROP_CHAINS_JSON: JSON.stringify({
           chains: [
             { ...ethChainJson, enabled: false, tracked: false, startBlock: undefined },
             baseChainJson,
@@ -507,35 +507,35 @@ describe('loadClaimConfig', () => {
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: '{not json',
+          AIRDROP_CHAINS_JSON: '{not json',
         }),
       ),
     ).toThrow(/not valid JSON/);
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({ chains: [baseEnv()] }),
+          AIRDROP_CHAINS_JSON: JSON.stringify({ chains: [baseEnv()] }),
         }),
       ),
     ).toThrow(/failed validation/);
     expect(() =>
       loadClaimConfig({
         ...baseEnv(),
-        CLAIM_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
+        AIRDROP_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
       }),
     ).toThrow(/conflicts with dedicated chain env/);
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
-          CLAIM_START_TIME: '5',
+          AIRDROP_CHAINS_JSON: JSON.stringify({ chains: [ethChainJson, baseChainJson] }),
+          AIRDROP_START_TIME: '5',
         }),
       ),
-    ).toThrow(/CLAIM_START_TIME/);
+    ).toThrow(/AIRDROP_START_TIME/);
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({
+          AIRDROP_CHAINS_JSON: JSON.stringify({
             chains: [
               {
                 ...ethChainJson,
@@ -550,17 +550,17 @@ describe('loadClaimConfig', () => {
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({
+          AIRDROP_CHAINS_JSON: JSON.stringify({
             chains: [ethChainJson, baseChainJson],
           }),
-          CLAIM_POOL_ID: '2',
+          AIRDROP_POOL_ID: '2',
         }),
       ),
-    ).toThrow(/CLAIM_POOL_ID must equal/);
+    ).toThrow(/AIRDROP_POOL_ID must equal/);
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({
+          AIRDROP_CHAINS_JSON: JSON.stringify({
             chains: [
               ethChainJson,
               {
@@ -580,7 +580,7 @@ describe('loadClaimConfig', () => {
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({
+          AIRDROP_CHAINS_JSON: JSON.stringify({
             chains: [
               { ...ethChainJson, enabled: false },
               { ...baseChainJson, enabled: false },
@@ -592,7 +592,7 @@ describe('loadClaimConfig', () => {
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({
+          AIRDROP_CHAINS_JSON: JSON.stringify({
             chains: [ethChainJson, { ...baseChainJson, startBlock: undefined }],
           }),
         }),
@@ -603,12 +603,14 @@ describe('loadClaimConfig', () => {
     try {
       const path = join(dir, 'chains.json');
       writeFileSync(path, JSON.stringify({ chains: [ethChainJson, baseChainJson] }));
-      const fromFile = loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: path }));
+      const fromFile = loadClaimConfig(jsonEnv({ AIRDROP_CHAINS_JSON: path }));
       expect(fromFile.chains).toHaveLength(2);
       // An unreadable path (a directory here) is a configuration error, not a
       // raw fs exception escaping the loader.
-      expect(() => loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: dir }))).toThrow(ClaimConfigError);
-      expect(() => loadClaimConfig(jsonEnv({ CLAIM_CHAINS_JSON: dir }))).toThrow(
+      expect(() => loadClaimConfig(jsonEnv({ AIRDROP_CHAINS_JSON: dir }))).toThrow(
+        ClaimConfigError,
+      );
+      expect(() => loadClaimConfig(jsonEnv({ AIRDROP_CHAINS_JSON: dir }))).toThrow(
         /not valid JSON or a readable file path/,
       );
     } finally {
@@ -617,39 +619,39 @@ describe('loadClaimConfig', () => {
   });
 
   it('rejects unsupported channel/chain fields and accepts 32-byte tokens', () => {
-    expect(loadClaimConfig({ ...baseEnv(), CLAIM_API_TOKEN: 'a'.repeat(32) }).apiToken).toBe(
+    expect(loadClaimConfig({ ...baseEnv(), AIRDROP_API_TOKEN: 'a'.repeat(32) }).apiToken).toBe(
       'a'.repeat(32),
     );
-    expect(() => loadClaimConfig({ ...baseEnv(), CLAIM_ENVIRONMENT: 'staging' })).toThrow(
-      /CLAIM_ENVIRONMENT/,
+    expect(() => loadClaimConfig({ ...baseEnv(), AIRDROP_ENVIRONMENT: 'staging' })).toThrow(
+      /AIRDROP_ENVIRONMENT/,
     );
     expect(() =>
       loadClaimConfig({
         ...baseEnv(),
-        CLAIM_ETHEREUM_DISTRIBUTOR: '0x1234',
+        AIRDROP_ETHEREUM_DISTRIBUTOR: '0x1234',
       }),
     ).toThrow(/not an address/);
     expect(() =>
       loadClaimConfig({
         ...baseEnv(),
-        CLAIM_ETHEREUM_START_BLOCK: 'abc',
+        AIRDROP_ETHEREUM_START_BLOCK: 'abc',
       }),
     ).toThrow(/uint256 decimal string/);
     const parsed = loadClaimConfig({
       ...baseEnv(),
-      CLAIM_ETHEREUM_ENABLED: 'false',
+      AIRDROP_ETHEREUM_ENABLED: 'false',
     });
     expect(parsed.chains[0]?.enabled).toBe(false);
     expect(parsed.chains[1]?.enabled).toBe(true);
     const emptyRpc = loadClaimConfig({
       ...baseEnv(),
-      CLAIM_ETHEREUM_RPC: '   ',
+      AIRDROP_ETHEREUM_RPC: '   ',
     });
     expect(emptyRpc.chains[0]?.rpcUrl).toContain('ethereum-sepolia');
     expect(() =>
       loadClaimConfig(
         jsonEnv({
-          CLAIM_CHAINS_JSON: JSON.stringify({
+          AIRDROP_CHAINS_JSON: JSON.stringify({
             chains: [
               {
                 ...ethChainJson,
@@ -670,10 +672,10 @@ describe('loadClaimConfig', () => {
   it('loads the remote signer-service provider and validates its connection settings', () => {
     const base = {
       ...baseEnv(),
-      CLAIM_SIGNER_PROVIDER: 'signer-service',
-      CLAIM_SIGNER_SERVICE_URL: 'http://127.0.0.1:4180/',
-      CLAIM_SIGNER_SERVICE_TOKEN: 's'.repeat(40),
-      CLAIM_SIGNER_SERVICE_TIMEOUT_MS: '2500',
+      AIRDROP_SIGNER_PROVIDER: 'signer-service',
+      AIRDROP_SIGNER_SERVICE_URL: 'http://127.0.0.1:4180/',
+      AIRDROP_SIGNER_SERVICE_TOKEN: 's'.repeat(40),
+      AIRDROP_SIGNER_SERVICE_TIMEOUT_MS: '2500',
     };
     const config = loadClaimConfig(base);
     expect(config.signerProvider).toBe('signer-service');
@@ -681,24 +683,29 @@ describe('loadClaimConfig', () => {
     expect(config.signerServiceToken).toBe('s'.repeat(40));
     expect(config.signerServiceTimeoutMs).toBe(2500);
     expect(() =>
-      loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: 'http://signer.internal:4180' }),
+      loadClaimConfig({ ...base, AIRDROP_SIGNER_SERVICE_URL: 'http://signer.internal:4180' }),
     ).toThrow(/https unless it targets loopback/);
 
-    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: undefined })).toThrow(
-      /CLAIM_SIGNER_SERVICE_URL/,
+    expect(() => loadClaimConfig({ ...base, AIRDROP_SIGNER_SERVICE_URL: undefined })).toThrow(
+      /AIRDROP_SIGNER_SERVICE_URL/,
     );
-    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_URL: 'ftp://signer' })).toThrow(
+    expect(() => loadClaimConfig({ ...base, AIRDROP_SIGNER_SERVICE_URL: 'ftp://signer' })).toThrow(
       /http or https/,
     );
-    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_TOKEN: 'short' })).toThrow(
-      /CLAIM_SIGNER_SERVICE_TOKEN/,
+    expect(() => loadClaimConfig({ ...base, AIRDROP_SIGNER_SERVICE_TOKEN: 'short' })).toThrow(
+      /AIRDROP_SIGNER_SERVICE_TOKEN/,
     );
-    expect(() => loadClaimConfig({ ...base, CLAIM_SIGNER_SERVICE_TIMEOUT_MS: '0' })).toThrow(
-      /CLAIM_SIGNER_SERVICE_TIMEOUT_MS/,
+    expect(() => loadClaimConfig({ ...base, AIRDROP_SIGNER_SERVICE_TIMEOUT_MS: '0' })).toThrow(
+      /AIRDROP_SIGNER_SERVICE_TIMEOUT_MS/,
     );
   });
 
   it('loads signer-service listener settings with safe defaults', () => {
+    expect(
+      loadSignerServiceConfig({
+        AIRDROP_SIGNER_SERVICE_TOKEN: 'a'.repeat(40),
+      }),
+    ).toMatchObject({ token: 'a'.repeat(40) });
     expect(
       loadSignerServiceConfig({
         SIGNER_SERVICE_TOKEN: 's'.repeat(40),
@@ -725,50 +732,50 @@ describe('loadClaimConfig', () => {
     ).toThrow(/loopback or configure mTLS/);
   });
 
-  it('loads signer policy without Claim API credentials and enforces service role boundaries', () => {
+  it('loads signer policy without Airdrop API credentials and enforces service role boundaries', () => {
     const env = baseEnv();
     const policy = loadSignerServicePolicyConfig({
       ...env,
-      CLAIM_API_TOKEN: undefined,
-      CLAIM_API_PORT: undefined,
-      CLAIM_SIGNER_SERVICE_URL: undefined,
-      CLAIM_SIGNER_SERVICE_TOKEN: undefined,
-      CLAIM_SIGNER_PROVIDER: 'local',
+      AIRDROP_API_TOKEN: undefined,
+      AIRDROP_API_PORT: undefined,
+      AIRDROP_SIGNER_SERVICE_URL: undefined,
+      AIRDROP_SIGNER_SERVICE_TOKEN: undefined,
+      AIRDROP_SIGNER_PROVIDER: 'local',
     });
     expect(policy.signerProvider).toBe('local');
-    expect(policy.appDomain).toBe(env.CLAIM_APP_DOMAIN);
+    expect(policy.appDomain).toBe(env.AIRDROP_APP_DOMAIN);
 
     expect(() =>
       loadSignerServicePolicyConfig({
         ...env,
-        CLAIM_SIGNER_PROVIDER: 'signer-service',
+        AIRDROP_SIGNER_PROVIDER: 'signer-service',
       }),
-    ).toThrow(/cannot use CLAIM_SIGNER_PROVIDER=signer-service/);
+    ).toThrow(/cannot use AIRDROP_SIGNER_PROVIDER=signer-service/);
     expect(() =>
       loadSignerServicePolicyConfig({
         ...env,
         NODE_ENV: 'production',
-        CLAIM_SIGNER_PROVIDER: 'local',
+        AIRDROP_SIGNER_PROVIDER: 'local',
       }),
-    ).toThrow(/production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms/);
+    ).toThrow(/production Signer Service requires AIRDROP_SIGNER_PROVIDER=aws-kms/);
     expect(() =>
       loadSignerServicePolicyConfig({
         ...env,
         NODE_ENV: 'production',
-        CLAIM_SIGNER_PROVIDER: 'aws-kms',
-        CLAIM_EVM_KMS_KEY_ARN: 'arn:evm',
-        CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
-        CLAIM_ETHEREUM_RPC: 'http://ethereum.internal',
+        AIRDROP_SIGNER_PROVIDER: 'aws-kms',
+        AIRDROP_EVM_KMS_KEY_ARN: 'arn:evm',
+        AIRDROP_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
+        AIRDROP_ETHEREUM_RPC: 'http://ethereum.internal',
       }),
     ).toThrow(/production chain 11155111 rpcUrl must use https/);
 
     const production = loadSignerServicePolicyConfig({
       ...env,
       NODE_ENV: 'production',
-      CLAIM_API_TOKEN: undefined,
-      CLAIM_SIGNER_PROVIDER: 'aws-kms',
-      CLAIM_EVM_KMS_KEY_ARN: 'arn:evm',
-      CLAIM_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
+      AIRDROP_API_TOKEN: undefined,
+      AIRDROP_SIGNER_PROVIDER: 'aws-kms',
+      AIRDROP_EVM_KMS_KEY_ARN: 'arn:evm',
+      AIRDROP_VOUCHER_KMS_KEY_ARN: 'arn:voucher',
     });
     expect(production.signerProvider).toBe('aws-kms');
   });

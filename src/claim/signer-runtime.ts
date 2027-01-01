@@ -42,7 +42,7 @@ export async function createSdkKmsClient(
     sdk = await loader();
   } catch {
     throw new ClaimConfigError(
-      'CLAIM_SIGNER_PROVIDER=aws-kms requires @aws-sdk/client-kms in the runtime image',
+      'AIRDROP_SIGNER_PROVIDER=aws-kms requires @aws-sdk/client-kms in the runtime image',
     );
   }
   const KMSClient = sdk.KMSClient as new () => { send(command: unknown): Promise<unknown> };
@@ -86,7 +86,7 @@ export async function buildSigner(
     if (config.signerProvider === 'signer-service') {
       if (config.signerServiceUrl === undefined || config.signerServiceToken === undefined) {
         throw new ClaimConfigError(
-          'signer-service provider requires CLAIM_SIGNER_SERVICE_URL and CLAIM_SIGNER_SERVICE_TOKEN',
+          'signer-service provider requires AIRDROP_SIGNER_SERVICE_URL and AIRDROP_SIGNER_SERVICE_TOKEN',
         );
       }
       return createRemoteClaimSigner({
@@ -98,7 +98,7 @@ export async function buildSigner(
       });
     }
     if (config.signerProvider === 'local') {
-      const envName = `CLAIM_SIGNER_${prefix}_PRIVATE_KEY`;
+      const envName = `AIRDROP_SIGNER_${prefix}_PRIVATE_KEY`;
       const privateKey = parsePrivateKey(env, envName);
       return await createSignerFromConfig({
         provider: 'local',
@@ -111,7 +111,7 @@ export async function buildSigner(
     const keyArn = kind === 'evm' ? config.evmKmsKeyArn : config.voucherKmsKeyArn;
     if (keyArn === undefined) {
       throw new ClaimConfigError(
-        `CLAIM_${prefix}_KMS_KEY_ARN is required for the aws-kms signer provider`,
+        `AIRDROP_${prefix}_KMS_KEY_ARN is required for the aws-kms signer provider`,
       );
     }
     const kmsClient = await createSdkKmsClient(keyArn, kmsLoader);

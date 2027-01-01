@@ -146,7 +146,7 @@ function generateMtlsMaterial(): {
     ext,
   ]);
   for (const [k, csr, cert, cn] of [
-    [clientKey, clientCsr, clientCert, 'claim-api'],
+    [clientKey, clientCsr, clientCert, 'airdrop-api'],
     [otherKey, otherCsr, otherCert, 'other-service'],
   ] as const) {
     execFileSync('openssl', [
@@ -527,7 +527,7 @@ describe.skipIf(!databaseUrl)('claim security hardening', () => {
           cert: material.serverCert,
           key: material.serverKey,
           ca: material.ca,
-          allowedClientCns: ['claim-api'],
+          allowedClientCns: ['airdrop-api'],
         },
       },
       claimConfig: baseConfig,
@@ -635,7 +635,7 @@ describe.skipIf(!databaseUrl)('claim security hardening', () => {
               entry.requestId === traceId &&
               entry.action === 'sign_merkle' &&
               entry.actor === FIXTURE_EVM_0 &&
-              entry.clientCn === 'claim-api',
+              entry.clientCn === 'airdrop-api',
           ),
         ).toBe(true);
       } finally {
@@ -672,64 +672,64 @@ describe.skipIf(!databaseUrl)('claim security hardening', () => {
           SIGNER_SERVICE_TLS_CERT_PATH: material.paths.serverCert,
           SIGNER_SERVICE_TLS_KEY_PATH: material.paths.serverKey,
           SIGNER_SERVICE_TLS_CA_PATH: material.paths.ca,
-          SIGNER_SERVICE_TLS_ALLOWED_CLIENT_CNS: 'claim-api',
+          SIGNER_SERVICE_TLS_ALLOWED_CLIENT_CNS: 'airdrop-api',
         }).tls?.allowedClientCns,
-      ).toEqual(['claim-api']);
+      ).toEqual(['airdrop-api']);
       expect(() =>
         loadClaimConfig({
           NODE_ENV: 'production',
-          CLAIM_API_TOKEN: API_TOKEN,
-          CLAIM_APP_DOMAIN: 'airdrop.outrun.local',
-          CLAIM_SIGNER_PROVIDER: 'signer-service',
-          CLAIM_SIGNER_SERVICE_URL: 'https://signer.internal:4180',
-          CLAIM_SIGNER_SERVICE_TOKEN: API_TOKEN,
-          CLAIM_ETHEREUM_START_BLOCK: '1',
-          CLAIM_BASE_START_BLOCK: '1',
+          AIRDROP_API_TOKEN: API_TOKEN,
+          AIRDROP_APP_DOMAIN: 'airdrop.outrun.local',
+          AIRDROP_SIGNER_PROVIDER: 'signer-service',
+          AIRDROP_SIGNER_SERVICE_URL: 'https://signer.internal:4180',
+          AIRDROP_SIGNER_SERVICE_TOKEN: API_TOKEN,
+          AIRDROP_ETHEREUM_START_BLOCK: '1',
+          AIRDROP_BASE_START_BLOCK: '1',
         }),
       ).toThrow(/mTLS/);
       expect(() =>
         loadClaimConfig({
           NODE_ENV: 'production',
-          CLAIM_API_TOKEN: API_TOKEN,
-          CLAIM_APP_DOMAIN: 'airdrop.outrun.local',
-          CLAIM_SIGNER_PROVIDER: 'signer-service',
-          CLAIM_SIGNER_SERVICE_URL: 'http://127.0.0.1:4180',
-          CLAIM_SIGNER_SERVICE_TOKEN: API_TOKEN,
-          CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR: 'true',
-          CLAIM_ETHEREUM_START_BLOCK: '1',
-          CLAIM_BASE_START_BLOCK: '1',
+          AIRDROP_API_TOKEN: API_TOKEN,
+          AIRDROP_APP_DOMAIN: 'airdrop.outrun.local',
+          AIRDROP_SIGNER_PROVIDER: 'signer-service',
+          AIRDROP_SIGNER_SERVICE_URL: 'http://127.0.0.1:4180',
+          AIRDROP_SIGNER_SERVICE_TOKEN: API_TOKEN,
+          AIRDROP_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR: 'true',
+          AIRDROP_ETHEREUM_START_BLOCK: '1',
+          AIRDROP_BASE_START_BLOCK: '1',
         }),
       ).toThrow(/forbidden in production/);
       const productionBase = {
         NODE_ENV: 'production',
-        CLAIM_API_TOKEN: API_TOKEN,
-        CLAIM_APP_DOMAIN: 'airdrop.outrun.local',
-        CLAIM_SIGNER_PROVIDER: 'signer-service',
-        CLAIM_SIGNER_SERVICE_URL: 'https://signer.internal:4180',
-        CLAIM_SIGNER_SERVICE_TOKEN: API_TOKEN,
-        CLAIM_SIGNER_SERVICE_TLS_CERT_PATH: material.paths.clientCert,
-        CLAIM_SIGNER_SERVICE_TLS_KEY_PATH: material.paths.clientKey,
-        CLAIM_SIGNER_SERVICE_TLS_CA_PATH: material.paths.ca,
-        CLAIM_ETHEREUM_START_BLOCK: '1',
-        CLAIM_BASE_START_BLOCK: '1',
+        AIRDROP_API_TOKEN: API_TOKEN,
+        AIRDROP_APP_DOMAIN: 'airdrop.outrun.local',
+        AIRDROP_SIGNER_PROVIDER: 'signer-service',
+        AIRDROP_SIGNER_SERVICE_URL: 'https://signer.internal:4180',
+        AIRDROP_SIGNER_SERVICE_TOKEN: API_TOKEN,
+        AIRDROP_SIGNER_SERVICE_TLS_CERT_PATH: material.paths.clientCert,
+        AIRDROP_SIGNER_SERVICE_TLS_KEY_PATH: material.paths.clientKey,
+        AIRDROP_SIGNER_SERVICE_TLS_CA_PATH: material.paths.ca,
+        AIRDROP_ETHEREUM_START_BLOCK: '1',
+        AIRDROP_BASE_START_BLOCK: '1',
       };
       expect(() =>
         loadClaimConfig({
           ...productionBase,
-          CLAIM_RATE_LIMIT_REDIS_REST_URL: 'http://redis.internal',
-          CLAIM_RATE_LIMIT_REDIS_REST_TOKEN: 'r'.repeat(40),
+          AIRDROP_RATE_LIMIT_REDIS_REST_URL: 'http://redis.internal',
+          AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN: 'r'.repeat(40),
         }),
       ).toThrow(/must use https/);
       expect(() =>
         loadClaimConfig({
           ...productionBase,
-          CLAIM_ETHEREUM_RPC: 'http://rpc.internal',
+          AIRDROP_ETHEREUM_RPC: 'http://rpc.internal',
         }),
       ).toThrow(/rpcUrl must use https/);
       expect(() =>
         loadClaimConfig({
           ...productionBase,
-          CLAIM_API_HOST: '0.0.0.0',
+          AIRDROP_API_HOST: '0.0.0.0',
         }),
       ).toThrow(/must bind loopback/);
     } finally {

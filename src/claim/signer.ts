@@ -546,7 +546,7 @@ interface SignerProviderConfig {
 export async function createSignerFromConfig(config: SignerProviderConfig): Promise<ClaimSigner> {
   if (config.provider === 'local') {
     if (config.localPrivateKey === undefined) {
-      const envName = config.localPrivateKeyEnvName ?? 'CLAIM_SIGNER_PRIVATE_KEY';
+      const envName = config.localPrivateKeyEnvName ?? 'AIRDROP_SIGNER_PRIVATE_KEY';
       throw new Error(`${envName} is required for the local signer`);
     }
     return createLocalSigner({
@@ -556,7 +556,7 @@ export async function createSignerFromConfig(config: SignerProviderConfig): Prom
     });
   }
   if (config.kmsKeyArn === undefined || config.kmsKeyArn.length === 0) {
-    throw new Error('CLAIM_EVM_KMS_KEY_ARN/CLAIM_VOUCHER_KMS_KEY_ARN is required for aws-kms');
+    throw new Error('AIRDROP_EVM_KMS_KEY_ARN/AIRDROP_VOUCHER_KMS_KEY_ARN is required for aws-kms');
   }
   if (config.kmsClient === undefined) {
     throw new Error('aws-kms provider requires an injected KMS client');

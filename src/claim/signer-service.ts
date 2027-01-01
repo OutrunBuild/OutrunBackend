@@ -128,10 +128,10 @@ function loadOptionalSignerTlsServerConfig(
 export function loadSignerServiceConfig(
   env: Record<string, string | undefined>,
 ): SignerServiceConfig {
-  const token = env.SIGNER_SERVICE_TOKEN?.trim() || env.CLAIM_SIGNER_SERVICE_TOKEN?.trim();
+  const token = env.SIGNER_SERVICE_TOKEN?.trim() || env.AIRDROP_SIGNER_SERVICE_TOKEN?.trim();
   if (token === undefined || Buffer.byteLength(token, 'utf8') < 32) {
     throw new ClaimConfigError(
-      'SIGNER_SERVICE_TOKEN or CLAIM_SIGNER_SERVICE_TOKEN must be at least 32 bytes',
+      'SIGNER_SERVICE_TOKEN or AIRDROP_SIGNER_SERVICE_TOKEN must be at least 32 bytes',
     );
   }
   const port = parsePositiveIntEnv(env, 'SIGNER_SERVICE_PORT', DEFAULT_SIGNER_SERVICE_PORT);

@@ -72,11 +72,19 @@ function parseNonNegativeIntegerEnv(
 }
 
 export function parseStartupCacheMs(env: Record<string, string | undefined>): number {
-  return parseNonNegativeIntegerEnv(env.CLAIM_STARTUP_CACHE_MS, 'CLAIM_STARTUP_CACHE_MS', 30_000);
+  return parseNonNegativeIntegerEnv(
+    env.AIRDROP_STARTUP_CACHE_MS,
+    'AIRDROP_STARTUP_CACHE_MS',
+    30_000,
+  );
 }
 
 export function parseShutdownGraceMs(env: Record<string, string | undefined>): number {
-  return parseNonNegativeIntegerEnv(env.CLAIM_SHUTDOWN_GRACE_MS, 'CLAIM_SHUTDOWN_GRACE_MS', 20_000);
+  return parseNonNegativeIntegerEnv(
+    env.AIRDROP_SHUTDOWN_GRACE_MS,
+    'AIRDROP_SHUTDOWN_GRACE_MS',
+    20_000,
+  );
 }
 
 export async function buildClaimRuntime(
@@ -145,13 +153,13 @@ interface ClaimShutdownDeps {
 
 const shutdownPromises = new WeakMap<object, Promise<void>>();
 
-export function shutdownClaimApi(deps: ClaimShutdownDeps): Promise<void> {
+export function shutdownAirdropApi(deps: ClaimShutdownDeps): Promise<void> {
   const existing = shutdownPromises.get(deps.server);
   if (existing !== undefined) return existing;
   const shutdown = (async () => {
-    deps.log?.info({}, 'claim api shutting down');
+    deps.log?.info({}, 'airdrop api shutting down');
     const closePromise = deps.server.close().catch((error: unknown) => {
-      deps.log?.warn({ error: errorMessageOf(error) }, 'claim server close failed');
+      deps.log?.warn({ error: errorMessageOf(error) }, 'airdrop server close failed');
     });
     const outcome = await new Promise<'drained' | 'timeout'>((resolve) => {
       let settled = false;
@@ -169,7 +177,10 @@ export function shutdownClaimApi(deps: ClaimShutdownDeps): Promise<void> {
       });
     });
     if (outcome === 'timeout') {
-      deps.log?.warn({ graceMs: deps.graceMs }, 'claim api shutdown grace expired; forcing close');
+      deps.log?.warn(
+        { graceMs: deps.graceMs },
+        'airdrop api shutdown grace expired; forcing close',
+      );
       deps.server.forceClose();
     }
     await deps.pool.end().catch((error: unknown) => {
@@ -203,24 +214,24 @@ async function runServe(
   });
   await ensureVoucherIdsBackfilled(service.pool);
   await server.start();
-  logger.info({ address: server.address() }, 'claim api listening');
+  logger.info({ address: server.address() }, 'airdrop api listening');
   void service.validateStartup().then(
     (issues) => {
       if (issues.length > 0) {
-        logger.warn({ issues }, 'claim api startup validation issues; signing is fail-closed');
+        logger.warn({ issues }, 'airdrop api startup validation issues; signing is fail-closed');
       }
     },
     (error: unknown) => {
       logger.warn(
         { error: errorMessageOf(error) },
-        'claim api startup validation failed; signing is fail-closed',
+        'airdrop api startup validation failed; signing is fail-closed',
       );
     },
   );
   let shuttingDown: Promise<void> | null = null;
   const shutdown = (): Promise<void> => {
     if (shuttingDown === null) {
-      shuttingDown = shutdownClaimApi({
+      shuttingDown = shutdownAirdropApi({
         server,
         pool: service.pool,
         graceMs,
@@ -233,7 +244,7 @@ async function runServe(
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
-  logger.info({ port: server.address()?.port ?? null }, 'claim api ready');
+  logger.info({ port: server.address()?.port ?? null }, 'airdrop api ready');
 }
 
 function readFlag(args: string[], name: string): string | null {
@@ -308,18 +319,18 @@ export async function runCli(
     const envName = readFlag(args, '--environment') ?? environment;
     if (envName !== 'testnet') throw new ClaimConfigError('seed-fixture is testnet only');
     const allowRemote =
-      args.includes('--allow-remote') || env.CLAIM_FIXTURE_ALLOW_REMOTE?.trim() === '1';
+      args.includes('--allow-remote') || env.AIRDROP_FIXTURE_ALLOW_REMOTE?.trim() === '1';
     const databaseUrl = requireEnv(env, 'DATABASE_URL');
     assertLocalDatabaseTarget(databaseUrl, allowRemote);
     const snapshot = loadValidatedSnapshot(dir, 'fixture');
-    const expectedSha = env.CLAIM_FIXTURE_MANIFEST_SHA256?.trim();
+    const expectedSha = env.AIRDROP_FIXTURE_MANIFEST_SHA256?.trim();
     if (
       expectedSha !== undefined &&
       expectedSha.length > 0 &&
       expectedSha !== snapshot.manifestSha256
     ) {
       throw new ClaimConfigError(
-        'fixture manifest sha256 does not match CLAIM_FIXTURE_MANIFEST_SHA256',
+        'fixture manifest sha256 does not match AIRDROP_FIXTURE_MANIFEST_SHA256',
       );
     }
     const result = await withPool(
@@ -348,8 +359,8 @@ export async function runCli(
         'usage: activate <snapshot-id> --approved-by <name> --approval-ref <ref>',
       );
     }
-    const approvedBy = readFlag(args, '--approved-by') ?? env.CLAIM_APPROVED_BY ?? '';
-    const approvalRef = readFlag(args, '--approval-ref') ?? env.CLAIM_APPROVAL_REF ?? '';
+    const approvedBy = readFlag(args, '--approved-by') ?? env.AIRDROP_APPROVED_BY ?? '';
+    const approvalRef = readFlag(args, '--approval-ref') ?? env.AIRDROP_APPROVAL_REF ?? '';
     if (approvedBy.length === 0 || approvalRef.length === 0) {
       throw new ClaimConfigError('activate requires --approved-by and --approval-ref');
     }
@@ -378,7 +389,7 @@ export async function runCli(
     });
     return;
   }
-  throw new ClaimConfigError(`unknown claim-api command: ${command}`);
+  throw new ClaimConfigError(`unknown airdrop-api command: ${command}`);
 }
 
 const isMain =

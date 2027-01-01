@@ -200,13 +200,13 @@ export function parseClaimChainsConfig(
 }
 
 function parseChainsJsonValue(env: Record<string, string | undefined>): unknown | null {
-  const raw = env.CLAIM_CHAINS_JSON?.trim();
+  const raw = env.AIRDROP_CHAINS_JSON?.trim();
   if (raw === undefined || raw.length === 0) return null;
   try {
     const text = existsSync(raw) ? readFileSync(raw, 'utf8') : raw;
     return JSON.parse(text) as unknown;
   } catch {
-    throw new ClaimConfigError('CLAIM_CHAINS_JSON is not valid JSON or a readable file path');
+    throw new ClaimConfigError('AIRDROP_CHAINS_JSON is not valid JSON or a readable file path');
   }
 }
 
@@ -312,16 +312,16 @@ function isLoopbackHostname(hostname: string): boolean {
 function loadOptionalTlsClientConfig(
   env: Record<string, string | undefined>,
 ): SignerServiceTlsClientConfig | undefined {
-  const certPath = env.CLAIM_SIGNER_SERVICE_TLS_CERT_PATH?.trim();
-  const keyPath = env.CLAIM_SIGNER_SERVICE_TLS_KEY_PATH?.trim();
-  const caPath = env.CLAIM_SIGNER_SERVICE_TLS_CA_PATH?.trim();
+  const certPath = env.AIRDROP_SIGNER_SERVICE_TLS_CERT_PATH?.trim();
+  const keyPath = env.AIRDROP_SIGNER_SERVICE_TLS_KEY_PATH?.trim();
+  const caPath = env.AIRDROP_SIGNER_SERVICE_TLS_CA_PATH?.trim();
   const present = [certPath, keyPath, caPath].filter(
     (value) => value !== undefined && value.length > 0,
   );
   if (present.length === 0) return undefined;
   if (present.length !== 3) {
     throw new ClaimConfigError(
-      'CLAIM_SIGNER_SERVICE_TLS_CERT_PATH, CLAIM_SIGNER_SERVICE_TLS_KEY_PATH, and CLAIM_SIGNER_SERVICE_TLS_CA_PATH must all be set together',
+      'AIRDROP_SIGNER_SERVICE_TLS_CERT_PATH, AIRDROP_SIGNER_SERVICE_TLS_KEY_PATH, and AIRDROP_SIGNER_SERVICE_TLS_CA_PATH must all be set together',
     );
   }
   try {
@@ -331,7 +331,7 @@ function loadOptionalTlsClientConfig(
       ca: readFileSync(caPath!, 'utf8'),
     };
   } catch {
-    throw new ClaimConfigError('failed to read CLAIM_SIGNER_SERVICE_TLS_* certificate files');
+    throw new ClaimConfigError('failed to read AIRDROP_SIGNER_SERVICE_TLS_* certificate files');
   }
 }
 
@@ -365,7 +365,7 @@ function resolveRpcUrl(
   chainId: number,
   key: string,
 ): string {
-  const candidates = [env[`CLAIM_${key.toUpperCase()}_RPC`], ...(RPC_BY_CHAIN[chainId] ?? [])];
+  const candidates = [env[`AIRDROP_${key.toUpperCase()}_RPC`], ...(RPC_BY_CHAIN[chainId] ?? [])];
   for (const candidate of candidates) {
     if (candidate !== undefined && candidate.trim().length > 0) return candidate.trim();
   }
@@ -374,34 +374,38 @@ function resolveRpcUrl(
 
 /** Build the default testnet chain list from dedicated claim env values. */
 function defaultTestnetChains(env: Record<string, string | undefined>): ClaimChainConfig[] {
-  const campaignCap = parseBigIntEnv(env, 'CLAIM_CAMPAIGN_CAP_WEI', 160_000_000_000_000_000_000n);
-  const poolCap = parseBigIntEnv(env, 'CLAIM_SOLANA_POOL_CAP_WEI', 25_000_000_000_000_000_000n);
-  const maxClaim = parseBigIntEnv(env, 'CLAIM_SOLANA_MAX_CLAIM_WEI', 300_000_000_000_000_000_000n);
-  const poolId = parseBigIntEnv(env, 'CLAIM_POOL_ID', 1n);
-  const startTime = Number(env.CLAIM_START_TIME ?? '0');
-  const endTime = Number(env.CLAIM_END_TIME ?? '0');
+  const campaignCap = parseBigIntEnv(env, 'AIRDROP_CAMPAIGN_CAP_WEI', 160_000_000_000_000_000_000n);
+  const poolCap = parseBigIntEnv(env, 'AIRDROP_SOLANA_POOL_CAP_WEI', 25_000_000_000_000_000_000n);
+  const maxClaim = parseBigIntEnv(
+    env,
+    'AIRDROP_SOLANA_MAX_CLAIM_WEI',
+    300_000_000_000_000_000_000n,
+  );
+  const poolId = parseBigIntEnv(env, 'AIRDROP_POOL_ID', 1n);
+  const startTime = Number(env.AIRDROP_START_TIME ?? '0');
+  const endTime = Number(env.AIRDROP_END_TIME ?? '0');
   const chains: ClaimChainConfig[] = [
     {
       key: 'ethereum',
       chainId: 11155111,
       displayName: CHAIN_DISPLAY_NAMES.testnet.ethereum,
-      enabled: parseBooleanEnv(env, 'CLAIM_ETHEREUM_ENABLED', true),
+      enabled: parseBooleanEnv(env, 'AIRDROP_ETHEREUM_ENABLED', true),
       tracked: true,
       distributor: parseAddressEnv(
         env,
-        'CLAIM_ETHEREUM_DISTRIBUTOR',
+        'AIRDROP_ETHEREUM_DISTRIBUTOR',
         '0x0000000000000000000000000000000000000000',
       ),
       credit: parseAddressEnv(
         env,
-        'CLAIM_ETHEREUM_CREDIT',
+        'AIRDROP_ETHEREUM_CREDIT',
         '0x0000000000000000000000000000000000000000',
       ),
       rpcUrl: resolveRpcUrl(env, 11155111, 'ethereum'),
       startTime,
       endTime,
       capWei: campaignCap,
-      startBlock: parseOptionalBigIntEnv(env, 'CLAIM_ETHEREUM_START_BLOCK'),
+      startBlock: parseOptionalBigIntEnv(env, 'AIRDROP_ETHEREUM_START_BLOCK'),
       voucherPool: {
         poolId,
         claimChainId: 11155111,
@@ -413,23 +417,23 @@ function defaultTestnetChains(env: Record<string, string | undefined>): ClaimCha
       key: 'base',
       chainId: 84532,
       displayName: CHAIN_DISPLAY_NAMES.testnet.base,
-      enabled: parseBooleanEnv(env, 'CLAIM_BASE_ENABLED', true),
+      enabled: parseBooleanEnv(env, 'AIRDROP_BASE_ENABLED', true),
       tracked: true,
       distributor: parseAddressEnv(
         env,
-        'CLAIM_BASE_DISTRIBUTOR',
+        'AIRDROP_BASE_DISTRIBUTOR',
         '0x0000000000000000000000000000000000000000',
       ),
       credit: parseAddressEnv(
         env,
-        'CLAIM_BASE_CREDIT',
+        'AIRDROP_BASE_CREDIT',
         '0x0000000000000000000000000000000000000000',
       ),
       rpcUrl: resolveRpcUrl(env, 84532, 'base'),
       startTime,
       endTime,
       capWei: campaignCap,
-      startBlock: parseOptionalBigIntEnv(env, 'CLAIM_BASE_START_BLOCK'),
+      startBlock: parseOptionalBigIntEnv(env, 'AIRDROP_BASE_START_BLOCK'),
     },
   ];
   return parseClaimChainsConfig(
@@ -452,64 +456,66 @@ function defaultTestnetChains(env: Record<string, string | undefined>): ClaimCha
   );
 }
 
-/** Shared CLAIM_ENVIRONMENT parsing: blank falls back to testnet, anything else is rejected. */
+/** Shared AIRDROP_ENVIRONMENT parsing: blank falls back to testnet, anything else is rejected. */
 export function parseClaimEnvironment(env: Record<string, string | undefined>): 'testnet' {
-  const raw = env.CLAIM_ENVIRONMENT?.trim();
+  const raw = env.AIRDROP_ENVIRONMENT?.trim();
   const environment = raw === undefined || raw.length === 0 ? 'testnet' : raw;
   if (environment !== 'testnet') {
-    throw new ClaimConfigError('CLAIM_ENVIRONMENT must be testnet; mainnet runtime is not enabled');
+    throw new ClaimConfigError(
+      'AIRDROP_ENVIRONMENT must be testnet; mainnet runtime is not enabled',
+    );
   }
   return environment;
 }
 
-/** Shared CLAIM_CAMPAIGN_ID parsing: defaults to 1 and requires a positive uint256. */
+/** Shared AIRDROP_CAMPAIGN_ID parsing: defaults to 1 and requires a positive uint256. */
 export function parseClaimCampaignId(env: Record<string, string | undefined>): bigint {
-  const campaignIdRaw = env.CLAIM_CAMPAIGN_ID?.trim() ?? '1';
+  const campaignIdRaw = env.AIRDROP_CAMPAIGN_ID?.trim() ?? '1';
   if (
     !/^[0-9]{1,78}$/.test(campaignIdRaw) ||
     BigInt(campaignIdRaw) <= 0n ||
     BigInt(campaignIdRaw) > MAX_UINT256
   ) {
-    throw new ClaimConfigError('CLAIM_CAMPAIGN_ID must be a positive uint256');
+    throw new ClaimConfigError('AIRDROP_CAMPAIGN_ID must be a positive uint256');
   }
   return BigInt(campaignIdRaw);
 }
 
 export function loadClaimPolicyConfig(env: Record<string, string | undefined>): ClaimPolicyConfig {
   parseClaimEnvironment(env);
-  const appDomain = parseRequiredEnv(env, 'CLAIM_APP_DOMAIN');
+  const appDomain = parseRequiredEnv(env, 'AIRDROP_APP_DOMAIN');
   const campaignId = parseClaimCampaignId(env);
-  const poolIdRaw = env.CLAIM_POOL_ID?.trim() ?? '1';
+  const poolIdRaw = env.AIRDROP_POOL_ID?.trim() ?? '1';
   if (
     !/^[0-9]{1,78}$/.test(poolIdRaw) ||
     BigInt(poolIdRaw) <= 0n ||
     BigInt(poolIdRaw) > MAX_UINT256
   ) {
-    throw new ClaimConfigError('CLAIM_POOL_ID must be a positive uint256');
+    throw new ClaimConfigError('AIRDROP_POOL_ID must be a positive uint256');
   }
   const poolId = BigInt(poolIdRaw);
-  const providerRaw = env.CLAIM_SIGNER_PROVIDER?.trim() ?? 'local';
+  const providerRaw = env.AIRDROP_SIGNER_PROVIDER?.trim() ?? 'local';
   if (providerRaw !== 'local' && providerRaw !== 'aws-kms' && providerRaw !== 'signer-service') {
-    throw new ClaimConfigError('CLAIM_SIGNER_PROVIDER must be local, aws-kms, or signer-service');
+    throw new ClaimConfigError('AIRDROP_SIGNER_PROVIDER must be local, aws-kms, or signer-service');
   }
   const rawChains = parseChainsJsonValue(env);
   if (rawChains !== null) {
     const dedicatedKeys = [
-      'CLAIM_ETHEREUM_DISTRIBUTOR',
-      'CLAIM_ETHEREUM_CREDIT',
-      'CLAIM_ETHEREUM_RPC',
-      'CLAIM_ETHEREUM_START_BLOCK',
-      'CLAIM_ETHEREUM_ENABLED',
-      'CLAIM_BASE_DISTRIBUTOR',
-      'CLAIM_BASE_CREDIT',
-      'CLAIM_BASE_RPC',
-      'CLAIM_BASE_START_BLOCK',
-      'CLAIM_BASE_ENABLED',
-      'CLAIM_START_TIME',
-      'CLAIM_END_TIME',
-      'CLAIM_CAMPAIGN_CAP_WEI',
-      'CLAIM_SOLANA_POOL_CAP_WEI',
-      'CLAIM_SOLANA_MAX_CLAIM_WEI',
+      'AIRDROP_ETHEREUM_DISTRIBUTOR',
+      'AIRDROP_ETHEREUM_CREDIT',
+      'AIRDROP_ETHEREUM_RPC',
+      'AIRDROP_ETHEREUM_START_BLOCK',
+      'AIRDROP_ETHEREUM_ENABLED',
+      'AIRDROP_BASE_DISTRIBUTOR',
+      'AIRDROP_BASE_CREDIT',
+      'AIRDROP_BASE_RPC',
+      'AIRDROP_BASE_START_BLOCK',
+      'AIRDROP_BASE_ENABLED',
+      'AIRDROP_START_TIME',
+      'AIRDROP_END_TIME',
+      'AIRDROP_CAMPAIGN_CAP_WEI',
+      'AIRDROP_SOLANA_POOL_CAP_WEI',
+      'AIRDROP_SOLANA_MAX_CLAIM_WEI',
     ];
     const conflicts = dedicatedKeys.filter((key) => {
       const value = env[key]?.trim();
@@ -517,7 +523,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
     });
     if (conflicts.length > 0) {
       throw new ClaimConfigError(
-        `CLAIM_CHAINS_JSON conflicts with dedicated chain env: ${conflicts.join(', ')}`,
+        `AIRDROP_CHAINS_JSON conflicts with dedicated chain env: ${conflicts.join(', ')}`,
       );
     }
   }
@@ -542,36 +548,36 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
       throw new ClaimConfigError('voucherPool.claimChainId must equal its chainId');
     }
     if (voucher.voucherPool?.poolId !== poolId) {
-      throw new ClaimConfigError('CLAIM_POOL_ID must equal the voucherPool poolId');
+      throw new ClaimConfigError('AIRDROP_POOL_ID must equal the voucherPool poolId');
     }
   }
-  const confirmationsTrimmed = env.CLAIM_FINALITY_CONFIRMATIONS?.trim();
+  const confirmationsTrimmed = env.AIRDROP_FINALITY_CONFIRMATIONS?.trim();
   const confirmationsRaw =
     confirmationsTrimmed === undefined || confirmationsTrimmed === '' ? '12' : confirmationsTrimmed;
   if (!/^[0-9]+$/.test(confirmationsRaw)) {
-    throw new ClaimConfigError('CLAIM_FINALITY_CONFIRMATIONS must be a non-negative integer');
+    throw new ClaimConfigError('AIRDROP_FINALITY_CONFIRMATIONS must be a non-negative integer');
   }
   const finalityConfirmations = Number(confirmationsRaw);
   if (!Number.isSafeInteger(finalityConfirmations)) {
-    throw new ClaimConfigError('CLAIM_FINALITY_CONFIRMATIONS must be a non-negative integer');
+    throw new ClaimConfigError('AIRDROP_FINALITY_CONFIRMATIONS must be a non-negative integer');
   }
-  const evmKmsKeyArn = env.CLAIM_EVM_KMS_KEY_ARN?.trim() || undefined;
-  const voucherKmsKeyArn = env.CLAIM_VOUCHER_KMS_KEY_ARN?.trim() || undefined;
+  const evmKmsKeyArn = env.AIRDROP_EVM_KMS_KEY_ARN?.trim() || undefined;
+  const voucherKmsKeyArn = env.AIRDROP_VOUCHER_KMS_KEY_ARN?.trim() || undefined;
   if (providerRaw === 'aws-kms') {
     if (evmKmsKeyArn === undefined || voucherKmsKeyArn === undefined) {
       throw new ClaimConfigError(
-        'CLAIM_EVM_KMS_KEY_ARN and CLAIM_VOUCHER_KMS_KEY_ARN are required for aws-kms',
+        'AIRDROP_EVM_KMS_KEY_ARN and AIRDROP_VOUCHER_KMS_KEY_ARN are required for aws-kms',
       );
     }
     if (evmKmsKeyArn === voucherKmsKeyArn) {
       throw new ClaimConfigError('EVM and voucher KMS key ARNs must be distinct');
     }
   }
-  const expectedEvmSignerAddress = env.CLAIM_SIGNER_EVM_ADDRESS?.trim()
-    ? parseAddressEnv(env, 'CLAIM_SIGNER_EVM_ADDRESS', '0x' as EvmAddress)
+  const expectedEvmSignerAddress = env.AIRDROP_SIGNER_EVM_ADDRESS?.trim()
+    ? parseAddressEnv(env, 'AIRDROP_SIGNER_EVM_ADDRESS', '0x' as EvmAddress)
     : undefined;
-  const expectedVoucherSignerAddress = env.CLAIM_SIGNER_VOUCHER_ADDRESS?.trim()
-    ? parseAddressEnv(env, 'CLAIM_SIGNER_VOUCHER_ADDRESS', '0x' as EvmAddress)
+  const expectedVoucherSignerAddress = env.AIRDROP_SIGNER_VOUCHER_ADDRESS?.trim()
+    ? parseAddressEnv(env, 'AIRDROP_SIGNER_VOUCHER_ADDRESS', '0x' as EvmAddress)
     : undefined;
   if (
     expectedEvmSignerAddress !== undefined &&
@@ -585,7 +591,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
     appDomain,
     campaignId,
     poolId,
-    signingEnabled: env.CLAIM_SIGNING_ENABLED?.trim() === 'true',
+    signingEnabled: env.AIRDROP_SIGNING_ENABLED?.trim() === 'true',
     signerProvider: providerRaw,
     expectedEvmSignerAddress,
     expectedVoucherSignerAddress,
@@ -593,7 +599,7 @@ export function loadClaimPolicyConfig(env: Record<string, string | undefined>): 
     voucherKmsKeyArn,
     chains,
     finalityConfirmations,
-    logBlockRange: BigInt(parsePositiveIntEnv(env, 'CLAIM_LOG_BLOCK_RANGE', 2000)),
+    logBlockRange: BigInt(parsePositiveIntEnv(env, 'AIRDROP_LOG_BLOCK_RANGE', 2000)),
   };
 }
 
@@ -602,10 +608,12 @@ export function loadSignerServicePolicyConfig(
 ): ClaimPolicyConfig {
   const policy = loadClaimPolicyConfig(env);
   if (policy.signerProvider === 'signer-service') {
-    throw new ClaimConfigError('Signer Service cannot use CLAIM_SIGNER_PROVIDER=signer-service');
+    throw new ClaimConfigError('Signer Service cannot use AIRDROP_SIGNER_PROVIDER=signer-service');
   }
   if (env.NODE_ENV === 'production' && policy.signerProvider !== 'aws-kms') {
-    throw new ClaimConfigError('production Signer Service requires CLAIM_SIGNER_PROVIDER=aws-kms');
+    throw new ClaimConfigError(
+      'production Signer Service requires AIRDROP_SIGNER_PROVIDER=aws-kms',
+    );
   }
   return policy;
 }
@@ -614,84 +622,90 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
   const policy = loadClaimPolicyConfig(env);
   if (env.NODE_ENV === 'production' && policy.signerProvider !== 'signer-service') {
     throw new ClaimConfigError(
-      'production Claim API requires CLAIM_SIGNER_PROVIDER=signer-service',
+      'production Airdrop API requires AIRDROP_SIGNER_PROVIDER=signer-service',
     );
   }
-  const apiToken = parseRequiredEnv(env, 'CLAIM_API_TOKEN');
+  const apiToken = parseRequiredEnv(env, 'AIRDROP_API_TOKEN');
   if (Buffer.byteLength(apiToken, 'utf8') < 32) {
-    throw new ClaimConfigError('CLAIM_API_TOKEN must be at least 32 bytes');
+    throw new ClaimConfigError('AIRDROP_API_TOKEN must be at least 32 bytes');
   }
-  const apiPortRaw = env.CLAIM_API_PORT?.trim() ?? String(DEFAULT_API_PORT);
+  const apiPortRaw = env.AIRDROP_API_PORT?.trim() ?? String(DEFAULT_API_PORT);
   const apiPort = Number(apiPortRaw);
   if (!Number.isInteger(apiPort) || apiPort <= 0 || apiPort > 65535) {
-    throw new ClaimConfigError('CLAIM_API_PORT must be a valid port');
+    throw new ClaimConfigError('AIRDROP_API_PORT must be a valid port');
   }
-  const apiHost = env.CLAIM_API_HOST?.trim() || DEFAULT_API_HOST;
+  const apiHost = env.AIRDROP_API_HOST?.trim() || DEFAULT_API_HOST;
   if (!isLoopbackHostname(apiHost)) {
-    throw new ClaimConfigError('Claim API must bind loopback behind a TLS reverse proxy');
+    throw new ClaimConfigError('Airdrop API must bind loopback behind a TLS reverse proxy');
   }
-  const signerServiceUrlRaw = env.CLAIM_SIGNER_SERVICE_URL?.trim();
+  const signerServiceUrlRaw = env.AIRDROP_SIGNER_SERVICE_URL?.trim();
   const signerServiceUrl =
     signerServiceUrlRaw === undefined || signerServiceUrlRaw.length === 0
       ? undefined
       : signerServiceUrlRaw.replace(/\/+$/, '');
-  const signerServiceToken = env.CLAIM_SIGNER_SERVICE_TOKEN?.trim() || undefined;
+  const signerServiceToken = env.AIRDROP_SIGNER_SERVICE_TOKEN?.trim() || undefined;
   const signerServiceTls = loadOptionalTlsClientConfig(env);
   if (policy.signerProvider === 'signer-service') {
     if (signerServiceUrl === undefined) {
       throw new ClaimConfigError(
-        'CLAIM_SIGNER_SERVICE_URL is required for CLAIM_SIGNER_PROVIDER=signer-service',
+        'AIRDROP_SIGNER_SERVICE_URL is required for AIRDROP_SIGNER_PROVIDER=signer-service',
       );
     }
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(signerServiceUrl);
     } catch {
-      throw new ClaimConfigError('CLAIM_SIGNER_SERVICE_URL must be a valid URL');
+      throw new ClaimConfigError('AIRDROP_SIGNER_SERVICE_URL must be a valid URL');
     }
     if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new ClaimConfigError('CLAIM_SIGNER_SERVICE_URL must use http or https');
+      throw new ClaimConfigError('AIRDROP_SIGNER_SERVICE_URL must use http or https');
     }
     if (signerServiceToken === undefined || Buffer.byteLength(signerServiceToken, 'utf8') < 32) {
       throw new ClaimConfigError(
-        'CLAIM_SIGNER_SERVICE_TOKEN must be at least 32 bytes for signer-service',
+        'AIRDROP_SIGNER_SERVICE_TOKEN must be at least 32 bytes for signer-service',
       );
     }
     if (signerServiceTls !== undefined && parsedUrl.protocol !== 'https:') {
-      throw new ClaimConfigError('CLAIM_SIGNER_SERVICE_URL must use https when mTLS is configured');
+      throw new ClaimConfigError(
+        'AIRDROP_SIGNER_SERVICE_URL must use https when mTLS is configured',
+      );
     }
-    const allowHttpSidecar = parseBooleanEnv(env, 'CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR', false);
+    const allowHttpSidecar = parseBooleanEnv(
+      env,
+      'AIRDROP_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR',
+      false,
+    );
     if (env.NODE_ENV === 'production') {
       if (allowHttpSidecar) {
         throw new ClaimConfigError(
-          'CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR is forbidden in production; use mTLS',
+          'AIRDROP_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR is forbidden in production; use mTLS',
         );
       }
       if (parsedUrl.protocol !== 'https:' || signerServiceTls === undefined) {
         throw new ClaimConfigError(
-          'production signer-service requires https CLAIM_SIGNER_SERVICE_URL and mTLS client certificates',
+          'production signer-service requires https AIRDROP_SIGNER_SERVICE_URL and mTLS client certificates',
         );
       }
     } else {
       if (parsedUrl.protocol === 'http:' && !isLoopbackHostname(parsedUrl.hostname)) {
         throw new ClaimConfigError(
-          'CLAIM_SIGNER_SERVICE_URL must use https unless it targets loopback',
+          'AIRDROP_SIGNER_SERVICE_URL must use https unless it targets loopback',
         );
       }
       if (allowHttpSidecar && !isLoopbackHostname(parsedUrl.hostname)) {
         throw new ClaimConfigError(
-          'CLAIM_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR only permits a loopback URL',
+          'AIRDROP_SIGNER_SERVICE_ALLOW_HTTP_SIDECAR only permits a loopback URL',
         );
       }
     }
   }
-  const redisRestUrlRaw = env.CLAIM_RATE_LIMIT_REDIS_REST_URL?.trim();
-  const redisRestTokenRaw = env.CLAIM_RATE_LIMIT_REDIS_REST_TOKEN?.trim();
+  const redisRestUrlRaw = env.AIRDROP_RATE_LIMIT_REDIS_REST_URL?.trim();
+  const redisRestTokenRaw = env.AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN?.trim();
   const hasRedisUrl = redisRestUrlRaw !== undefined && redisRestUrlRaw.length > 0;
   const hasRedisToken = redisRestTokenRaw !== undefined && redisRestTokenRaw.length > 0;
   if (hasRedisUrl !== hasRedisToken) {
     throw new ClaimConfigError(
-      'CLAIM_RATE_LIMIT_REDIS_REST_URL and CLAIM_RATE_LIMIT_REDIS_REST_TOKEN must be set together',
+      'AIRDROP_RATE_LIMIT_REDIS_REST_URL and AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN must be set together',
     );
   }
   if (hasRedisUrl) {
@@ -699,13 +713,13 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
     try {
       parsedRedis = new URL(redisRestUrlRaw!);
     } catch {
-      throw new ClaimConfigError('CLAIM_RATE_LIMIT_REDIS_REST_URL must be a valid URL');
+      throw new ClaimConfigError('AIRDROP_RATE_LIMIT_REDIS_REST_URL must be a valid URL');
     }
     if (parsedRedis.protocol !== 'http:' && parsedRedis.protocol !== 'https:') {
-      throw new ClaimConfigError('CLAIM_RATE_LIMIT_REDIS_REST_URL must use http or https');
+      throw new ClaimConfigError('AIRDROP_RATE_LIMIT_REDIS_REST_URL must use http or https');
     }
     if (env.NODE_ENV === 'production' && parsedRedis.protocol !== 'https:') {
-      throw new ClaimConfigError('production CLAIM_RATE_LIMIT_REDIS_REST_URL must use https');
+      throw new ClaimConfigError('production AIRDROP_RATE_LIMIT_REDIS_REST_URL must use https');
     }
   }
   return {
@@ -715,22 +729,22 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
     apiToken,
     signerServiceUrl,
     signerServiceToken,
-    signerServiceTimeoutMs: parsePositiveIntEnv(env, 'CLAIM_SIGNER_SERVICE_TIMEOUT_MS', 3_000),
+    signerServiceTimeoutMs: parsePositiveIntEnv(env, 'AIRDROP_SIGNER_SERVICE_TIMEOUT_MS', 3_000),
     signerServiceTls,
     rateLimit: {
-      windowMs: parsePositiveIntEnv(env, 'CLAIM_RATE_WINDOW_MS', 60_000),
-      globalMax: parsePositiveIntEnv(env, 'CLAIM_RATE_GLOBAL_MAX', 600),
-      perAddressMax: parsePositiveIntEnv(env, 'CLAIM_RATE_ADDRESS_MAX', 30),
-      perSolanaMax: parsePositiveIntEnv(env, 'CLAIM_RATE_SOLANA_MAX', 30),
-      reportCooldownMs: parseNonNegativeIntEnv(env, 'CLAIM_RATE_REPORT_COOLDOWN_MS', 10_000),
+      windowMs: parsePositiveIntEnv(env, 'AIRDROP_RATE_WINDOW_MS', 60_000),
+      globalMax: parsePositiveIntEnv(env, 'AIRDROP_RATE_GLOBAL_MAX', 600),
+      perAddressMax: parsePositiveIntEnv(env, 'AIRDROP_RATE_ADDRESS_MAX', 30),
+      perSolanaMax: parsePositiveIntEnv(env, 'AIRDROP_RATE_SOLANA_MAX', 30),
+      reportCooldownMs: parseNonNegativeIntEnv(env, 'AIRDROP_RATE_REPORT_COOLDOWN_MS', 10_000),
       ...(hasRedisUrl ? { redisRestUrl: redisRestUrlRaw!.replace(/\/+$/, '') } : {}),
       ...(hasRedisToken ? { redisRestToken: redisRestTokenRaw! } : {}),
     },
     accountCacheMs: parseNonNegativeIntEnv(
       env,
-      'CLAIM_ACCOUNT_CACHE_MS',
+      'AIRDROP_ACCOUNT_CACHE_MS',
       env.NODE_ENV === 'test' ? 0 : 3_000,
     ),
-    maxInFlight: parsePositiveIntEnv(env, 'CLAIM_MAX_IN_FLIGHT', 16),
+    maxInFlight: parsePositiveIntEnv(env, 'AIRDROP_MAX_IN_FLIGHT', 16),
   };
 }

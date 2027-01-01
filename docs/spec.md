@@ -13,10 +13,10 @@ runtime. The metrics runtime materializes the verse metrics the site displays
 into Postgres and exposes a loopback refresh endpoint. The production target
 adds a loopback read-only Metrics API behind Cloudflare Tunnel + Access, while
 the direct Postgres read adapter remains local/self-hosted until that API is
-implemented. The claim runtime exposes `/v1/airdrop/*` through a separate Claim
+implemented. The airdrop runtime exposes `/v1/airdrop/*` through a separate Airdrop
 API, signer, and reconciliation process boundary documented in §12. Neither
 runtime imports the frontend; metric chain facts live in `config/chains.json`,
-and claim chain configuration comes from `CLAIM_*` environment variables.
+and claim chain configuration comes from `AIRDROP_*` environment variables.
 
 Consumers:
 
@@ -32,9 +32,9 @@ Consumers:
   `x-recompute-token` and `{ chainId: number, verseId: decimal string }`.
   Success is `200 { ok: true }`. The client waits 2.5 s and ignores failures.
   Production Vercel reaches the endpoint through Cloudflare Tunnel + Access.
-- The Dapp server calls the loopback-bound Claim API `/v1/airdrop/*` through
+- The Dapp server calls the loopback-bound Airdrop API `/v1/airdrop/*` through
   Cloudflare Tunnel + Access. Browsers never call it directly and never receive
-  `CLAIM_API_TOKEN` or the Cloudflare Access service token. See §12.
+  `AIRDROP_API_TOKEN` or the Cloudflare Access service token. See §12.
 
 The derived tables are not the source of truth. They are rebuildable from
 onchain/subgraph reads by `pnpm backfill` plus one worker/reconcile cycle.
@@ -377,17 +377,17 @@ Production uses managed Postgres and separate service boundaries:
 | --- | --- | --- |
 | OutrunDapp | Vercel | Public HTTPS frontend, Preview/Staging/Production; no `DATABASE_URL` |
 | Metrics VPS | 4 vCPU / 8 GB VPS | Metrics worker, read-only Metrics API and recompute server; HTTP listeners on loopback behind `cloudflared` |
-| Claim API VPS | separate small VPS | Claim API on loopback behind `cloudflared`; outbound-only `claim-reconcile` |
-| Signer Service VPS | separate private VPS | no public ingress; Claim API reaches it through private network + mTLS |
-| Postgres | managed Postgres | TLS, backups, PITR; separate worker, Metrics API read-only, Claim API and Signer roles |
+| Airdrop API VPS | separate small VPS | Airdrop API on loopback behind `cloudflared`; outbound-only `claim-reconcile` |
+| Signer Service VPS | separate private VPS | no public ingress; Airdrop API reaches it through private network + mTLS |
+| Postgres | managed Postgres | TLS, backups, PITR; separate worker, Metrics API read-only, Airdrop API and Signer roles |
 | Redis | Upstash Redis | shared rate-limit and short-lived state |
 | KMS | AWS KMS | two asymmetric signing keys, Signer Service role only |
 
 Cloudflare Tunnel + Access exposes only the server-to-server Metrics API,
-recompute endpoint and Claim API hostnames. Vercel functions present the
+recompute endpoint and Airdrop API hostnames. Vercel functions present the
 Cloudflare Access service token headers `CF-Access-Client-Id` /
 `CF-Access-Client-Secret` and each service's application token
-(`Authorization: Bearer` for Metrics and Claim, `x-recompute-token` for
+(`Authorization: Bearer` for Metrics API and Airdrop API, `x-recompute-token` for
 recompute). Backend VPSs accept no public inbound traffic. The Vercel frontend
 never connects directly to Postgres.
 
@@ -583,10 +583,10 @@ Benchmarks and their interpretation live in `bench/README.md`:
 `bench-apr`, plus the rate matrix runner. Production-only measurements are
 tracked in `docs/validation-plan.md`.
 
-## 12. Claim API
+## 12. Airdrop API
 
-`src/claim-api.ts` is a separate loopback Claim API process (`127.0.0.1:4177`,
-bearer token from `CLAIM_API_TOKEN`, no browser CORS) serving `/v1/airdrop/*`.
+`src/airdrop-api.ts` is a separate loopback Airdrop API process (`127.0.0.1:4177`,
+bearer token from `AIRDROP_API_TOKEN`, no browser CORS) serving `/v1/airdrop/*`.
 Its tables (`claim_snapshot`, `claim_evm_allocation`,
 `claim_solana_allocation`, `claim_chain_lock`, `claim_chain_lease`,
 `claim_intent`, `claim_authorization`, `claim_record`, `solana_binding`,
@@ -599,32 +599,32 @@ explicit `orphaned_at` state, and the append-only reorg audit log. Claim tables
 never share the metrics write locks. The process backfills missing `voucher_id`
 values before listening and refuses to start while any row remains NULL.
 
-Production keeps the Claim API bound to loopback. A co-located `cloudflared`
+Production keeps the Airdrop API bound to loopback. A co-located `cloudflared`
 process exposes only `/v1/airdrop/*` through Cloudflare Tunnel, and Cloudflare
 Access requires the Vercel server's service token before traffic reaches the
 local listener. The Vercel function also sends `Authorization: Bearer
-<CLAIM_API_TOKEN>` and forwards the resolved client IP in `x-forwarded-for`.
+<AIRDROP_API_TOKEN>` and forwards the resolved client IP in `x-forwarded-for`.
 The Signer Service remains private and is never exposed through the Tunnel.
-The browser never receives the Claim API URL, service token, or bearer token.
+The browser never receives the Airdrop API URL, service token, or bearer token.
 
 - Testnet runtime exposes only the enabled Season 1 claim chains `11155111`
   (`ethereum`) and `84532` (`base`), with `VoucherPool(1)` only on `11155111`.
   Mainnet chain definitions are parseable for tests but the runtime refuses
-  `CLAIM_ENVIRONMENT=mainnet`. A chain has independent `enabled` (user-facing
+  `AIRDROP_ENVIRONMENT=mainnet`. A chain has independent `enabled` (user-facing
   selection and new signing: `/config` `claimChains`, `merkle_authorize`,
   `voucher_authorize`) and `tracked` (permanent campaign participation:
   account claimed reads, reconciliation, `reportMerkleClaim`,
   `reportVoucherClaim`, Solana voucher reads/binding). A disabled but tracked
-  voucher chain remains queryable and reconciled. `CLAIM_ETHEREUM_ENABLED` and
-  `CLAIM_BASE_ENABLED` toggle the default testnet chains; `CLAIM_CHAINS_JSON`
+  voucher chain remains queryable and reconciled. `AIRDROP_ETHEREUM_ENABLED` and
+  `AIRDROP_BASE_ENABLED` toggle the default testnet chains; `AIRDROP_CHAINS_JSON`
   is mutually exclusive with the dedicated chain env keys and rejects mixed
-  configuration. The default testnet chains (shared by Claim API, Signer
+  configuration. The default testnet chains (shared by Airdrop API, Signer
   Service, and claim-reconcile through `loadClaimPolicyConfig`) read
-  `CLAIM_CAMPAIGN_CAP_WEI` (default `160000000000000000000`),
-  `CLAIM_SOLANA_POOL_CAP_WEI` (default `25000000000000000000`),
-  `CLAIM_SOLANA_MAX_CLAIM_WEI` (default `300000000000000000000`),
-  `CLAIM_POOL_ID` (default `1`), `CLAIM_START_TIME` (default `0`), and
-  `CLAIM_END_TIME` (default `0`). Claim API `validateStartup` compares the
+  `AIRDROP_CAMPAIGN_CAP_WEI` (default `160000000000000000000`),
+  `AIRDROP_SOLANA_POOL_CAP_WEI` (default `25000000000000000000`),
+  `AIRDROP_SOLANA_MAX_CLAIM_WEI` (default `300000000000000000000`),
+  `AIRDROP_POOL_ID` (default `1`), `AIRDROP_START_TIME` (default `0`), and
+  `AIRDROP_END_TIME` (default `0`). Airdrop API `validateStartup` compares the
   campaign/pool parameters against on-chain campaign/VoucherPool values and
   reports `CONFIG_MISMATCH`; such issues are logged and keep signing
   fail-closed. Per-chain validation, `getConfig`, account preflight, and Signer
@@ -639,16 +639,16 @@ The browser never receives the Claim API URL, service token, or bearer token.
   appropriate.
   `claim-reconcile` loads the same shared configuration without comparing
   campaign/pool parameters against chain state.
-  Offline `activate` falls back to `CLAIM_APPROVED_BY` and
-  `CLAIM_APPROVAL_REF` when the flags are omitted, and offline `import`,
+  Offline `activate` falls back to `AIRDROP_APPROVED_BY` and
+  `AIRDROP_APPROVAL_REF` when the flags are omitted, and offline `import`,
   `seed-fixture`, and `activate` accept only the `testnet` environment.
 - Every tracked chain requires an explicit `startBlock`; configuration without
   it fails to load. Reconciliation scans `eth_getLogs` in adaptive chunks
-  starting at `CLAIM_LOG_BLOCK_RANGE` (default 2000 blocks, minimum 100), halves
+  starting at `AIRDROP_LOG_BLOCK_RANGE` (default 2000 blocks, minimum 100), halves
   the span on range-limit errors, treats pruned-history errors as
   `CONFIG_MISMATCH`, and advances the persisted cursor only after a chunk's
   events are recorded. The finalized head is the lower of the chain's
-  `finalized` block tag and `latest - CLAIM_FINALITY_CONFIRMATIONS` (floored at
+  `finalized` block tag and `latest - AIRDROP_FINALITY_CONFIRMATIONS` (floored at
   zero), so the confirmation setting can add safety depth but cannot advance
   past chain finality. `reportMerkleClaim` and `reportVoucherClaim` verify that
   the receipt `blockHash` matches the canonical finalized chain block hash
@@ -667,8 +667,8 @@ The browser never receives the Claim API URL, service token, or bearer token.
   addresses/base58 and totals, and reject `simulation=true` or missing/mismatched
   `review.json` in the production path. The testnet fixture uses the separate
   `seed-fixture` path, which refuses non-local databases unless
-  `--allow-remote` or `CLAIM_FIXTURE_ALLOW_REMOTE=1` is set and optionally pins
-  `CLAIM_FIXTURE_MANIFEST_SHA256`. Importing a different snapshot directory
+  `--allow-remote` or `AIRDROP_FIXTURE_ALLOW_REMOTE=1` is set and optionally pins
+  `AIRDROP_FIXTURE_MANIFEST_SHA256`. Importing a different snapshot directory
   replaces an inactive snapshot row in place only while all claim state tables
   are empty; an active snapshot or same-directory content change conflicts.
   Re-activating an active snapshot is idempotent and never overwrites its
@@ -709,12 +709,12 @@ The browser never receives the Claim API URL, service token, or bearer token.
   CTE query, reads tracked `claimed` state concurrently, reuses per-chain
   campaign/paused reads for the startup-cache window, and shares one in-flight
   lookup for concurrent requests of the same address.
-- Claim API and Signer Service use separate configuration and trust boundaries.
-  `loadClaimConfig` requires the Claim API credentials, validates rate-limit
-  settings, and requires `CLAIM_SIGNER_PROVIDER=signer-service` in production.
+- Airdrop API and Signer Service use separate configuration and trust boundaries.
+  `loadClaimConfig` requires the Airdrop API credentials, validates rate-limit
+  settings, and requires `AIRDROP_SIGNER_PROVIDER=signer-service` in production.
   `loadSignerServicePolicyConfig` loads signing policy without
-  `CLAIM_API_TOKEN`, rejects the recursive `signer-service` provider, and
-  requires `CLAIM_SIGNER_PROVIDER=aws-kms` in production. `pnpm claim-api` loads
+  `AIRDROP_API_TOKEN`, rejects the recursive `signer-service` provider, and
+  requires `AIRDROP_SIGNER_PROVIDER=aws-kms` in production. `pnpm airdrop-api` loads
   only `.env` and `.env.local`; `pnpm signer-service` loads only
   `.env.signer` and `.env.signer.local`.
 - The API sends structured Merkle or Voucher requests to the private Signer
@@ -725,8 +725,8 @@ The browser never receives the Claim API URL, service token, or bearer token.
   Bearer token.
   The `*_ALLOW_HTTP_SIDECAR` switches are local-test-only, loopback-restricted,
   and rejected in production. Plaintext HTTP is only accepted on loopback;
-  non-loopback Signer Service and Claim API signer URLs must use HTTPS, and
-  production Claim API must bind loopback behind local `cloudflared` with
+  non-loopback Signer Service and Airdrop API signer URLs must use HTTPS, and
+  production Airdrop API must bind loopback behind local `cloudflared` with
   Cloudflare Tunnel + Access and no public inbound port. The
   service also verifies the domain, environment,
   deadline, and user EIP-712
@@ -736,20 +736,20 @@ The browser never receives the Claim API URL, service token, or bearer token.
   configuration, pause state, time window, caps, `claimed`, and `usedVoucher`
   before signing. Voucher signing recomputes and verifies the stored EVM and
   Ed25519 binding proof, so a forged or modified `solana_binding` row is
-  rejected even if the Claim API database write path is compromised.
+  rejected even if the Airdrop API database write path is compromised.
   `scripts/signer-readonly-role.sql` defines the least-privilege read-only
   PostgreSQL role limited to `SELECT` on the 8 claim tables and creates it
   NOLOGIN until an operator sets a secret-manager password. Request
-  correlation propagates `x-request-id` end to end from Claim API to Signer
+  correlation propagates `x-request-id` end to end from Airdrop API to Signer
   Service, and structured audit logs record `requestId`, `action`, `actor`,
   `chainId`, `txHash`, `rateLimitResult`, `clientIp`/`clientCn`, `status`, and
   `errorCode` without logging request bodies, tokens, private keys, or
   signatures.
 - The active signer is a local viem key only for non-production testnet. In
   production Signer Service uses two distinct `ECC_SECG_P256K1` AWS KMS keys
-  (`CLAIM_EVM_KMS_KEY_ARN` and `CLAIM_VOUCHER_KMS_KEY_ARN`) through an injected
+  (`AIRDROP_EVM_KMS_KEY_ARN` and `AIRDROP_VOUCHER_KMS_KEY_ARN`) through an injected
   client. The two signer addresses must be distinct and match
-  `CLAIM_SIGNER_EVM_ADDRESS` and `CLAIM_SIGNER_VOUCHER_ADDRESS` when configured.
+  `AIRDROP_SIGNER_EVM_ADDRESS` and `AIRDROP_SIGNER_VOUCHER_ADDRESS` when configured.
   Read endpoints start and answer with degraded `status`/`reasonCode` values
   when a signer, RPC, or config prerequisite is unavailable; all signing
   endpoints fail closed with `503` (`SIGNER_UNAVAILABLE`, `RPC_UNAVAILABLE`, or
@@ -766,21 +766,21 @@ The browser never receives the Claim API URL, service token, or bearer token.
   unsupported targets do not consume a victim's bucket), with no preflight
   oracle for unverified accounts. Unsigned `report*Claim` routes do not charge
   victim account buckets; they reserve an atomic per-`(chainId, account,
-  txHash)` cooldown (`CLAIM_RATE_REPORT_COOLDOWN_MS`, default 10 seconds) before
+  txHash)` cooldown (`AIRDROP_RATE_REPORT_COOLDOWN_MS`, default 10 seconds) before
   any receipt RPC work, so concurrent retries and ignored `targetChainId`
   fields cannot bypass it. `GET /accounts` and `GET /solana`
   do not key buckets by arbitrary addresses and support an optional short-TTL
-  read cache (`CLAIM_ACCOUNT_CACHE_MS`) invalidated on writes; `getConfig` uses
-  the `CLAIM_STARTUP_CACHE_MS` success cache (default 30 seconds), while failed
+  read cache (`AIRDROP_ACCOUNT_CACHE_MS`) invalidated on writes; `getConfig` uses
+  the `AIRDROP_STARTUP_CACHE_MS` success cache (default 30 seconds), while failed
   startup validation is not cached. All routes
   support either in-memory or shared Upstash Redis REST rate limiting
-  (`CLAIM_RATE_LIMIT_REDIS_REST_URL` / `CLAIM_RATE_LIMIT_REDIS_REST_TOKEN`),
+  (`AIRDROP_RATE_LIMIT_REDIS_REST_URL` / `AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN`),
   failing closed with HTTP `503` on write/sign/private-query routes when Redis
-  is unavailable. Authenticated handlers are bounded by `CLAIM_MAX_IN_FLIGHT`
+  is unavailable. Authenticated handlers are bounded by `AIRDROP_MAX_IN_FLIGHT`
   (default `16`); requests above the bound fail fast with `429` instead of
   waiting behind the connection pool. Production Redis REST and chain RPC URLs
   must use HTTPS.
-- Reconciliation is a separate process, not part of the Claim API server.
+- Reconciliation is a separate process, not part of the Airdrop API server.
   `pnpm claim-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
   tracked chains from the persisted cursor/finalized cursor and writes
   `claim_record`/`voucher_record` only from verified chain events and readbacks.
@@ -793,22 +793,22 @@ The browser never receives the Claim API URL, service token, or bearer token.
   Its PostgreSQL role needs `SELECT`, `INSERT`, and `UPDATE` on the claim and
   voucher tables plus `INSERT` on `claim_reorg_audit`. The audit table is
   append-only and neither internal table is granted to the Signer Service.
-  It uses policy configuration without Claim API credentials or signer access,
+  It uses policy configuration without Airdrop API credentials or signer access,
   holds a PostgreSQL advisory lock so replicas cannot overlap, and supports
-  `--once` or `CLAIM_RECONCILE_INTERVAL_MS` (default 60 seconds; `0` runs one
+  `--once` or `AIRDROP_RECONCILE_INTERVAL_MS` (default 60 seconds; `0` runs one
   round and exits). Voucher records do not depend on a stored Solana binding.
-  Before issuing a signature, Claim API and Signer Service read the current
+  Before issuing a signature, Airdrop API and Signer Service read the current
   on-chain `claimed` and `usedVoucher` state, so background scan lag cannot
   authorize a duplicate claim. Reconcile failures log redacted metadata and
-  distinguish RPC failures from database errors. Claim API shutdown drains
-  in-flight HTTP requests up to `CLAIM_SHUTDOWN_GRACE_MS` before forcing sockets
+  distinguish RPC failures from database errors. Airdrop API shutdown drains
+  in-flight HTTP requests up to `AIRDROP_SHUTDOWN_GRACE_MS` before forcing sockets
   closed, then ends its pool. Signer Service shutdown drains in-flight HTTP
   requests for up to 20 seconds before forcing sockets closed, then ends its
   pool and exits non-zero if the pool fails to close.
 
-`pnpm claim-api` runs the server; `pnpm signer-service` runs the independent
-signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm claim-api import
-<global-dir>`, `pnpm claim-api seed-fixture <global-dir>`, and `pnpm claim-api
+`pnpm airdrop-api` runs the server; `pnpm signer-service` runs the independent
+signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm airdrop-api import
+<global-dir>`, `pnpm airdrop-api seed-fixture <global-dir>`, and `pnpm airdrop-api
 activate <snapshot-id> --approved-by ... --approval-ref ...` handle offline
 lifecycle operations.
 

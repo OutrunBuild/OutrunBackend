@@ -4,7 +4,7 @@ Standalone backend for Outrun verse metrics and the Season 1 airdrop claim
 flow. It is a **sibling of, and fully independent from, the OutrunDapp frontend
 repo** — nothing here imports from OutrunDapp at runtime; metric chain facts
 live in `config/chains.json`, while claim chain configuration comes from
-`CLAIM_*` environment variables.
+`AIRDROP_*` environment variables.
 
 The metrics runtime materializes the values the site displays into Postgres.
 Production target with the OutrunDapp frontend on Vercel keeps the database
@@ -18,7 +18,7 @@ Tunnel + Access:
 - **`POST http://127.0.0.1:4176/recompute`:** token-guarded endpoint that
   refreshes one `(chainId, verseId)` immediately after a write. Vercel reaches
   it through a configurable authenticated Tunnel URL, not loopback.
-- **Season 1 Claim API:** a separate loopback process at `127.0.0.1:4177`
+- **Season 1 Airdrop API:** a separate loopback process at `127.0.0.1:4177`
   serving `/v1/airdrop/*` to the Dapp server through Cloudflare Tunnel +
   Access. It has no browser CORS and does not hold signing keys; the
   independent Signer Service signs and the separate reconcile process fills
@@ -95,7 +95,7 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm format`    | `biome format --write .`                                        | Format only. |
 | `pnpm hooks`     | `lefthook install --force`                                      | Install git hooks into `core.hooksPath` (pre-commit Biome, pre-push verify). |
 | `pnpm migrate`   | `node --env-file-if-exists=.env --env-file-if-exists=.env.local ./node_modules/node-pg-migrate/bin/node-pg-migrate.js up` | Apply SQL migrations. |
-| `pnpm claim-api` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-api.ts` | Run Claim API, or `import`, `seed-fixture`, `activate` snapshots. |
+| `pnpm airdrop-api` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/airdrop-api.ts` | Run Airdrop API, or `import`, `seed-fixture`, `activate` snapshots. |
 | `pnpm signer-service` | `node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts` | Run the independent signing service. |
 | `pnpm claim-reconcile` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-reconcile.ts` | Run finalized-only claim reconciliation (`--once` for one pass). |
 | `pnpm backfill`  | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/backfill.ts`                | Backfill from onchain reads. |
@@ -117,14 +117,14 @@ Required environment variables for the metrics worker:
   subgraph query endpoints, required at runtime.
 
 All optional variables, their defaults, units, and the `config/chains.json`
-manifest rules are in `docs/spec.md#7-configuration`. Claim API, Signer Service
+manifest rules are in `docs/spec.md#7-configuration`. Airdrop API, Signer Service
 and reconciliation variables, production enforcement, and the separate
 `.env.signer` boundary are in `docs/spec.md` §12.
 
 ## Production
 
 Production uses managed Postgres, a metrics VPS running the metrics worker and
-read-only Metrics API, a separate Claim API VPS with reconciliation, and a
+read-only Metrics API, a separate Airdrop API VPS with reconciliation, and a
 private Signer Service VPS with AWS KMS. Backend HTTP services bind loopback
 and are exposed only through Cloudflare Tunnel + Cloudflare Access service
 tokens for the Vercel frontend. The Vercel frontend never connects to
@@ -148,7 +148,7 @@ Postgres advisory lock, so exactly one instance may run. Follow
 `docs/runbook.md` for first deploy, upgrades, rollback, token rotation, backup
 and restore, and the exit-78 duplicate-worker procedure.
 
-The Claim API, Signer Service, and claim reconciliation deploy separately from
+The Airdrop API, Signer Service, and claim reconciliation deploy separately from
 the metrics compose stack. Production requires the split topology, AWS KMS for
 signing, managed Postgres, shared rate limiting, Cloudflare Tunnel + Access for
 the Vercel server-to-server calls, and private service-to-service networking.

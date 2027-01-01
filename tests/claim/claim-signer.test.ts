@@ -124,12 +124,12 @@ describe('createSignerFromConfig', () => {
       createSignerFromConfig({
         provider: 'local',
         environment: 'testnet',
-        localPrivateKeyEnvName: 'CLAIM_SIGNER_EVM_PRIVATE_KEY',
+        localPrivateKeyEnvName: 'AIRDROP_SIGNER_EVM_PRIVATE_KEY',
       }),
-    ).rejects.toThrow(/CLAIM_SIGNER_EVM_PRIVATE_KEY is required/);
+    ).rejects.toThrow(/AIRDROP_SIGNER_EVM_PRIVATE_KEY is required/);
     await expect(
       createSignerFromConfig({ provider: 'local', environment: 'testnet' }),
-    ).rejects.toThrow(/CLAIM_SIGNER_PRIVATE_KEY is required/);
+    ).rejects.toThrow(/AIRDROP_SIGNER_PRIVATE_KEY is required/);
   });
 
   it('requires a KMS key ARN and injected client and defers KMS address reads', async () => {

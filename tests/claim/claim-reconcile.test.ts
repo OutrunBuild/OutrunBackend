@@ -47,10 +47,10 @@ describe('claim reconcile advisory lock', () => {
       async end() {},
     } as unknown as Pool;
     const env = {
-      CLAIM_ENVIRONMENT: 'testnet',
-      CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
-      CLAIM_ETHEREUM_START_BLOCK: '100',
-      CLAIM_BASE_START_BLOCK: '100',
+      AIRDROP_ENVIRONMENT: 'testnet',
+      AIRDROP_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+      AIRDROP_ETHEREUM_START_BLOCK: '100',
+      AIRDROP_BASE_START_BLOCK: '100',
       DATABASE_URL: 'postgres://unused',
     };
     await expect(
@@ -64,23 +64,23 @@ describe('claim reconcile advisory lock', () => {
 describe.skipIf(!databaseUrl)('claim reconcile process', () => {
   const getPool = useDbSuite(CLAIM_TABLES);
 
-  it('uses the advisory lock and runs without Claim API or signer credentials', async () => {
+  it('uses the advisory lock and runs without Airdrop API or signer credentials', async () => {
     const pool = getPool();
     const harness = await createHarness(pool);
     const env = {
-      CLAIM_ENVIRONMENT: 'testnet',
-      CLAIM_APP_DOMAIN: harness.config.appDomain,
-      CLAIM_CAMPAIGN_ID: harness.config.campaignId.toString(),
-      CLAIM_POOL_ID: harness.config.poolId.toString(),
-      CLAIM_SIGNING_ENABLED: 'false',
-      CLAIM_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
-      CLAIM_ETHEREUM_CREDIT: ETH_CREDIT,
-      CLAIM_ETHEREUM_RPC: 'http://unused-ethereum.invalid',
-      CLAIM_ETHEREUM_START_BLOCK: '100',
-      CLAIM_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
-      CLAIM_BASE_CREDIT: BASE_CREDIT,
-      CLAIM_BASE_RPC: 'http://unused-base.invalid',
-      CLAIM_BASE_START_BLOCK: '100',
+      AIRDROP_ENVIRONMENT: 'testnet',
+      AIRDROP_APP_DOMAIN: harness.config.appDomain,
+      AIRDROP_CAMPAIGN_ID: harness.config.campaignId.toString(),
+      AIRDROP_POOL_ID: harness.config.poolId.toString(),
+      AIRDROP_SIGNING_ENABLED: 'false',
+      AIRDROP_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
+      AIRDROP_ETHEREUM_CREDIT: ETH_CREDIT,
+      AIRDROP_ETHEREUM_RPC: 'http://unused-ethereum.invalid',
+      AIRDROP_ETHEREUM_START_BLOCK: '100',
+      AIRDROP_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
+      AIRDROP_BASE_CREDIT: BASE_CREDIT,
+      AIRDROP_BASE_RPC: 'http://unused-base.invalid',
+      AIRDROP_BASE_START_BLOCK: '100',
       DATABASE_URL: databaseUrl,
     };
     const readers = new Map([

@@ -1,12 +1,12 @@
 # AGENTS.md — OutrunBackend
 
-本仓包含 verse 指标 worker 与 Season 1 空投运行时（Claim API、Signer Service、reconcile）。它与 `../OutrunDapp` 是独立兄弟仓，运行时不 import 前端；指标链事实在 `config/chains.json`，Claim 链配置来自 `CLAIM_*`。系统模型只写在 `docs/spec.md`，本文件只放跨仓 ABI、命令、配置不变量和改动静止线。
+本仓包含 verse 指标 worker 与 Season 1 空投运行时（Airdrop API、Signer Service、reconcile）。它与 `../OutrunDapp` 是独立兄弟仓，运行时不 import 前端；指标链事实在 `config/chains.json`，Claim 链配置来自 `AIRDROP_*`。系统模型只写在 `docs/spec.md`，本文件只放跨仓 ABI、命令、配置不变量和改动静止线。
 
 **写作规则：本文件与代码注释只描述当前状态，不写历史、历史决策或遗留语义。代码、测试、文档三者必须对齐；测试是可执行的契约。唯一例外是 `docs/adr/`：它记录决策的理由与历史。**
 
 ## 1. 跨仓契约
 
-Dapp 目标仅经服务端消费三个面：只读 Metrics API、可配置 recompute 端点、Claim API `/v1/airdrop/*`。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12。
+Dapp 目标仅经服务端消费三个面：只读 Metrics API、可配置 recompute 端点、Airdrop API `/v1/airdrop/*`。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12。
 
 **1）只读 Metrics API（生产目标，未落地）。** `../OutrunDapp/lib/data/metrics-repository.ts` 目标经 `OUTRUN_METRICS_API_URL`、`OUTRUN_METRICS_API_TOKEN` 和 Cloudflare Access 调用，降级 `api → graph(search) → live → none`；当前 Dapp 仍直连 Postgres（`db → graph(search) → live → none`）。API 用只读 Postgres 角色并返回不透明游标；Vercel 不得配置 `DATABASE_URL`。
 
@@ -19,7 +19,7 @@ Metrics API 暴露的字段语义和数据库契约：
 
 **2）`POST http://127.0.0.1:4176/recompute`。** 默认回环监听（容器内 `RECOMPUTE_HOST=0.0.0.0`，宿主只发布 `127.0.0.1:4176`）；token 恒时比较且不记日志。契约在 `src/recompute.ts`、`contracts/recompute.json`、`tests/contracts/`：header `x-recompute-token`，body `{ chainId: number, verseId: string }`，成功 `200 { ok: true }`。生产经 `OUTRUN_RECOMPUTE_URL`、`RECOMPUTE_TOKEN` 和 Cloudflare Access 调用（目标；当前 Dapp 客户端仍硬编码 127.0.0.1:4176）；客户端超时 2.5s、失败不抛。
 
-**3）Claim API。** 监听 `127.0.0.1:4177`，生产由本机 `cloudflared` 经 Tunnel + Access 暴露 `/v1/airdrop/*`。它不持有私钥；签名走独立 Signer Service，回执由 `claim-reconcile` 补齐。路径、字段、错误码和状态枚举是跨仓 ABI。完整边界见 `docs/spec.md` §12。
+**3）Airdrop API。** 监听 `127.0.0.1:4177`，生产由本机 `cloudflared` 经 Tunnel + Access 暴露 `/v1/airdrop/*`。它不持有私钥；签名走独立 Signer Service，回执由 `claim-reconcile` 补齐。路径、字段、错误码和状态枚举是跨仓 ABI。完整边界见 `docs/spec.md` §12。
 
 规则：
 
@@ -56,7 +56,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`） |
 | 安装 git hooks | `pnpm hooks`（`lefthook install --force`，尊重 `core.hooksPath`；pre-commit Biome + pre-push verify） |
 | 应用迁移 | `pnpm migrate` |
-| Claim 进程 | `pnpm claim-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
+| Airdrop 进程 | `pnpm airdrop-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
 | Referral 进程/灾备 | `pnpm referral-api`（4178）、`pnpm referral:backup`、`pnpm referral:restore` |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
@@ -68,7 +68,7 @@ pnpm dev                      # node --watch src/worker.ts
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
 - 测试按域放在 `tests/`（`tests/price/`、`tests/structure/`、`tests/worker/`、`tests/reconcile/`、`tests/treasury/`、`tests/rollup/`、`tests/properties/`、`tests/contracts/`、`tests/claim/`），跨域套件在顶层（如 `tests/derive.test.ts`、`tests/recompute.test.ts`、`tests/migrations.test.ts`、`tests/docs.test.ts`）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
 - 所有 runtime 脚本按顺序读 `.env` 和 `.env.local`（后者覆盖前者；`.env.local` 是本地私有、已被 gitignore），没有 dotenv 依赖。
-- 指标 worker 必需 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。Claim 运行时配置与生产强制项见 `docs/spec.md` §12；Signer 只读 `.env.signer` 与 `.env.signer.local`。
+- 指标 worker 必需 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。空投运行时配置与生产强制项见 `docs/spec.md` §12；Signer 只读 `.env.signer` 与 `.env.signer.local`。
 - 本地/自托管用 `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait`；生产托管 Postgres 不运行 compose Postgres。recompute 仅发布 `127.0.0.1:4176:4176`；entrypoint 把退出码 78 映射为 0。部署单实例、先停旧再起新，supervisor 不自动重启 78（`docs/spec.md` §8–§9）。
 
 ## 3. 进程边界与 lane 归属
@@ -80,7 +80,7 @@ pnpm dev                      # node --watch src/worker.ts
 | `src/backfill.ts` | 独立 CLI，走自己的可恢复 cursor `sync_state.backfill_cursor`，与实时 watermark 解耦。 |
 | `src/health.ts` + `src/health/` | 只读快照：`snapshot.ts` 生成报告，`parse.ts` 解析心跳 note，`records.ts` 写状态记录。 |
 | `src/recompute.ts` | 单 verse 的写后刷新端点，内部跑真实 lane，不做指标数学。 |
-| `src/claim-api.ts`、`src/signer-service.ts`、`src/claim-reconcile.ts` | 独立 Claim API（4177）、Signer Service（4180）和 finalized 扫链进程；边界见 `docs/spec.md` §12。 |
+| `src/airdrop-api.ts`、`src/signer-service.ts`、`src/claim-reconcile.ts` | 独立 Airdrop API（4177）、Signer Service（4180）和 finalized 扫链进程；边界见 `docs/spec.md` §12。 |
 | `src/seed.ts` | 合成种子；默认拒绝非本地库。 |
 | `src/config.ts` | 启动时用 zod 校验 ENV 与 `chains.json`，失败抛 `ConfigError`。 |
 

@@ -22,8 +22,8 @@ function parseNonNegativeIntegerEnv(
 
 export function parseReconcileIntervalMs(env: Record<string, string | undefined>): number | null {
   const intervalMs = parseNonNegativeIntegerEnv(
-    env.CLAIM_RECONCILE_INTERVAL_MS,
-    'CLAIM_RECONCILE_INTERVAL_MS',
+    env.AIRDROP_RECONCILE_INTERVAL_MS,
+    'AIRDROP_RECONCILE_INTERVAL_MS',
     60_000,
   );
   return intervalMs === 0 ? null : intervalMs;

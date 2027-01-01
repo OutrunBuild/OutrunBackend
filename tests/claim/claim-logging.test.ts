@@ -229,7 +229,7 @@ describe('claim reconciliation logging', () => {
     const sourceRoot = fileURLToPath(new URL('../../src', import.meta.url));
     const files = [
       ...readdirSync(join(sourceRoot, 'claim')).map((name) => join(sourceRoot, 'claim', name)),
-      join(sourceRoot, 'claim-api.ts'),
+      join(sourceRoot, 'airdrop-api.ts'),
     ].filter((path) => path.endsWith('.ts'));
     for (const file of files) {
       const text = readFileSync(file, 'utf8');
@@ -241,7 +241,7 @@ describe('claim reconciliation logging', () => {
     expect(serviceSource).toContain('errorMessageOf(error)');
     const serverSource = readFileSync(join(sourceRoot, 'claim', 'server.ts'), 'utf8');
     expect(serverSource).toContain('errorMessageOf(error)');
-    const apiSource = readFileSync(join(sourceRoot, 'claim-api.ts'), 'utf8');
+    const apiSource = readFileSync(join(sourceRoot, 'airdrop-api.ts'), 'utf8');
     expect(apiSource).toContain('errorMessageOf(error)');
   });
 });

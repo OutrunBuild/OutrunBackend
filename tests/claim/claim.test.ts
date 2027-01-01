@@ -16,7 +16,7 @@ import {
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
 
-describe.skipIf(!databaseUrl)('claim API end-to-end', () => {
+describe.skipIf(!databaseUrl)('Airdrop API end-to-end', () => {
   const getPool = useDbSuite(CLAIM_TABLES);
 
   it('validates the shared fixture and serves account state over HTTP', async () => {
