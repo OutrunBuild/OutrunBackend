@@ -1,0 +1,15 @@
+[Unit]
+Description=OutrunBackend referral_codes R2 disaster-recovery backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Edit these paths and the user for the deployment host.
+WorkingDirectory=/opt/outrun-backend
+EnvironmentFile=/opt/outrun-backend/.env
+ExecStart=/usr/bin/env node scripts/referral-backup.ts backup
+User=outrun
+Group=outrun
+Nice=10
+TimeoutStartSec=120

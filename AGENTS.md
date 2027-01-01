@@ -57,6 +57,7 @@ pnpm dev                      # node --watch src/worker.ts
 | 安装 git hooks | `pnpm hooks`（`lefthook install --force`，尊重 `core.hooksPath`；pre-commit Biome + pre-push verify） |
 | 应用迁移 | `pnpm migrate` |
 | Claim 进程 | `pnpm claim-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
+| Referral 进程/灾备 | `pnpm referral-api`（4178）、`pnpm referral:backup`、`pnpm referral:restore` |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
 | 健康告警 | `pnpm health:alert`（healthchecks.io ping；可选 webhook/Telegram；`--dry-run`） |

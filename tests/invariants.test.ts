@@ -132,7 +132,12 @@ describe('checkCrossRepo', () => {
     );
     write('OutrunDapp/lib/web3/chains.ts', "export { TESTNET_CHAIN_IDS } from './chain-ids';\n");
     write('OutrunDapp/deployments/1.json', JSON.stringify({ chainId: 1, contracts }));
-    for (const name of ['recompute.json', 'heartbeat-note.json', 'schema.json']) {
+    for (const name of [
+      'recompute.json',
+      'heartbeat-note.json',
+      'schema.json',
+      'referral-api.json',
+    ]) {
       write(`contracts/${name}`, '{"fixture":true}');
       write(`OutrunDapp/contracts/outrun-backend/${name}`, '{"fixture":true}');
     }

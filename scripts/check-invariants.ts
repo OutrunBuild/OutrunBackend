@@ -19,6 +19,8 @@ const LANE_SET: ReadonlySet<string> = new Set(LANES);
 
 /** JSON fixtures vendored by the frontend under contracts/outrun-backend/. */
 const CONTRACT_FILES = ['recompute.json', 'heartbeat-note.json', 'schema.json'] as const;
+/** Fixtures checked for exact parity whenever mirrored into the frontend checkout. */
+const OPTIONAL_CONTRACT_FILES = ['referral-api.json'] as const;
 
 // Money/verse identifiers. Counts, chain ids, timestamps, and token decimals
 // are not money and stay allowed.
@@ -312,6 +314,23 @@ export function checkCrossRepo(
       problems.push(`frontend contracts/outrun-backend/${name} is missing`);
       continue;
     }
+    const backendJson: unknown = JSON.parse(readFileSync(backendPath, 'utf8'));
+    const frontendJson: unknown = JSON.parse(readFileSync(frontendPath, 'utf8'));
+    if (canonicalJson(backendJson) !== canonicalJson(frontendJson)) {
+      problems.push(
+        `contracts/${name} differs from frontend contracts/outrun-backend/${name}; re-copy the backend fixture`,
+      );
+    }
+  }
+
+  for (const name of OPTIONAL_CONTRACT_FILES) {
+    const backendPath = join(root, 'contracts', name);
+    const frontendPath = join(frontendRoot, 'contracts', 'outrun-backend', name);
+    if (!existsSync(backendPath)) {
+      problems.push(`backend contracts/${name} is missing`);
+      continue;
+    }
+    if (!existsSync(frontendPath)) continue;
     const backendJson: unknown = JSON.parse(readFileSync(backendPath, 'utf8'));
     const frontendJson: unknown = JSON.parse(readFileSync(frontendPath, 'utf8'));
     if (canonicalJson(backendJson) !== canonicalJson(frontendJson)) {
