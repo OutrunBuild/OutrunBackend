@@ -39,22 +39,22 @@ function claimEnv(
   extra: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
   return {
-    CLAIM_ENVIRONMENT: 'testnet',
-    CLAIM_API_TOKEN: API_TOKEN,
-    CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
-    CLAIM_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
-    CLAIM_ETHEREUM_CREDIT: ETH_CREDIT,
-    CLAIM_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
-    CLAIM_BASE_CREDIT: BASE_CREDIT,
-    CLAIM_ETHEREUM_START_BLOCK: '100',
-    CLAIM_BASE_START_BLOCK: '200',
+    AIRDROP_ENVIRONMENT: 'testnet',
+    AIRDROP_API_TOKEN: API_TOKEN,
+    AIRDROP_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+    AIRDROP_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
+    AIRDROP_ETHEREUM_CREDIT: ETH_CREDIT,
+    AIRDROP_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
+    AIRDROP_BASE_CREDIT: BASE_CREDIT,
+    AIRDROP_ETHEREUM_START_BLOCK: '100',
+    AIRDROP_BASE_START_BLOCK: '200',
     ...extra,
   };
 }
 
 describe('finding repro: D06 blank signer address env', () => {
-  it('does not turn a whitespace CLAIM_SIGNER_EVM_ADDRESS into the invalid expected address 0x', () => {
-    const config = loadClaimConfig(claimEnv({ CLAIM_SIGNER_EVM_ADDRESS: '   ' }));
+  it('does not turn a whitespace AIRDROP_SIGNER_EVM_ADDRESS into the invalid expected address 0x', () => {
+    const config = loadClaimConfig(claimEnv({ AIRDROP_SIGNER_EVM_ADDRESS: '   ' }));
     expect(config.expectedEvmSignerAddress).toBeUndefined();
   });
 });
@@ -63,7 +63,7 @@ describe('finding repro: D09 claim-reconcile skips chain RPC URL validation', ()
   it('rejects an http chain RPC URL in production when building the claim policy config', () => {
     const env = claimEnv({
       NODE_ENV: 'production',
-      CLAIM_ETHEREUM_RPC: 'http://rpc.internal',
+      AIRDROP_ETHEREUM_RPC: 'http://rpc.internal',
     });
     expect(() => loadClaimPolicyConfig(env)).toThrow(ClaimConfigError);
   });

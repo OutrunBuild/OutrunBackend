@@ -348,7 +348,7 @@ function mapInfraError(error: unknown): unknown {
     code === '40001' ||
     /timeout exceeded when trying to connect/i.test(message)
   ) {
-    return new ClaimError('RATE_LIMITED', 'claim service is busy; retry', { retryAfter: 1 });
+    return new ClaimError('RATE_LIMITED', 'airdrop service is busy; retry', { retryAfter: 1 });
   }
   return error;
 }

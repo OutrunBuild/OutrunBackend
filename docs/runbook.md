@@ -12,13 +12,13 @@ is the separate manual batch writer.
 Production target with the OutrunDapp frontend on Vercel uses managed Postgres
 instead of this compose Postgres container. The metrics VPS runs the worker,
 the read-only Metrics API and the recompute endpoint behind Cloudflare Tunnel +
-Access. The Claim API and Signer Service run on separate VPS boundaries. The
+Access. The Airdrop API and Signer Service run on separate VPS boundaries. The
 Vercel frontend receives no `DATABASE_URL` and calls only the authenticated
 backend API hostnames. The read-only Metrics API and remote recompute client
 are implementation targets; until they land, the direct read-only Postgres
 adapter remains local/self-hosted only.
 
-The Season 1 Claim API, Signer Service, and claim reconciliation run in
+The Season 1 Airdrop API, Signer Service, and claim reconciliation run in
 separate processes with separate deployment and production requirements. See
 `docs/spec.md` §12 and
 `../Operation/sop/2026-12-28-season1-claim-deployment-and-resources.md`.

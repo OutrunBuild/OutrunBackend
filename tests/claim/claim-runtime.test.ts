@@ -10,7 +10,7 @@ import {
   parseStartupCacheMs,
   runCli,
   type ClaimRuntimeFactory,
-} from '../../src/claim-api.ts';
+} from '../../src/airdrop-api.ts';
 import { buildClaimReconcileRuntime } from '../../src/claim-reconcile.ts';
 import type { ChainReader } from '../../src/claim/chain.ts';
 import { ClaimConfigError } from '../../src/claim/config.ts';
@@ -74,16 +74,16 @@ function fakeLog(): Logger & { warnings: unknown[]; infos: unknown[] } {
 
 function baseRuntimeEnv(overrides: Record<string, string | undefined> = {}) {
   return {
-    CLAIM_ENVIRONMENT: 'testnet',
-    CLAIM_API_TOKEN: API_TOKEN,
-    CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+    AIRDROP_ENVIRONMENT: 'testnet',
+    AIRDROP_API_TOKEN: API_TOKEN,
+    AIRDROP_APP_DOMAIN: 'airdrop-testnet.outrun.local',
     DATABASE_URL: 'postgres:///outrun?host=/var/run/postgresql',
-    CLAIM_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
-    CLAIM_ETHEREUM_CREDIT: ETH_CREDIT,
-    CLAIM_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
-    CLAIM_BASE_CREDIT: BASE_CREDIT,
-    CLAIM_ETHEREUM_START_BLOCK: '100',
-    CLAIM_BASE_START_BLOCK: '200',
+    AIRDROP_ETHEREUM_DISTRIBUTOR: ETH_DISTRIBUTOR,
+    AIRDROP_ETHEREUM_CREDIT: ETH_CREDIT,
+    AIRDROP_BASE_DISTRIBUTOR: BASE_DISTRIBUTOR,
+    AIRDROP_BASE_CREDIT: BASE_CREDIT,
+    AIRDROP_ETHEREUM_START_BLOCK: '100',
+    AIRDROP_BASE_START_BLOCK: '200',
     ...overrides,
   };
 }
@@ -177,7 +177,7 @@ describe('buildSigner', () => {
       message: 'claim signer is unavailable',
     });
     const invalid = await buildSigner(
-      { CLAIM_SIGNER_VOUCHER_PRIVATE_KEY: '0x1234' },
+      { AIRDROP_SIGNER_VOUCHER_PRIVATE_KEY: '0x1234' },
       'voucher',
       localConfig as never,
       log as unknown as Logger,
@@ -221,7 +221,7 @@ describe('buildSigner', () => {
       signerProvider: 'local' as const,
     };
     const signer = await buildSigner(
-      { CLAIM_SIGNER_EVM_PRIVATE_KEY: evmKey },
+      { AIRDROP_SIGNER_EVM_PRIVATE_KEY: evmKey },
       'evm',
       config as never,
       fakeLog() as unknown as Logger,
@@ -272,49 +272,54 @@ describe('buildSigner', () => {
 });
 
 describe('buildClaimRuntime and CLI', () => {
-  it('parses claim api timing env strictly and trims empty values to defaults', () => {
+  it('parses airdrop api timing env strictly and trims empty values to defaults', () => {
     expect(parseReconcileIntervalMs({})).toBe(60_000);
-    expect(parseReconcileIntervalMs({ CLAIM_RECONCILE_INTERVAL_MS: '' })).toBe(60_000);
-    expect(parseReconcileIntervalMs({ CLAIM_RECONCILE_INTERVAL_MS: '   ' })).toBe(60_000);
-    expect(parseReconcileIntervalMs({ CLAIM_RECONCILE_INTERVAL_MS: '0' })).toBeNull();
-    expect(parseReconcileIntervalMs({ CLAIM_RECONCILE_INTERVAL_MS: '2500' })).toBe(2500);
+    expect(parseReconcileIntervalMs({ AIRDROP_RECONCILE_INTERVAL_MS: '' })).toBe(60_000);
+    expect(parseReconcileIntervalMs({ AIRDROP_RECONCILE_INTERVAL_MS: '   ' })).toBe(60_000);
+    expect(parseReconcileIntervalMs({ AIRDROP_RECONCILE_INTERVAL_MS: '0' })).toBeNull();
+    expect(parseReconcileIntervalMs({ AIRDROP_RECONCILE_INTERVAL_MS: '2500' })).toBe(2500);
     for (const bad of ['0x10', '-1', '1.5', 'abc']) {
-      expect(() => parseReconcileIntervalMs({ CLAIM_RECONCILE_INTERVAL_MS: bad })).toThrow(
-        /CLAIM_RECONCILE_INTERVAL_MS/,
+      expect(() => parseReconcileIntervalMs({ AIRDROP_RECONCILE_INTERVAL_MS: bad })).toThrow(
+        /AIRDROP_RECONCILE_INTERVAL_MS/,
       );
     }
 
     expect(parseShutdownGraceMs({})).toBe(20_000);
-    expect(parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '' })).toBe(20_000);
-    expect(parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '   ' })).toBe(20_000);
-    expect(parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '0' })).toBe(0);
-    expect(parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '1500' })).toBe(1500);
-    expect(() => parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '0x10' })).toThrow(
-      /CLAIM_SHUTDOWN_GRACE_MS/,
+    expect(parseShutdownGraceMs({ AIRDROP_SHUTDOWN_GRACE_MS: '' })).toBe(20_000);
+    expect(parseShutdownGraceMs({ AIRDROP_SHUTDOWN_GRACE_MS: '   ' })).toBe(20_000);
+    expect(parseShutdownGraceMs({ AIRDROP_SHUTDOWN_GRACE_MS: '0' })).toBe(0);
+    expect(parseShutdownGraceMs({ AIRDROP_SHUTDOWN_GRACE_MS: '1500' })).toBe(1500);
+    expect(() => parseShutdownGraceMs({ AIRDROP_SHUTDOWN_GRACE_MS: '0x10' })).toThrow(
+      /AIRDROP_SHUTDOWN_GRACE_MS/,
     );
-    expect(() => parseShutdownGraceMs({ CLAIM_SHUTDOWN_GRACE_MS: '-1' })).toThrow(ClaimConfigError);
+    expect(() => parseShutdownGraceMs({ AIRDROP_SHUTDOWN_GRACE_MS: '-1' })).toThrow(
+      ClaimConfigError,
+    );
 
     expect(parseStartupCacheMs({})).toBe(30_000);
-    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '' })).toBe(30_000);
-    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '   ' })).toBe(30_000);
-    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '0' })).toBe(0);
-    expect(parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '2500' })).toBe(2500);
-    expect(() => parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: 'abc' })).toThrow(
-      /CLAIM_STARTUP_CACHE_MS/,
+    expect(parseStartupCacheMs({ AIRDROP_STARTUP_CACHE_MS: '' })).toBe(30_000);
+    expect(parseStartupCacheMs({ AIRDROP_STARTUP_CACHE_MS: '   ' })).toBe(30_000);
+    expect(parseStartupCacheMs({ AIRDROP_STARTUP_CACHE_MS: '0' })).toBe(0);
+    expect(parseStartupCacheMs({ AIRDROP_STARTUP_CACHE_MS: '2500' })).toBe(2500);
+    expect(() => parseStartupCacheMs({ AIRDROP_STARTUP_CACHE_MS: 'abc' })).toThrow(
+      /AIRDROP_STARTUP_CACHE_MS/,
     );
-    expect(() => parseStartupCacheMs({ CLAIM_STARTUP_CACHE_MS: '-1' })).toThrow(ClaimConfigError);
+    expect(() => parseStartupCacheMs({ AIRDROP_STARTUP_CACHE_MS: '-1' })).toThrow(ClaimConfigError);
   });
 
   it('validates all timing env before creating pools, runtimes or starting the server', async () => {
     const startupCreatePool = vi.fn((_databaseUrl: string) => fakePool());
     await expect(
-      buildClaimRuntime(baseRuntimeEnv({ CLAIM_STARTUP_CACHE_MS: 'abc' }), fakeLog(), {
+      buildClaimRuntime(baseRuntimeEnv({ AIRDROP_STARTUP_CACHE_MS: 'abc' }), fakeLog(), {
         createPool: startupCreatePool,
       }),
     ).rejects.toBeInstanceOf(ClaimConfigError);
     expect(startupCreatePool).not.toHaveBeenCalled();
 
-    for (const badEnv of [{ CLAIM_SHUTDOWN_GRACE_MS: '-1' }, { CLAIM_STARTUP_CACHE_MS: 'abc' }]) {
+    for (const badEnv of [
+      { AIRDROP_SHUTDOWN_GRACE_MS: '-1' },
+      { AIRDROP_STARTUP_CACHE_MS: 'abc' },
+    ]) {
       const createPool = vi.fn((_databaseUrl: string) => fakePool());
       const start = vi.fn(async () => 0);
       const runtimeFactory = vi.fn(async () => ({
@@ -337,11 +342,11 @@ describe('buildClaimRuntime and CLI', () => {
     const evmAddress = privateKeyToAccount(evmKey).address.toLowerCase() as `0x${string}`;
     const voucherAddress = privateKeyToAccount(voucherKey).address.toLowerCase() as `0x${string}`;
     const env = baseRuntimeEnv({
-      CLAIM_SIGNING_ENABLED: 'true',
-      CLAIM_SIGNER_EVM_PRIVATE_KEY: evmKey,
-      CLAIM_SIGNER_VOUCHER_PRIVATE_KEY: voucherKey,
-      CLAIM_SIGNER_EVM_ADDRESS: evmAddress,
-      CLAIM_SIGNER_VOUCHER_ADDRESS: voucherAddress,
+      AIRDROP_SIGNING_ENABLED: 'true',
+      AIRDROP_SIGNER_EVM_PRIVATE_KEY: evmKey,
+      AIRDROP_SIGNER_VOUCHER_PRIVATE_KEY: voucherKey,
+      AIRDROP_SIGNER_EVM_ADDRESS: evmAddress,
+      AIRDROP_SIGNER_VOUCHER_ADDRESS: voucherAddress,
     });
     const chains = buildChains(evmAddress, voucherAddress);
     const pool = fakePool();
@@ -369,7 +374,7 @@ describe('buildClaimRuntime and CLI', () => {
   });
 
   it('creates and ends its own pool when none is injected', async () => {
-    const env = baseRuntimeEnv({ CLAIM_SIGNING_ENABLED: 'false' });
+    const env = baseRuntimeEnv({ AIRDROP_SIGNING_ENABLED: 'false' });
     const runtime = await buildClaimRuntime(env, fakeLog(), { readers: new Map() });
     expect(runtime.config.signingEnabled).toBe(false);
     await runtime.service.pool.end();
@@ -379,7 +384,7 @@ describe('buildClaimRuntime and CLI', () => {
     const pool = fakePool();
     const createPool = vi.fn((_databaseUrl: string) => pool);
     const runtime = await buildClaimRuntime(
-      baseRuntimeEnv({ CLAIM_SIGNING_ENABLED: 'false' }),
+      baseRuntimeEnv({ AIRDROP_SIGNING_ENABLED: 'false' }),
       fakeLog(),
       { createPool, readers: new Map() },
     );
@@ -388,14 +393,14 @@ describe('buildClaimRuntime and CLI', () => {
     await runtime.service.pool.end();
   });
 
-  it('builds the reconcile runtime without Claim API credentials or signer access', async () => {
+  it('builds the reconcile runtime without Airdrop API credentials or signer access', async () => {
     const pool = fakePool();
     const runtime = await buildClaimReconcileRuntime(
       baseRuntimeEnv({
-        CLAIM_API_TOKEN: undefined,
-        CLAIM_SIGNER_PROVIDER: 'signer-service',
-        CLAIM_SIGNER_SERVICE_URL: undefined,
-        CLAIM_SIGNER_SERVICE_TOKEN: undefined,
+        AIRDROP_API_TOKEN: undefined,
+        AIRDROP_SIGNER_PROVIDER: 'signer-service',
+        AIRDROP_SIGNER_SERVICE_URL: undefined,
+        AIRDROP_SIGNER_SERVICE_TOKEN: undefined,
       }),
       fakeLog(),
       { pool, readers: new Map() },
@@ -669,7 +674,7 @@ describe('buildClaimRuntime and CLI', () => {
     expect(runServe).toHaveBeenCalledOnce();
 
     await expect(runCli(['unknown'], baseRuntimeEnv())).rejects.toThrow(
-      /unknown claim-api command/,
+      /unknown airdrop-api command/,
     );
     await expect(runCli(['import'], baseRuntimeEnv())).rejects.toThrow(/usage: import/);
     await expect(runCli(['seed-fixture'], baseRuntimeEnv())).rejects.toThrow(/usage: seed-fixture/);
@@ -709,7 +714,7 @@ describe('buildClaimRuntime and CLI', () => {
         ['seed-fixture', FIXTURE_GLOBAL],
         baseRuntimeEnv({
           DATABASE_URL: 'postgres://db.example.com/outrun',
-          CLAIM_FIXTURE_ALLOW_REMOTE: '1',
+          AIRDROP_FIXTURE_ALLOW_REMOTE: '1',
         }),
         { createPool: envAllowPool },
       ),
@@ -722,7 +727,7 @@ describe('buildClaimRuntime and CLI', () => {
         ['seed-fixture', FIXTURE_GLOBAL],
         baseRuntimeEnv({
           DATABASE_URL: 'postgres:///outrun?host=/var/run/postgresql',
-          CLAIM_FIXTURE_MANIFEST_SHA256: 'a'.repeat(64),
+          AIRDROP_FIXTURE_MANIFEST_SHA256: 'a'.repeat(64),
         }),
         { createPool: badShaPool },
       ),
@@ -747,16 +752,16 @@ describe('buildClaimRuntime and CLI', () => {
         throw sentinel;
       });
       await expect(
-        runCli(['import', prodDir], baseRuntimeEnv({ CLAIM_ENVIRONMENT: '' }), {
+        runCli(['import', prodDir], baseRuntimeEnv({ AIRDROP_ENVIRONMENT: '' }), {
           createPool: blankEnvPool,
         }),
       ).rejects.toThrow(sentinel);
       expect(blankEnvPool).toHaveBeenCalledOnce();
       await expect(
-        runCli(['import', prodDir], baseRuntimeEnv({ CLAIM_ENVIRONMENT: 'mainnet' }), {
+        runCli(['import', prodDir], baseRuntimeEnv({ AIRDROP_ENVIRONMENT: 'mainnet' }), {
           createPool: vi.fn(),
         }),
-      ).rejects.toThrow(/CLAIM_ENVIRONMENT must be testnet/);
+      ).rejects.toThrow(/AIRDROP_ENVIRONMENT must be testnet/);
       await expect(
         runCli(['import', prodDir, '--environment', 'mainnet'], baseRuntimeEnv(), {
           createPool: vi.fn(),
@@ -773,10 +778,10 @@ describe('buildClaimRuntime and CLI', () => {
       await expect(
         runCli(
           ['activate', '1', '--approved-by', 'ops', '--approval-ref', 'TICKET-1'],
-          baseRuntimeEnv({ CLAIM_ENVIRONMENT: 'mainnet' }),
+          baseRuntimeEnv({ AIRDROP_ENVIRONMENT: 'mainnet' }),
           { createPool: vi.fn() },
         ),
-      ).rejects.toThrow(/CLAIM_ENVIRONMENT must be testnet/);
+      ).rejects.toThrow(/AIRDROP_ENVIRONMENT must be testnet/);
     } finally {
       cleanupDir(prodDir);
     }
@@ -943,9 +948,9 @@ describe('buildClaimRuntime and CLI', () => {
     await runCli(
       ['activate', '1'],
       baseRuntimeEnv({
-        CLAIM_APPROVED_BY: 'env-ops',
-        CLAIM_APPROVAL_REF: 'env-ref',
-        CLAIM_CAMPAIGN_ID: '1',
+        AIRDROP_APPROVED_BY: 'env-ops',
+        AIRDROP_APPROVAL_REF: 'env-ref',
+        AIRDROP_CAMPAIGN_ID: '1',
       }),
       {
         createPool: () =>
@@ -960,16 +965,16 @@ describe('buildClaimRuntime and CLI', () => {
     expect(ended).toHaveBeenCalled();
   });
 
-  it('rejects an invalid CLAIM_CAMPAIGN_ID on activate before opening a pool', async () => {
+  it('rejects an invalid AIRDROP_CAMPAIGN_ID on activate before opening a pool', async () => {
     for (const campaignId of ['0', 'abc', '1'.repeat(79), '9'.repeat(78), '']) {
       const createPool = vi.fn();
       await expect(
         runCli(
           ['activate', '1', '--approved-by', 'ops', '--approval-ref', 'TICKET-1'],
-          baseRuntimeEnv({ CLAIM_CAMPAIGN_ID: campaignId }),
+          baseRuntimeEnv({ AIRDROP_CAMPAIGN_ID: campaignId }),
           { createPool, print: vi.fn() },
         ),
-        `CLAIM_CAMPAIGN_ID=${campaignId}`,
+        `AIRDROP_CAMPAIGN_ID=${campaignId}`,
       ).rejects.toThrow(ClaimConfigError);
       expect(createPool).not.toHaveBeenCalled();
     }

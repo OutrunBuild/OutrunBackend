@@ -53,7 +53,7 @@ server runtime. In production the caller is a Vercel server function.
   authentication and `x-recompute-token` succeed. The endpoint is not exposed
   as an unauthenticated public API.
 - The cross-repo read surface is the authenticated, read-only Metrics API plus
-  the separate Claim API. The site never receives direct Postgres credentials.
+  the separate Airdrop API. The site never receives direct Postgres credentials.
 
 ## Secrets and `.env`
 

@@ -324,7 +324,7 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
         }
         if (inFlight.size > maxInFlight) {
           rateLimitResult = 'global_limited';
-          throw new ClaimError('RATE_LIMITED', 'claim service is busy', {
+          throw new ClaimError('RATE_LIMITED', 'airdrop service is busy', {
             retryAfter: 1,
           });
         }
@@ -558,7 +558,7 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
               clientIp,
               error: errorMessageOf(error),
             },
-            'claim api request crashed',
+            'airdrop api request crashed',
           );
           sendJson(
             res,
@@ -591,7 +591,7 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
               errorCode,
               durationMs: Date.now() - startedAt,
             },
-            'claim api request',
+            'airdrop api request',
           );
         }
       }
@@ -600,7 +600,7 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
 
   const server = createServer((req, res) => {
     const task = handler(req, res).catch((error: unknown) => {
-      log?.error({ error: errorMessageOf(error) }, 'claim api unhandled error');
+      log?.error({ error: errorMessageOf(error) }, 'airdrop api unhandled error');
       if (!res.headersSent)
         sendJson(res, 500, {
           error: { code: 'INTERNAL_ERROR', message: 'internal error', details: {} },
@@ -649,7 +649,7 @@ export function createClaimServer(deps: ClaimServerDeps): ClaimServer {
       });
       const address = server.address();
       if (address === null || typeof address === 'string') {
-        throw new Error('claim server did not report its bound address');
+        throw new Error('airdrop server did not report its bound address');
       }
       return address.port;
     },

@@ -6,7 +6,7 @@ import type { Pool } from 'pg';
 import type { Hex } from 'viem';
 import { describe, expect, it, vi } from 'vitest';
 
-import { shutdownClaimApi } from '../../src/claim-api.ts';
+import { shutdownAirdropApi } from '../../src/airdrop-api.ts';
 import { startReconcileLoop } from '../../src/claim/reconcile-loop.ts';
 import type { ClaimServer } from '../../src/claim/server.ts';
 import { runSignerService } from '../../src/signer-service.ts';
@@ -155,10 +155,10 @@ describe('runSignerService shutdown', () => {
     try {
       await runSignerService(
         {
-          CLAIM_ENVIRONMENT: 'testnet',
-          CLAIM_APP_DOMAIN: 'airdrop-testnet.outrun.local',
-          CLAIM_ETHEREUM_START_BLOCK: '100',
-          CLAIM_BASE_START_BLOCK: '200',
+          AIRDROP_ENVIRONMENT: 'testnet',
+          AIRDROP_APP_DOMAIN: 'airdrop-testnet.outrun.local',
+          AIRDROP_ETHEREUM_START_BLOCK: '100',
+          AIRDROP_BASE_START_BLOCK: '200',
           DATABASE_URL: 'postgres://unused',
           SIGNER_SERVICE_TOKEN: 's'.repeat(40),
           SIGNER_SERVICE_PORT: String(port),
@@ -197,7 +197,7 @@ describe('runSignerService shutdown', () => {
   });
 });
 
-describe('shutdownClaimApi', () => {
+describe('shutdownAirdropApi', () => {
   it('drains the server, ends the pool and is idempotent', async () => {
     const closeGate = deferred<void>();
     const server = fakeServer(async () => await closeGate.promise);
@@ -209,8 +209,8 @@ describe('shutdownClaimApi', () => {
       graceMs: 500,
       log,
     };
-    const first = shutdownClaimApi(deps);
-    const second = shutdownClaimApi(deps);
+    const first = shutdownAirdropApi(deps);
+    const second = shutdownAirdropApi(deps);
     expect(first).toBe(second);
     let settled = false;
     void first.then(() => {
@@ -234,7 +234,7 @@ describe('shutdownClaimApi', () => {
     };
     const log = fakeLog();
     const started = Date.now();
-    await shutdownClaimApi({
+    await shutdownAirdropApi({
       server,
       pool,
       graceMs: 25,
