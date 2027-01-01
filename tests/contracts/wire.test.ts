@@ -7,6 +7,21 @@ import { describe, expect, it } from 'vitest';
 
 import { parseWorkerLaneErrors } from '../../src/health/parse.ts';
 import {
+  CREATE_REFERRAL_CODE_TYPES,
+  DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS,
+  REFERRAL_CREATE_ACTION,
+  REFERRAL_DOMAIN_NAME,
+  REFERRAL_DOMAIN_VERSION,
+  REFERRAL_MAX_DEADLINE_SKEW_SECONDS,
+} from '../../src/referral/auth.ts';
+import {
+  REFERRAL_CODE_ALPHABET,
+  REFERRAL_CODE_LENGTH,
+  REFERRAL_CODE_PATTERN,
+} from '../../src/referral/code.ts';
+import { REFERRAL_API_BASE_PATH, REFERRAL_API_PORT } from '../../src/referral/config.ts';
+import { REFERRAL_ERROR_CODES } from '../../src/referral/errors.ts';
+import {
   bodySchema,
   RECOMPUTE_PATH,
   RECOMPUTE_PORT,
@@ -78,5 +93,49 @@ describe('worker heartbeat note contract', () => {
   it('parses the failed fixture into lane errors', () => {
     const errors = parseWorkerLaneErrors(JSON.stringify(contract.failed));
     expect(Object.fromEntries(errors)).toEqual({ price: 'graph timeout' });
+  });
+});
+
+interface ReferralApiContract {
+  port: number;
+  basePath: string;
+  code: {
+    alphabet: string;
+    length: number;
+    pattern: string;
+  };
+  eip712: {
+    domainName: string;
+    domainVersion: string;
+    primaryType: string;
+    action: string;
+    maxDeadlineSkewSeconds: number;
+    defaultAllowedChainIds: number[];
+    types: {
+      CreateReferralCode: Array<{ name: string; type: string }>;
+    };
+  };
+  errorCodes: string[];
+}
+
+describe('referral api wire contract', () => {
+  const contract = readContract<ReferralApiContract>('referral-api.json');
+
+  it('matches server constants, code grammar, EIP-712 schema, and error codes', () => {
+    expect(contract.port).toBe(REFERRAL_API_PORT);
+    expect(contract.basePath).toBe(REFERRAL_API_BASE_PATH);
+    expect(contract.code.alphabet).toBe(REFERRAL_CODE_ALPHABET);
+    expect(contract.code.length).toBe(REFERRAL_CODE_LENGTH);
+    expect(contract.code.pattern).toBe(REFERRAL_CODE_PATTERN.source);
+    expect(contract.eip712.domainName).toBe(REFERRAL_DOMAIN_NAME);
+    expect(contract.eip712.domainVersion).toBe(REFERRAL_DOMAIN_VERSION);
+    expect(contract.eip712.primaryType).toBe('CreateReferralCode');
+    expect(contract.eip712.action).toBe(REFERRAL_CREATE_ACTION);
+    expect(contract.eip712.maxDeadlineSkewSeconds).toBe(REFERRAL_MAX_DEADLINE_SKEW_SECONDS);
+    expect(contract.eip712.defaultAllowedChainIds).toEqual([...DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS]);
+    expect(contract.eip712.types.CreateReferralCode).toEqual([
+      ...CREATE_REFERRAL_CODE_TYPES.CreateReferralCode,
+    ]);
+    expect(contract.errorCodes).toEqual([...REFERRAL_ERROR_CODES]);
   });
 });

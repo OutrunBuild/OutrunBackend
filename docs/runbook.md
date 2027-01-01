@@ -299,6 +299,38 @@ Test the restore on a disposable database first, for example
 `createdb outrun_restore`, restore into it, and point a scratch `DATABASE_URL`
 at it for a `pnpm health` check.
 
+## Referral API & R2 disaster recovery
+
+`pnpm referral-api` runs the loopback referral short-code API (`127.0.0.1:4178`,
+`/v1/referral/*`). Production exposes it via `cloudflared` (Cloudflare Tunnel +
+Access) to Vercel server routes only; browsers never receive `REFERRAL_API_TOKEN`
+or Cloudflare Access credentials.
+
+Daily off-site backups of `referral_codes` push deterministic gzipped JSONL
+snapshots and manifests (including full EIP-712 proof columns) to a dedicated
+private Cloudflare R2 bucket:
+
+```bash
+pnpm referral:backup
+pnpm referral:restore --verify-only
+pnpm referral:restore --apply
+```
+
+Install the backup systemd timer on the host:
+
+```bash
+sudo cp deploy/systemd/outrun-referral-backup.service deploy/systemd/outrun-referral-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now outrun-referral-backup.timer
+```
+
+`pnpm referral:backup` refuses to overwrite `<prefix>/latest.json` if `rowCount`
+decreases relative to the previous snapshot (anti-shrink guard against accidental
+truncation); override only after manual investigation with `--allow-shrink`.
+`pnpm referral:restore` checks gzip/JSONL SHA-256 hashes, row counts, uniqueness,
+and re-verifies every row's EIP-712 signature before writing inside one
+transaction.
+
 ## Blame
 
 `git config blame.ignoreRevsFile .git-blame-ignore-revs`

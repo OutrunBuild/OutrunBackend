@@ -31,7 +31,10 @@
     "seed": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/seed.ts",
     "claim-api": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-api.ts",
     "claim-reconcile": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-reconcile.ts",
-    "signer-service": "node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts"
+    "signer-service": "node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts",
+    "referral-api": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/referral-api.ts",
+    "referral:backup": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/referral-backup.ts backup",
+    "referral:restore": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/referral-backup.ts restore"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.1197.0",

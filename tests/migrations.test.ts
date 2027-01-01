@@ -42,6 +42,7 @@ const EXPECTED_TABLES = [
   'claim_sync_state',
   'claim_finalized_checkpoint',
   'claim_reorg_audit',
+  'referral_codes',
 ] as const;
 
 type ExpectedColumn = readonly [string, string, boolean, string];
@@ -428,6 +429,21 @@ describe('migrations/001_init baseline', () => {
       'PRIMARY KEY (environment, chain_id, block_number)',
     ]);
     expect(await primaryKeyOf(pool, 'claim_reorg_audit')).toEqual(['PRIMARY KEY (id)']);
+    expect(await columnNamesOf(pool, 'referral_codes')).toEqual([
+      'code',
+      'address',
+      'app_domain',
+      'chain_id',
+      'nonce',
+      'deadline',
+      'signature',
+      'sig_version',
+      'created_at',
+    ]);
+    expect(await primaryKeyOf(pool, 'referral_codes')).toEqual(['PRIMARY KEY (code)']);
+    expect(await indexDefinition(pool, 'referral_codes_created_at_idx')).toContain(
+      '(created_at, code)',
+    );
 
     expect(await indexDefinition(pool, 'verse_metrics_stage_verse')).toContain(
       'WHERE (stage = ANY',

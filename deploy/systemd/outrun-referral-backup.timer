@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the OutrunBackend referral_codes R2 backup daily at 03:15 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=outrun-referral-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -811,3 +811,40 @@ signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm claim-api import
 <global-dir>`, `pnpm claim-api seed-fixture <global-dir>`, and `pnpm claim-api
 activate <snapshot-id> --approved-by ... --approval-ref ...` handle offline
 lifecycle operations.
+
+## 13. Referral Short-Code API & R2 Disaster Recovery
+
+`src/referral-api.ts` is a separate loopback HTTP service (`127.0.0.1:4178`,
+Bearer token from `REFERRAL_API_TOKEN`, no browser CORS) serving `/v1/referral/*`
+for Dapp server-side proxy routes behind Cloudflare Tunnel + Access. Its table
+`referral_codes` is added in append-only migration `002_referral_codes.sql` and
+never shares metrics worker locks.
+
+- **Code grammar**: 8-character Crockford Base32 (`^[0-9A-HJKMNP-TV-Z]{8}$`, 40
+  bits from `crypto.randomBytes(5)`, zero modulo bias), disjoint from 42-char
+  `0x` EVM addresses. One permanent code per non-zero EVM address.
+- **Creation & proof**: `POST /v1/referral/codes` requires a valid EIP-712
+  `CreateReferralCode` signature (`domain: { name: 'OutrunReferral', version: '1', chainId }`,
+  `action: 'CREATE_REFERRAL_CODE'`, `appDomain === REFERRAL_APP_DOMAIN`,
+  `now <= deadline <= now + 600`, `chainId` in `REFERRAL_ALLOWED_CHAIN_IDS`).
+  Full proof columns (`app_domain`, `chain_id`, `nonce`, `deadline`, `signature`,
+  `sig_version`) are persisted alongside `(code, address)` for offline
+  self-verification. Writes use `INSERT ... ON CONFLICT (address) DO NOTHING`
+  with primary-key collision retry (idempotent on double-submit and concurrent
+  requests) and fail-closed Upstash Redis rate limiting (`503` when Redis is
+  configured and unreachable).
+- **Read routes**: `GET /v1/referral/codes/:code` uses a positive-only LRU cache
+  (default 10,000 entries, 1h TTL; 404 is never cached) and returns EIP-55
+  checksummed `address`. `GET /v1/referral/accounts/:address` returns
+  `{ code: string | null, address, createdAt: string | null }`.
+- **Off-site R2 DR**: `pnpm referral:backup` snapshots `referral_codes` inside a
+  `REPEATABLE READ READ ONLY` transaction, writes deterministic gzipped JSONL
+  and `.manifest.json` to a dedicated private R2 bucket (minimal Node `crypto` +
+  `fetch` AWS SigV4 client), verifies both objects via `HEAD`, blocks updates if
+  `rowCount` shrinks relative to `latest.json` (anti-shrink guard unless
+  `--allow-shrink`), updates `latest.json`, prunes snapshots older than
+  `REFERRAL_BACKUP_RETENTION_DAYS` while preserving at least 7 snapshots, and
+  optionally pings `REFERRAL_BACKUP_HEALTHCHECK_URL`. `pnpm referral:restore`
+  validates SHA-256 hashes, row count, uniqueness, and re-verifies every row's
+  EIP-712 signature before atomic single-transaction restore (`--apply`).
+

@@ -1,6 +1,7 @@
 {
   "note": "SHA-256 of applied migrations. Append new files; run pnpm invariants:update.",
   "files": {
-    "001_init.sql": "a0b674cd9daf5f5849bede822b33ab0aea2b4a9354d2ffe48b3fef3ec18cb093"
+    "001_init.sql": "a0b674cd9daf5f5849bede822b33ab0aea2b4a9354d2ffe48b3fef3ec18cb093",
+    "002_referral_codes.sql": "9373af2035994723f87723e86f4fc4bb37b503f25325fe887fe1e87232d667c8"
   }
 }
