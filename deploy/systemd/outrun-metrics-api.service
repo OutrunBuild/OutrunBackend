@@ -1,0 +1,23 @@
+[Unit]
+Description=OutrunBackend read-only Metrics API
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Edit these paths and the user for the deployment host.
+WorkingDirectory=/opt/outrun-backend
+Environment=NODE_ENV=production
+EnvironmentFile=/opt/outrun-backend/.env.metrics-api
+ExecStart=/usr/bin/env node --env-file-if-exists=.env.metrics-api --env-file-if-exists=.env.metrics-api.local src/metrics-api.ts
+User=outrun
+Group=outrun
+Restart=on-failure
+RestartSec=5
+# Graceful drain budget from METRICS_API_SHUTDOWN_GRACE_MS plus margin.
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/outrun-backend

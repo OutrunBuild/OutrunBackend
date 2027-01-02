@@ -7,6 +7,25 @@ import { describe, expect, it } from 'vitest';
 
 import { parseWorkerLaneErrors } from '../../src/health/parse.ts';
 import {
+  DEFAULT_LIMIT,
+  DEFAULT_OVERFETCH,
+  ERROR_CODES,
+  MAX_LIMIT,
+  MAX_OVERFETCH,
+  METRICS_API_BASE_PATH,
+  METRICS_API_PORT,
+  METRICS_API_SCHEMA_VERSION,
+  METRICS_API_TOKEN_HEADER,
+  METRICS_PRICE_DECIMALS,
+  SORT_DEFINITIONS,
+  isValidBoundaryValue,
+  rankedRequestSchema,
+  rankedResponseSchema,
+  totalsResponseSchema,
+  healthResponseSchema,
+  errorEnvelopeSchema,
+} from '../../src/metrics/api/contract.ts';
+import {
   CREATE_REFERRAL_CODE_TYPES,
   DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS,
   REFERRAL_CREATE_ACTION,
@@ -137,5 +156,112 @@ describe('referral api wire contract', () => {
       ...CREATE_REFERRAL_CODE_TYPES.CreateReferralCode,
     ]);
     expect(contract.errorCodes).toEqual([...REFERRAL_ERROR_CODES]);
+  });
+});
+
+interface MetricsApiContract {
+  service: string;
+  port: number;
+  basePath: string;
+  schemaVersion: number;
+  auth: { header: string; scheme: string; tokenEnv: string };
+  priceDecimals: number;
+  limits: {
+    defaultLimit: number;
+    maxLimit: number;
+    defaultOverfetch: number;
+    maxOverfetch: number;
+    maxBodyBytes: number;
+    requestTimeoutMs: number;
+    clientTimeoutMs: number;
+  };
+  assets: string[];
+  stages: string[];
+  modes: string[];
+  orders: string[];
+  sorts: Record<
+    string,
+    {
+      column: string;
+      kind: string;
+      crossAsset: boolean;
+      table: string;
+      allowNegative: boolean;
+      maxScale: number;
+    }
+  >;
+  routes: Record<string, { method: string; path: string }>;
+  request: { example: unknown; positionExample: unknown };
+  responses: {
+    rowsExample: unknown;
+    fallbackExample: unknown;
+    totalsExample: unknown;
+    healthExample: unknown;
+    errorExample: unknown;
+  };
+  errorCodes: Record<string, number>;
+}
+
+describe('metrics api wire contract', () => {
+  const contract = readContract<MetricsApiContract>('metrics-api.json');
+
+  it('matches server constants, limits, routes, and error codes', () => {
+    expect(contract.service).toBe('metrics-api');
+    expect(contract.port).toBe(METRICS_API_PORT);
+    expect(contract.basePath).toBe(METRICS_API_BASE_PATH);
+    expect(contract.schemaVersion).toBe(METRICS_API_SCHEMA_VERSION);
+    expect(contract.auth.header).toBe(METRICS_API_TOKEN_HEADER);
+    expect(contract.auth.scheme).toBe('Bearer');
+    expect(contract.priceDecimals).toBe(METRICS_PRICE_DECIMALS);
+    expect(contract.limits.defaultLimit).toBe(DEFAULT_LIMIT);
+    expect(contract.limits.maxLimit).toBe(MAX_LIMIT);
+    expect(contract.limits.defaultOverfetch).toBe(DEFAULT_OVERFETCH);
+    expect(contract.limits.maxOverfetch).toBe(MAX_OVERFETCH);
+    expect(contract.limits.maxBodyBytes).toBe(16 * 1024);
+    expect(contract.limits.requestTimeoutMs).toBe(8_000);
+    expect(contract.limits.clientTimeoutMs).toBe(10_000);
+    expect(Object.keys(contract.sorts)).toEqual(Object.keys(SORT_DEFINITIONS));
+    expect(contract.routes.health).toEqual({
+      method: 'GET',
+      path: `${METRICS_API_BASE_PATH}/health`,
+    });
+    expect(contract.routes.ranked).toEqual({
+      method: 'POST',
+      path: `${METRICS_API_BASE_PATH}/ranked`,
+    });
+    expect(contract.routes.totals).toEqual({
+      method: 'GET',
+      path: `${METRICS_API_BASE_PATH}/totals`,
+    });
+    expect(contract.errorCodes).toEqual({
+      UNAUTHORIZED: 401,
+      INVALID_REQUEST: 400,
+      NOT_FOUND: 404,
+      METHOD_NOT_ALLOWED: 405,
+      PAYLOAD_TOO_LARGE: 413,
+      UNSUPPORTED_MEDIA_TYPE: 415,
+      NOT_READY: 503,
+      UNAVAILABLE: 503,
+      TIMEOUT: 504,
+      BUSY: 503,
+      INTERNAL_ERROR: 500,
+    });
+    expect(Object.keys(contract.errorCodes)).toEqual([...ERROR_CODES]);
+  });
+
+  it('matches the sort vocabulary and validates fixture examples', () => {
+    for (const [key, definition] of Object.entries(SORT_DEFINITIONS)) {
+      expect(contract.sorts[key]).toEqual(definition);
+    }
+    expect(rankedRequestSchema.safeParse(contract.request.example).success).toBe(true);
+    expect(rankedRequestSchema.safeParse(contract.request.positionExample).success).toBe(true);
+    expect(rankedResponseSchema.safeParse(contract.responses.rowsExample).success).toBe(true);
+    expect(rankedResponseSchema.safeParse(contract.responses.fallbackExample).success).toBe(true);
+    expect(totalsResponseSchema.safeParse(contract.responses.totalsExample).success).toBe(true);
+    expect(healthResponseSchema.safeParse(contract.responses.healthExample).success).toBe(true);
+    expect(errorEnvelopeSchema.safeParse(contract.responses.errorExample).success).toBe(true);
+    const rows = contract.responses.rowsExample as { rows: Array<Record<string, unknown>> };
+    const sample = SORT_DEFINITIONS.marketcap;
+    expect(isValidBoundaryValue(String(rows.rows[0]?.sort_text), sample)).toBe(true);
   });
 });

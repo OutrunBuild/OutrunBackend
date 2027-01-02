@@ -8,13 +8,13 @@
 
 Dapp 目标仅经服务端消费三个面：只读 Metrics API、可配置 recompute 端点、Airdrop API `/v1/airdrop/*`。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12。
 
-**1）只读 Metrics API（生产目标，未落地）。** `../OutrunDapp/lib/data/metrics-repository.ts` 目标经 `OUTRUN_METRICS_API_URL`、`OUTRUN_METRICS_API_TOKEN` 和 Cloudflare Access 调用，降级 `api → graph(search) → live → none`；当前 Dapp 仍直连 Postgres（`db → graph(search) → live → none`）。API 用只读 Postgres 角色并返回不透明游标；Vercel 不得配置 `DATABASE_URL`。
+**1）只读 Metrics API。** 监听 `127.0.0.1:4181`（`src/metrics-api.ts`），Bearer 鉴权，生产经 Tunnel + Access；只读 `.env.metrics-api` 与 `outrun_ro`（`METRICS_API_DATABASE_URL`），执行闸门与 USD 折算，返回原始行、`prices`（8 位十进制字符串）与 `rankedAssets`；Dapp 持有 `CURSOR_SECRET` 游标，API 接收 `position.seg`。`../OutrunDapp/lib/data/metrics-repository.ts` 经 `OUTRUN_METRICS_API_URL`、`OUTRUN_METRICS_API_TOKEN`、Access 调用，降级 `api → graph(search) → live → none`；本地/自托管保留 `db` 直连回退；Vercel 不得配置 `DATABASE_URL`。契约在 `contracts/metrics-api.json` 与 `tests/contracts/`。
 
 Metrics API 暴露的字段语义和数据库契约：
 
 - `verse_metrics`：每个 `(chain_id, verse_id)` 一行，只放真正逐链的值（排序键、progress、local supply、per-chain market 等）。
 - `verse_totals`：每个 verse 一行，放跨链聚合值和 verse 级字段（`market_cap_uasset`、`size_uasset`、`omni_*`、`volume_uasset_24h`、`staking_apr`、`treasury_*`）。
-- `sync_state.backfill_done`：Metrics API 的 auto 模式闸门，逐链必须为 true；API 还要求 worker 心跳未过期（默认 1h），且 `service_heartbeat.note` 为 null 或可解析并满足 `ok !== false`。
+- `sync_state.backfill_done`：Metrics API 的闸门，逐链必须为 true；API 还要求 worker 心跳未过期（默认 1h），且 `service_heartbeat.note` 为 null 或可解析并满足 `ok !== false`。
 - `service_heartbeat`：`id='worker'` 的 `beat_at` + `note` 是判断 worker 是否仍在维护派生数据的主要信号（回填闸门另看 `sync_state`）。`note` 形如 `{ ok, reason, lanes }`，`lanes` 是 lane 名到 `lastError | null` 的映射。改了 note 结构等于改前端行为。
 
 **2）`POST http://127.0.0.1:4176/recompute`。** 默认回环监听（容器内 `RECOMPUTE_HOST=0.0.0.0`，宿主只发布 `127.0.0.1:4176`）；token 恒时比较且不记日志。契约在 `src/recompute.ts`、`contracts/recompute.json`、`tests/contracts/`：header `x-recompute-token`，body `{ chainId: number, verseId: string }`，成功 `200 { ok: true }`。生产经 `OUTRUN_RECOMPUTE_URL`、`RECOMPUTE_TOKEN` 和 Cloudflare Access 调用（目标；当前 Dapp 客户端仍硬编码 127.0.0.1:4176）；客户端超时 2.5s、失败不抛。
@@ -23,10 +23,10 @@ Metrics API 暴露的字段语义和数据库契约：
 
 规则：
 
-- 表/列名、类型、单位、主键、`verse_id` 的 `numeric(78,0)` + SQL 字符串表示、Metrics API 响应/游标、recompute 端口/header/body 都是跨仓 ABI；改动同步前端代码与测试。线协议测试在 `tests/recompute.test.ts` 与 `../OutrunDapp/tests/unit/data/recompute.test.ts`。
+- 表/列名、类型、单位、主键、`verse_id` 的 `numeric(78,0)` + SQL 字符串表示、Metrics API 响应/游标、recompute 端口/header/body 都是跨仓 ABI；改动同步前端代码与测试。线协议测试见 `tests/contracts/`。
 - `verse_id` 是 uint256：跨 SQL/JSON 边界用十进制字符串，代码内用 `bigint`；任何 `Number(verseId)` 都是 bug。金额路径全链路 BigInt，SQL 里是 `numeric(78,0)` 十进制字符串，绝不经过 `Number` 或浮点。
 - 未知值一律 `null`，禁止用 `0` 或近似值顶替；schema 明确建模的真实零/空集除外（`volume_uasset_24h` 的真实零、空的 `treasury_assets`）。`size_uasset` 可为 NULL：NULL 表示从未计算，不是 0。前端 null 槽默认不渲染；不要为了填槽写占位值。列口径与完整 null 语义见 `docs/spec.md` §2。
-- 派生表不是真源：数据以链上/subgraph 读数为准，口径以代码、测试与合约入场 `require` 为准；表可由 backfill + lanes 重建。数据不一致就换源重读；口径不一致就查代码/合约，不要编解释性叙事。
+- 派生表不是真源：数据以链上/subgraph 读数为准，口径以代码、测试与合约入场 `require` 为准；表可由 backfill + lanes 重建。数据不一致换源重读，口径不一致查代码/合约，不编叙事。
 
 ## 2. 命令
 
@@ -57,18 +57,18 @@ pnpm dev                      # node --watch src/worker.ts
 | 安装 git hooks | `pnpm hooks`（`lefthook install --force`，尊重 `core.hooksPath`；pre-commit Biome + pre-push verify） |
 | 应用迁移 | `pnpm migrate` |
 | Airdrop 进程 | `pnpm airdrop-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
-| Referral 进程/灾备 | `pnpm referral-api`（4178）、`pnpm referral:backup`、`pnpm referral:restore` |
+| Referral / Metrics | `pnpm referral-api`（4178）、`pnpm referral:backup`、`pnpm referral:restore`、`pnpm metrics-api`（4181，`.env.metrics-api`） |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
 | 健康告警 | `pnpm health:alert`（healthchecks.io ping；可选 webhook/Telegram；`--dry-run`） |
 | 合成种子 | `pnpm seed --synthetic=<rows>`（必填；默认只允许本地库，远端需 `--allow-remote` 或 `SEED_ALLOW_REMOTE=1`） |
 
-- 本仓没有 `pnpm gates`、skill 路由。内环是 `pnpm check`（typecheck + lint + invariants + test）；交付前 `pnpm verify`（同一组检查 + coverage）。CI（`.github/workflows/ci.yml`）跑 `pnpm audit:deps`、`pnpm verify`、Docker 镜像构建与 `docker compose ... config` 校验，并上传覆盖率产物；密钥扫描由 GitHub 原生 Secret Scanning 与 Push Protection 负责。
+- 本仓没有 `pnpm gates`、skill 路由。内环 `pnpm check`；交付前 `pnpm verify`。CI 跑 `pnpm audit:deps`、`pnpm verify`、Docker 镜像构建与 `docker compose ... config` 校验并上传覆盖率；密钥扫描由 GitHub 原生 Secret Scanning 与 Push Protection 负责。
 - 跨仓契约 fixture 在 `contracts/`，由 `tests/contracts/` 守护；前端 vendored 副本在 `../OutrunDapp/contracts/outrun-backend/`，`pnpm invariants` 在两个 checkout 都存在时逐文件对比。
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
-- 测试按域放在 `tests/`（`tests/price/`、`tests/structure/`、`tests/worker/`、`tests/reconcile/`、`tests/treasury/`、`tests/rollup/`、`tests/properties/`、`tests/contracts/`、`tests/claim/`），跨域套件在顶层（如 `tests/derive.test.ts`、`tests/recompute.test.ts`、`tests/migrations.test.ts`、`tests/docs.test.ts`）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
-- 所有 runtime 脚本按顺序读 `.env` 和 `.env.local`（后者覆盖前者；`.env.local` 是本地私有、已被 gitignore），没有 dotenv 依赖。
-- 指标 worker 必需 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`。空投运行时配置与生产强制项见 `docs/spec.md` §12；Signer 只读 `.env.signer` 与 `.env.signer.local`。
+- 测试按域放在 `tests/`（`price/`、`structure/`、`worker/`、`reconcile/`、`treasury/`、`rollup/`、`properties/`、`contracts/`、`claim/`、`metrics-api/`，跨域套件在顶层）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
+- 所有 runtime 脚本按顺序读 `.env` 和 `.env.local`，没有 dotenv 依赖；Metrics API 只读 `.env.metrics-api` 与 `.env.metrics-api.local`，Signer 只读 `.env.signer` 与 `.env.signer.local`。
+- 指标 worker 必需 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`；Metrics API 用 `METRICS_API_*`（`.env.metrics-api.example`）。Airdrop 运行时配置与生产强制项见 `docs/spec.md` §12。
 - 本地/自托管用 `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait`；生产托管 Postgres 不运行 compose Postgres。recompute 仅发布 `127.0.0.1:4176:4176`；entrypoint 把退出码 78 映射为 0。部署单实例、先停旧再起新，supervisor 不自动重启 78（`docs/spec.md` §8–§9）。
 
 ## 3. 进程边界与 lane 归属

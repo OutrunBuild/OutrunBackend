@@ -131,6 +131,22 @@ the instrumentation note.
 - **Decision**: tune autovacuum/checkpoint settings or batch sizes if dead
   tuples trend above the per-table trigger or checkpoints become request-driven.
 
+
+### Read-only Metrics API acceptance
+
+- **Question**: does API mode match the direct-Postgres fallback and stay inside
+  the latency/RPC budget before Vercel production cutover?
+- **Method**: run the Dapp `db` and `api` modes against the same seeded database
+  with `sync_state.backfill_done = true` and a fresh `worker` heartbeat across
+  the parameter matrix (3 chains × 4 stages × all 10 sorts × asc/desc ×
+  multi-page cursors, empty-page fallback, unpriced asset); verify identical row
+  order and `nextCursor` boundaries. Staging checks: API p95 <1 s, response size
+  bounded, `outrun_ro` rejects writes, Cloudflare Access rejects unauthenticated
+  requests, `/memeverse/explore` API mode issues zero `priceOf` RPC calls, and
+  price feed reads stay ≤2/min with negative caching during an outage.
+- **Decision**: block production cutover if parity differs, if the gate/heartbeat
+  downgrade is not silent, or if pool/latency budgets are exceeded.
+
 ## Planned benchmark scripts
 
 | Script | Measures | Status |
