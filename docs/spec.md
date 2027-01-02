@@ -904,5 +904,5 @@ contract is `contracts/metrics-api.json` and `tests/contracts/`.
 - **Prices**: the ranking price reader caches success for
   `METRICS_PRICE_TTL_MS` with stale-while-revalidate, retains the last valid
   round for `METRICS_PRICE_RETENTION_MS` during RPC failures, negatively caches
-  failures for `METRICS_PRICE_FAILURE_TTL_MS`, and uses one 900 ms attempt per
+  failures for `METRICS_PRICE_FAILURE_TTL_MS`, and uses one 2500 ms attempt per
   RPC endpoint (`METRICS_PRICE_RPC_URL` overrides the chain list).

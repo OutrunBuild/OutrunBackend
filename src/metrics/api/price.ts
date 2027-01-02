@@ -96,11 +96,11 @@ export function createRankingPriceReader(deps: RankingPriceReaderDeps): RankingP
     });
     client = createPublicClient({
       chain,
-      // One short attempt per endpoint and no fallback-level retries: the
-      // ordered endpoints must cover the request budget instead of viem's
-      // default retry loop on the fallback transport itself.
+      // One bounded attempt per endpoint and no fallback-level retries: the
+      // ordered endpoints must cover the request budget without viem's default
+      // retry loop, while still allowing normal public-RPC latency.
       transport: fallback(
-        deps.rpcUrls.map((url) => http(url, { timeout: 900, retryCount: 0 })),
+        deps.rpcUrls.map((url) => http(url, { timeout: 2_500, retryCount: 0 })),
         { rank: false, retryCount: 0 },
       ),
     });
