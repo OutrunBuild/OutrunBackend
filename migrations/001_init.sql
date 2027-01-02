@@ -162,10 +162,10 @@ CREATE TABLE hour_bucket_state (
 );
 
 -- ---------------------------------------------------------------------------
--- Season 1 claim API
+-- Season 1 airdrop API
 -- ---------------------------------------------------------------------------
 
-CREATE TABLE claim_snapshot (
+CREATE TABLE airdrop_snapshot (
   id                bigserial PRIMARY KEY,
   environment       text          NOT NULL,
   campaign_id       numeric(78,0) NOT NULL,
@@ -185,13 +185,13 @@ CREATE TABLE claim_snapshot (
   approval_ref      text,
   approved_at       timestamptz,
   created_at        timestamptz   NOT NULL DEFAULT now(),
-  CONSTRAINT claim_snapshot_environment_campaign_key
+  CONSTRAINT airdrop_snapshot_environment_campaign_key
     UNIQUE (environment, campaign_id),
-  CONSTRAINT claim_snapshot_campaign_id_nonzero
+  CONSTRAINT airdrop_snapshot_campaign_id_nonzero
     CHECK (campaign_id > 0)
 );
 
-CREATE TABLE claim_evm_allocation (
+CREATE TABLE airdrop_evm_allocation (
   environment    text          NOT NULL,
   campaign_id    numeric(78,0) NOT NULL,
   account        text          NOT NULL,
@@ -202,13 +202,13 @@ CREATE TABLE claim_evm_allocation (
   protocols      text[]        NOT NULL,
   proof          text[]        NOT NULL,
   leaf_hash      text          NOT NULL,
-  CONSTRAINT claim_evm_allocation_pkey
+  CONSTRAINT airdrop_evm_allocation_pkey
     PRIMARY KEY (environment, campaign_id, account),
-  CONSTRAINT claim_evm_allocation_amount_positive
+  CONSTRAINT airdrop_evm_allocation_amount_positive
     CHECK (amount_wei > 0)
 );
 
-CREATE TABLE claim_solana_allocation (
+CREATE TABLE airdrop_solana_allocation (
   environment     text          NOT NULL,
   pool_id         numeric(78,0) NOT NULL,
   solana_pubkey   bytea         NOT NULL,
@@ -218,28 +218,28 @@ CREATE TABLE claim_solana_allocation (
   tier            text          NOT NULL,
   protocols       text[]        NOT NULL,
   voucher_id      text,
-  CONSTRAINT claim_solana_allocation_pkey
+  CONSTRAINT airdrop_solana_allocation_pkey
     PRIMARY KEY (environment, pool_id, solana_pubkey),
-  CONSTRAINT claim_solana_allocation_pubkey_len
+  CONSTRAINT airdrop_solana_allocation_pubkey_len
     CHECK (octet_length(solana_pubkey) = 32),
-  CONSTRAINT claim_solana_allocation_amount_positive
+  CONSTRAINT airdrop_solana_allocation_amount_positive
     CHECK (amount_wei > 0)
 );
 
-CREATE UNIQUE INDEX claim_solana_allocation_voucher_id_key
-  ON claim_solana_allocation (environment, pool_id, voucher_id);
+CREATE UNIQUE INDEX airdrop_solana_allocation_voucher_id_key
+  ON airdrop_solana_allocation (environment, pool_id, voucher_id);
 
-CREATE TABLE claim_chain_lock (
+CREATE TABLE airdrop_chain_lock (
   environment      text          NOT NULL,
   campaign_id      numeric(78,0) NOT NULL,
   account          text          NOT NULL,
   target_chain_id  integer       NOT NULL,
   locked_at        timestamptz   NOT NULL DEFAULT now(),
-  CONSTRAINT claim_chain_lock_pkey
+  CONSTRAINT airdrop_chain_lock_pkey
     PRIMARY KEY (environment, campaign_id, account)
 );
 
-CREATE TABLE claim_chain_lease (
+CREATE TABLE airdrop_chain_lease (
   environment      text          NOT NULL,
   campaign_id      numeric(78,0) NOT NULL,
   account          text          NOT NULL,
@@ -248,18 +248,18 @@ CREATE TABLE claim_chain_lease (
   deadline         bigint        NOT NULL,
   expires_at       timestamptz   NOT NULL,
   created_at       timestamptz   NOT NULL DEFAULT now(),
-  CONSTRAINT claim_chain_lease_pkey
+  CONSTRAINT airdrop_chain_lease_pkey
     PRIMARY KEY (environment, campaign_id, account)
 );
 
-CREATE TABLE claim_intent (
+CREATE TABLE airdrop_intent (
   id               bigserial PRIMARY KEY,
   environment      text          NOT NULL,
   action           text          NOT NULL,
   actor            text          NOT NULL,
   nonce            text          NOT NULL,
   request_hash     text          NOT NULL,
-  snapshot_id      bigint        NOT NULL REFERENCES claim_snapshot(id),
+  snapshot_id      bigint        NOT NULL REFERENCES airdrop_snapshot(id),
   manifest_sha256  text          NOT NULL,
   deadline         bigint        NOT NULL,
   chain_id         integer,
@@ -267,21 +267,21 @@ CREATE TABLE claim_intent (
   amount_wei       numeric(78,0),
   response_json    jsonb,
   created_at       timestamptz   NOT NULL DEFAULT now(),
-  CONSTRAINT claim_intent_action_check
+  CONSTRAINT airdrop_intent_action_check
     CHECK (action IN ('merkle_authorize', 'solana_bind', 'voucher_authorize')),
-  CONSTRAINT claim_intent_environment_action_actor_nonce_key
+  CONSTRAINT airdrop_intent_environment_action_actor_nonce_key
     UNIQUE (environment, action, actor, nonce)
 );
 
-CREATE INDEX claim_intent_merkle_auth_reuse_idx
-  ON claim_intent (environment, actor, chain_id, deadline DESC, id DESC)
+CREATE INDEX airdrop_intent_merkle_auth_reuse_idx
+  ON airdrop_intent (environment, actor, chain_id, deadline DESC, id DESC)
   WHERE action = 'merkle_authorize' AND response_json IS NOT NULL;
 
-CREATE INDEX claim_intent_voucher_auth_reuse_idx
-  ON claim_intent (environment, actor, chain_id, voucher_id, deadline DESC, id DESC)
+CREATE INDEX airdrop_intent_voucher_auth_reuse_idx
+  ON airdrop_intent (environment, actor, chain_id, voucher_id, deadline DESC, id DESC)
   WHERE action = 'voucher_authorize' AND response_json IS NOT NULL;
 
-CREATE TABLE claim_authorization (
+CREATE TABLE airdrop_authorization (
   id           bigserial PRIMARY KEY,
   environment  text          NOT NULL,
   mode         text          NOT NULL,
@@ -291,11 +291,11 @@ CREATE TABLE claim_authorization (
   deadline     bigint        NOT NULL,
   signature    text          NOT NULL,
   created_at   timestamptz   NOT NULL DEFAULT now(),
-  CONSTRAINT claim_authorization_mode_check
+  CONSTRAINT airdrop_authorization_mode_check
     CHECK (mode IN ('merkle_signer', 'voucher'))
 );
 
-CREATE TABLE claim_record (
+CREATE TABLE airdrop_record (
   environment   text          NOT NULL,
   campaign_id   numeric(78,0) NOT NULL,
   account       text          NOT NULL,
@@ -307,12 +307,12 @@ CREATE TABLE claim_record (
   block_hash    text,
   log_index     integer,
   orphaned_at   timestamptz,
-  CONSTRAINT claim_record_pkey
+  CONSTRAINT airdrop_record_pkey
     PRIMARY KEY (environment, campaign_id, account)
 );
 
-CREATE INDEX claim_record_chain_block_idx
-  ON claim_record (environment, chain_id, block_number)
+CREATE INDEX airdrop_record_chain_block_idx
+  ON airdrop_record (environment, chain_id, block_number)
   WHERE orphaned_at IS NULL;
 
 CREATE TABLE solana_binding (
@@ -358,27 +358,27 @@ CREATE INDEX voucher_record_pool_block_idx
   ON voucher_record (environment, pool_id, block_number)
   WHERE orphaned_at IS NULL;
 
-CREATE TABLE claim_sync_state (
+CREATE TABLE airdrop_sync_state (
   environment            text          NOT NULL,
   chain_id               integer       NOT NULL,
   finalized_block        bigint        NOT NULL,
   updated_at             timestamptz   NOT NULL DEFAULT now(),
   finalized_block_hash   text,
-  CONSTRAINT claim_sync_state_pkey
+  CONSTRAINT airdrop_sync_state_pkey
     PRIMARY KEY (environment, chain_id)
 );
 
-CREATE TABLE claim_finalized_checkpoint (
+CREATE TABLE airdrop_finalized_checkpoint (
   environment   text          NOT NULL,
   chain_id      integer       NOT NULL,
   block_number  bigint        NOT NULL,
   block_hash    text          NOT NULL,
   created_at    timestamptz   NOT NULL DEFAULT now(),
-  CONSTRAINT claim_finalized_checkpoint_pkey
+  CONSTRAINT airdrop_finalized_checkpoint_pkey
     PRIMARY KEY (environment, chain_id, block_number)
 );
 
-CREATE TABLE claim_reorg_audit (
+CREATE TABLE airdrop_reorg_audit (
   id           bigserial PRIMARY KEY,
   table_name   text        NOT NULL,
   action       text        NOT NULL CHECK (action IN ('orphaned', 'reinstated')),
@@ -388,19 +388,19 @@ CREATE TABLE claim_reorg_audit (
 );
 
 -- ---------------------------------------------------------------------------
--- Claim integrity guards
+-- Airdrop integrity guards
 -- ---------------------------------------------------------------------------
 
-CREATE FUNCTION claim_reject_mutation() RETURNS trigger AS $$
+CREATE FUNCTION airdrop_reject_mutation() RETURNS trigger AS $$
 BEGIN
   RAISE EXCEPTION '% rows are append-only', TG_TABLE_NAME;
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE FUNCTION claim_reject_active_snapshot_mutation() RETURNS trigger AS $$
+CREATE FUNCTION airdrop_reject_active_snapshot_mutation() RETURNS trigger AS $$
 BEGIN
   IF OLD.active THEN
-    RAISE EXCEPTION 'active claim snapshots are immutable';
+    RAISE EXCEPTION 'active airdrop snapshots are immutable';
   END IF;
   IF TG_OP = 'DELETE' THEN
     RETURN OLD;
@@ -409,30 +409,30 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE FUNCTION claim_reject_active_evm_allocation_mutation() RETURNS trigger AS $$
+CREATE FUNCTION airdrop_reject_active_evm_allocation_mutation() RETURNS trigger AS $$
 DECLARE
   active_snapshot boolean;
 BEGIN
   IF TG_OP IN ('UPDATE', 'DELETE') THEN
     SELECT EXISTS (
-      SELECT 1 FROM claim_snapshot
+      SELECT 1 FROM airdrop_snapshot
       WHERE environment = OLD.environment
         AND campaign_id = OLD.campaign_id
         AND active = true
     ) INTO active_snapshot;
     IF active_snapshot THEN
-      RAISE EXCEPTION 'active claim allocations are immutable';
+      RAISE EXCEPTION 'active airdrop allocations are immutable';
     END IF;
   END IF;
   IF TG_OP IN ('INSERT', 'UPDATE') THEN
     SELECT EXISTS (
-      SELECT 1 FROM claim_snapshot
+      SELECT 1 FROM airdrop_snapshot
       WHERE environment = NEW.environment
         AND campaign_id = NEW.campaign_id
         AND active = true
     ) INTO active_snapshot;
     IF active_snapshot THEN
-      RAISE EXCEPTION 'active claim allocations are immutable';
+      RAISE EXCEPTION 'active airdrop allocations are immutable';
     END IF;
   END IF;
   IF TG_OP = 'DELETE' THEN
@@ -442,7 +442,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE FUNCTION claim_reject_active_solana_allocation_mutation() RETURNS trigger AS $$
+CREATE FUNCTION airdrop_reject_active_solana_allocation_mutation() RETURNS trigger AS $$
 DECLARE
   active_snapshot boolean;
 BEGIN
@@ -463,24 +463,24 @@ BEGIN
   END IF;
   IF TG_OP IN ('UPDATE', 'DELETE') THEN
     SELECT EXISTS (
-      SELECT 1 FROM claim_snapshot
+      SELECT 1 FROM airdrop_snapshot
       WHERE environment = OLD.environment
         AND solana_pool_id = OLD.pool_id
         AND active = true
     ) INTO active_snapshot;
     IF active_snapshot THEN
-      RAISE EXCEPTION 'active claim allocations are immutable';
+      RAISE EXCEPTION 'active airdrop allocations are immutable';
     END IF;
   END IF;
   IF TG_OP IN ('INSERT', 'UPDATE') THEN
     SELECT EXISTS (
-      SELECT 1 FROM claim_snapshot
+      SELECT 1 FROM airdrop_snapshot
       WHERE environment = NEW.environment
         AND solana_pool_id = NEW.pool_id
         AND active = true
     ) INTO active_snapshot;
     IF active_snapshot THEN
-      RAISE EXCEPTION 'active claim allocations are immutable';
+      RAISE EXCEPTION 'active airdrop allocations are immutable';
     END IF;
   END IF;
   IF TG_OP = 'DELETE' THEN
@@ -490,14 +490,14 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE FUNCTION claim_record_reorg_guard() RETURNS trigger AS $$
+CREATE FUNCTION airdrop_record_reorg_guard() RETURNS trigger AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    RAISE EXCEPTION 'claim_record rows cannot be deleted';
+    RAISE EXCEPTION 'airdrop_record rows cannot be deleted';
   END IF;
   IF TG_OP = 'INSERT' THEN
     IF NEW.orphaned_at IS NOT NULL THEN
-      RAISE EXCEPTION 'new claim_record rows must be active';
+      RAISE EXCEPTION 'new airdrop_record rows must be active';
     END IF;
     RETURN NEW;
   END IF;
@@ -514,16 +514,16 @@ BEGIN
        OR NEW.log_index IS DISTINCT FROM OLD.log_index
        OR NEW.claimed_at IS DISTINCT FROM OLD.claimed_at
     THEN
-      RAISE EXCEPTION 'active claim_record rows are immutable';
+      RAISE EXCEPTION 'active airdrop_record rows are immutable';
     END IF;
-    INSERT INTO claim_reorg_audit (table_name, action, row_before, row_after)
+    INSERT INTO airdrop_reorg_audit (table_name, action, row_before, row_after)
     VALUES (TG_TABLE_NAME, 'orphaned', to_jsonb(OLD), to_jsonb(NEW));
     RETURN NEW;
   END IF;
   IF NEW.orphaned_at IS NOT NULL THEN
-    RAISE EXCEPTION 'orphaned claim_record can only be reinstated';
+    RAISE EXCEPTION 'orphaned airdrop_record can only be reinstated';
   END IF;
-  INSERT INTO claim_reorg_audit (table_name, action, row_before, row_after)
+  INSERT INTO airdrop_reorg_audit (table_name, action, row_before, row_after)
   VALUES (TG_TABLE_NAME, 'reinstated', to_jsonb(OLD), to_jsonb(NEW));
   RETURN NEW;
 END;
@@ -556,54 +556,54 @@ BEGIN
     THEN
       RAISE EXCEPTION 'active voucher_record rows are immutable';
     END IF;
-    INSERT INTO claim_reorg_audit (table_name, action, row_before, row_after)
+    INSERT INTO airdrop_reorg_audit (table_name, action, row_before, row_after)
     VALUES (TG_TABLE_NAME, 'orphaned', to_jsonb(OLD), to_jsonb(NEW));
     RETURN NEW;
   END IF;
   IF NEW.orphaned_at IS NOT NULL THEN
     RAISE EXCEPTION 'orphaned voucher_record can only be reinstated';
   END IF;
-  INSERT INTO claim_reorg_audit (table_name, action, row_before, row_after)
+  INSERT INTO airdrop_reorg_audit (table_name, action, row_before, row_after)
   VALUES (TG_TABLE_NAME, 'reinstated', to_jsonb(OLD), to_jsonb(NEW));
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER claim_chain_lock_append_only
-  BEFORE UPDATE OR DELETE ON claim_chain_lock
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_mutation();
+CREATE TRIGGER airdrop_chain_lock_append_only
+  BEFORE UPDATE OR DELETE ON airdrop_chain_lock
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_mutation();
 
 CREATE TRIGGER solana_binding_append_only
   BEFORE UPDATE OR DELETE ON solana_binding
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_mutation();
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_mutation();
 
-CREATE TRIGGER claim_authorization_append_only
-  BEFORE UPDATE OR DELETE ON claim_authorization
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_mutation();
+CREATE TRIGGER airdrop_authorization_append_only
+  BEFORE UPDATE OR DELETE ON airdrop_authorization
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_mutation();
 
-CREATE TRIGGER claim_reorg_audit_append_only
-  BEFORE UPDATE OR DELETE ON claim_reorg_audit
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_mutation();
+CREATE TRIGGER airdrop_reorg_audit_append_only
+  BEFORE UPDATE OR DELETE ON airdrop_reorg_audit
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_mutation();
 
-CREATE TRIGGER claim_record_append_only
-  BEFORE INSERT OR UPDATE OR DELETE ON claim_record
-  FOR EACH ROW EXECUTE FUNCTION claim_record_reorg_guard();
+CREATE TRIGGER airdrop_record_append_only
+  BEFORE INSERT OR UPDATE OR DELETE ON airdrop_record
+  FOR EACH ROW EXECUTE FUNCTION airdrop_record_reorg_guard();
 
 CREATE TRIGGER voucher_record_append_only
   BEFORE INSERT OR UPDATE OR DELETE ON voucher_record
   FOR EACH ROW EXECUTE FUNCTION voucher_record_reorg_guard();
 
-CREATE TRIGGER claim_snapshot_active_immutable
-  BEFORE UPDATE OR DELETE ON claim_snapshot
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_active_snapshot_mutation();
+CREATE TRIGGER airdrop_snapshot_active_immutable
+  BEFORE UPDATE OR DELETE ON airdrop_snapshot
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_active_snapshot_mutation();
 
-CREATE TRIGGER claim_evm_allocation_active_immutable
-  BEFORE INSERT OR UPDATE OR DELETE ON claim_evm_allocation
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_active_evm_allocation_mutation();
+CREATE TRIGGER airdrop_evm_allocation_active_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON airdrop_evm_allocation
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_active_evm_allocation_mutation();
 
-CREATE TRIGGER claim_solana_allocation_active_immutable
-  BEFORE INSERT OR UPDATE OR DELETE ON claim_solana_allocation
-  FOR EACH ROW EXECUTE FUNCTION claim_reject_active_solana_allocation_mutation();
+CREATE TRIGGER airdrop_solana_allocation_active_immutable
+  BEFORE INSERT OR UPDATE OR DELETE ON airdrop_solana_allocation
+  FOR EACH ROW EXECUTE FUNCTION airdrop_reject_active_solana_allocation_mutation();
 
 -- Main-pool OHLCV candle store (1m rolling 30d window + 1h permanent archive)
 -- and per-chain incremental swap cursor for the single-writer candle lane.
@@ -658,24 +658,178 @@ CREATE TABLE candle_sync_state (
   updated_at         timestamptz NOT NULL DEFAULT now()
 );
 
+
+-- ---------------------------------------------------------------------------
+-- Account API: referral short codes & Telegram notifications
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE referral_codes (
+  code        text        PRIMARY KEY,
+  address     text        NOT NULL UNIQUE,
+  app_domain  text        NOT NULL,
+  chain_id    integer     NOT NULL,
+  nonce       text        NOT NULL,
+  deadline    bigint      NOT NULL,
+  signature   text        NOT NULL,
+  sig_version smallint    NOT NULL DEFAULT 1,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT referral_codes_code_format
+    CHECK (code ~ '^[0-9A-HJKMNP-TV-Z]{8}$'),
+  CONSTRAINT referral_codes_address_format
+    CHECK (address ~ '^0x[0-9a-f]{40}$' AND address <> '0x0000000000000000000000000000000000000000'),
+  CONSTRAINT referral_codes_nonce_format
+    CHECK (nonce ~ '^0x[0-9a-f]{64}$'),
+  CONSTRAINT referral_codes_signature_format
+    CHECK (signature ~ '^0x[0-9a-f]{130,}$'),
+  CONSTRAINT referral_codes_sig_version_check
+    CHECK (sig_version = 1),
+  CONSTRAINT referral_codes_chain_id_positive
+    CHECK (chain_id > 0),
+  CONSTRAINT referral_codes_deadline_positive
+    CHECK (deadline > 0)
+);
+
+CREATE INDEX referral_codes_created_at_idx
+  ON referral_codes (created_at ASC, code ASC);
+
+CREATE TABLE tg_subscriptions (
+  address     text        PRIMARY KEY,
+  chat_id     text        NOT NULL,
+  app_domain  text        NOT NULL,
+  chain_id    integer     NOT NULL,
+  nonce       text        NOT NULL UNIQUE,
+  deadline    bigint      NOT NULL,
+  signature   text        NOT NULL,
+  sig_version smallint    NOT NULL DEFAULT 1,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tg_subscriptions_address_format
+    CHECK (address ~ '^0x[0-9a-f]{40}$' AND address <> '0x0000000000000000000000000000000000000000'),
+  CONSTRAINT tg_subscriptions_chat_id_format
+    CHECK (chat_id ~ '^[1-9][0-9]{0,20}$'),
+  CONSTRAINT tg_subscriptions_nonce_format
+    CHECK (nonce ~ '^0x[0-9a-f]{64}$'),
+  CONSTRAINT tg_subscriptions_signature_format
+    CHECK (signature ~ '^0x[0-9a-f]{130,}$'),
+  CONSTRAINT tg_subscriptions_sig_version_check
+    CHECK (sig_version = 1),
+  CONSTRAINT tg_subscriptions_chain_id_positive
+    CHECK (chain_id > 0),
+  CONSTRAINT tg_subscriptions_deadline_positive
+    CHECK (deadline > 0)
+);
+
+CREATE INDEX tg_subscriptions_chat_id_idx
+  ON tg_subscriptions (chat_id, address);
+
+CREATE TABLE tg_bind_tokens (
+  token_hash  text        PRIMARY KEY,
+  address     text        NOT NULL,
+  app_domain  text        NOT NULL,
+  chain_id    integer     NOT NULL,
+  nonce       text        NOT NULL UNIQUE,
+  deadline    bigint      NOT NULL,
+  signature   text        NOT NULL,
+  sig_version smallint    NOT NULL DEFAULT 1,
+  expires_at  timestamptz NOT NULL,
+  consumed_at timestamptz,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tg_bind_tokens_hash_format
+    CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  CONSTRAINT tg_bind_tokens_address_format
+    CHECK (address ~ '^0x[0-9a-f]{40}$' AND address <> '0x0000000000000000000000000000000000000000'),
+  CONSTRAINT tg_bind_tokens_nonce_format
+    CHECK (nonce ~ '^0x[0-9a-f]{64}$'),
+  CONSTRAINT tg_bind_tokens_signature_format
+    CHECK (signature ~ '^0x[0-9a-f]{130,}$'),
+  CONSTRAINT tg_bind_tokens_sig_version_check
+    CHECK (sig_version = 1),
+  CONSTRAINT tg_bind_tokens_chain_id_positive
+    CHECK (chain_id > 0),
+  CONSTRAINT tg_bind_tokens_deadline_positive
+    CHECK (deadline > 0)
+);
+
+CREATE INDEX tg_bind_tokens_expires_at_idx
+  ON tg_bind_tokens (expires_at);
+
+CREATE TABLE tg_consumed_nonces (
+  nonce       text        PRIMARY KEY,
+  action      text        NOT NULL,
+  account     text        NOT NULL,
+  expires_at  timestamptz NOT NULL,
+  consumed_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tg_consumed_nonces_nonce_format
+    CHECK (nonce ~ '^0x[0-9a-f]{64}$'),
+  CONSTRAINT tg_consumed_nonces_action_check
+    CHECK (action IN ('BIND_TELEGRAM_NOTIFY', 'UNBIND_TELEGRAM_NOTIFY')),
+  CONSTRAINT tg_consumed_nonces_account_format
+    CHECK (account ~ '^0x[0-9a-f]{40}$' AND account <> '0x0000000000000000000000000000000000000000')
+);
+
+CREATE INDEX tg_consumed_nonces_expires_at_idx
+  ON tg_consumed_nonces (expires_at);
+
+CREATE TABLE tg_notify_deliveries (
+  dedupe_key      text        PRIMARY KEY,
+  priority        smallint    NOT NULL,
+  chat_id         text,
+  message_text    text,
+  addresses       text[],
+  status          text        NOT NULL DEFAULT 'pending',
+  attempts        smallint    NOT NULL DEFAULT 0,
+  next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  last_error      text,
+  sent_at         timestamptz,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tg_notify_deliveries_dedupe_len
+    CHECK (length(dedupe_key) BETWEEN 1 AND 256),
+  CONSTRAINT tg_notify_deliveries_priority_check
+    CHECK (priority IN (0, 1, 2)),
+  CONSTRAINT tg_notify_deliveries_chat_id_format
+    CHECK (chat_id IS NULL OR chat_id ~ '^[1-9][0-9]{0,20}$'),
+  CONSTRAINT tg_notify_deliveries_status_check
+    CHECK (status IN ('pending', 'sent', 'failed', 'dropped')),
+  CONSTRAINT tg_notify_deliveries_attempts_nonneg
+    CHECK (attempts >= 0)
+);
+
+CREATE INDEX tg_notify_deliveries_pending_idx
+  ON tg_notify_deliveries (priority ASC, next_attempt_at ASC, created_at ASC)
+  WHERE status IN ('pending', 'failed');
+
+CREATE TABLE tg_notify_cursors (
+  cursor_key   text        PRIMARY KEY,
+  cursor_value text        NOT NULL,
+  updated_at   timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tg_notify_cursors_key_len
+    CHECK (length(cursor_key) BETWEEN 1 AND 128)
+);
+
 -- Down migration
 DROP TABLE IF EXISTS
+  tg_notify_cursors,
+  tg_notify_deliveries,
+  tg_consumed_nonces,
+  tg_bind_tokens,
+  tg_subscriptions,
+  referral_codes,
   candle_sync_state,
   verse_candle_1h,
   verse_candle_1m,
-  claim_reorg_audit,
-  claim_finalized_checkpoint,
-  claim_authorization,
-  claim_intent,
-  claim_chain_lease,
-  claim_chain_lock,
-  claim_record,
+  airdrop_reorg_audit,
+  airdrop_finalized_checkpoint,
+  airdrop_authorization,
+  airdrop_intent,
+  airdrop_chain_lease,
+  airdrop_chain_lock,
+  airdrop_record,
   voucher_record,
   solana_binding,
-  claim_solana_allocation,
-  claim_evm_allocation,
-  claim_sync_state,
-  claim_snapshot,
+  airdrop_solana_allocation,
+  airdrop_evm_allocation,
+  airdrop_sync_state,
+  airdrop_snapshot,
   dirty,
   hour_bucket_state,
   service_heartbeat,
@@ -688,8 +842,8 @@ DROP TABLE IF EXISTS
 
 DROP FUNCTION IF EXISTS
   voucher_record_reorg_guard(),
-  claim_record_reorg_guard(),
-  claim_reject_active_solana_allocation_mutation(),
-  claim_reject_active_evm_allocation_mutation(),
-  claim_reject_active_snapshot_mutation(),
-  claim_reject_mutation();
+  airdrop_record_reorg_guard(),
+  airdrop_reject_active_solana_allocation_mutation(),
+  airdrop_reject_active_evm_allocation_mutation(),
+  airdrop_reject_active_snapshot_mutation(),
+  airdrop_reject_mutation();

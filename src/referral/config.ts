@@ -1,16 +1,4 @@
-import { DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS } from './auth.ts';
-
-export const REFERRAL_API_PORT = 4178;
 export const REFERRAL_API_BASE_PATH = '/v1/referral';
-const DEFAULT_API_HOST = '127.0.0.1';
-const DEFAULT_CACHE_TTL_MS = 3_600_000;
-const DEFAULT_CACHE_MAX_ENTRIES = 10_000;
-const DEFAULT_MAX_IN_FLIGHT = 32;
-const DEFAULT_SHUTDOWN_GRACE_MS = 20_000;
-const DEFAULT_RATE_WINDOW_MS = 60_000;
-const DEFAULT_RATE_GLOBAL_MAX = 600;
-const DEFAULT_RATE_IP_MAX = 30;
-const DEFAULT_RATE_ADDRESS_MAX = 10;
 const DEFAULT_BACKUP_PREFIX = 'referral-codes';
 const DEFAULT_BACKUP_RETENTION_DAYS = 90;
 
@@ -19,28 +7,6 @@ export class ReferralConfigError extends Error {
     super(message);
     this.name = 'ReferralConfigError';
   }
-}
-
-export interface ReferralRateLimitConfig {
-  windowMs: number;
-  globalMax: number;
-  perIpMax: number;
-  perAddressMax: number;
-  redisRestUrl?: string | undefined;
-  redisRestToken?: string | undefined;
-}
-
-export interface ReferralConfig {
-  apiHost: string;
-  apiPort: number;
-  apiToken: string;
-  appDomain: string;
-  allowedChainIds: ReadonlySet<number>;
-  cacheTtlMs: number;
-  cacheMaxEntries: number;
-  maxInFlight: number;
-  shutdownGraceMs: number;
-  rateLimit: ReferralRateLimitConfig;
 }
 
 export interface ReferralBackupConfig {
@@ -58,7 +24,6 @@ function parsePositiveIntEnv(
   env: Record<string, string | undefined>,
   name: string,
   fallback: number,
-  options: { allowZero?: boolean } = {},
 ): number {
   const raw = env[name]?.trim();
   if (raw === undefined || raw === '') return fallback;
@@ -66,105 +31,10 @@ function parsePositiveIntEnv(
     throw new ReferralConfigError(`${name} must be an integer`);
   }
   const value = Number(raw);
-  const min = options.allowZero === true ? 0 : 1;
-  if (!Number.isSafeInteger(value) || value < min) {
-    throw new ReferralConfigError(`${name} must be >= ${min}`);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new ReferralConfigError(`${name} must be >= 1`);
   }
   return value;
-}
-
-function parseAllowedChainIds(raw: string | undefined): ReadonlySet<number> {
-  const trimmed = raw?.trim();
-  if (trimmed === undefined || trimmed === '') {
-    return new Set<number>(DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS);
-  }
-  const ids = new Set<number>();
-  for (const part of trimmed.split(',')) {
-    const item = part.trim();
-    if (!/^[1-9][0-9]*$/.test(item)) {
-      throw new ReferralConfigError(`invalid chainId in REFERRAL_ALLOWED_CHAIN_IDS: ${item}`);
-    }
-    const parsed = Number(item);
-    if (!Number.isSafeInteger(parsed)) {
-      throw new ReferralConfigError(`unsafe chainId in REFERRAL_ALLOWED_CHAIN_IDS: ${item}`);
-    }
-    ids.add(parsed);
-  }
-  if (ids.size === 0) {
-    throw new ReferralConfigError('REFERRAL_ALLOWED_CHAIN_IDS must contain at least one chainId');
-  }
-  return ids;
-}
-
-export function loadReferralConfig(env: Record<string, string | undefined>): ReferralConfig {
-  const apiToken = env.REFERRAL_API_TOKEN?.trim() ?? '';
-  if (apiToken.length === 0) {
-    throw new ReferralConfigError('REFERRAL_API_TOKEN is required');
-  }
-  if (env.NODE_ENV === 'production' && apiToken.length < 32) {
-    throw new ReferralConfigError(
-      'REFERRAL_API_TOKEN must be at least 32 characters in production',
-    );
-  }
-  const appDomain = env.REFERRAL_APP_DOMAIN?.trim() ?? '';
-  if (appDomain.length === 0) {
-    throw new ReferralConfigError('REFERRAL_APP_DOMAIN is required');
-  }
-  const apiHost = env.REFERRAL_API_HOST?.trim() || DEFAULT_API_HOST;
-  const apiPort = parsePositiveIntEnv(env, 'REFERRAL_API_PORT', REFERRAL_API_PORT);
-  if (apiPort > 65_535) {
-    throw new ReferralConfigError('REFERRAL_API_PORT must be <= 65535');
-  }
-  const redisRestUrl = env.UPSTASH_REDIS_REST_URL?.trim() || undefined;
-  const redisRestToken = env.UPSTASH_REDIS_REST_TOKEN?.trim() || undefined;
-  if ((redisRestUrl !== undefined) !== (redisRestToken !== undefined)) {
-    throw new ReferralConfigError(
-      'UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be set together',
-    );
-  }
-  if (redisRestUrl !== undefined) {
-    try {
-      const parsed = new URL(redisRestUrl);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new Error('bad protocol');
-      }
-    } catch {
-      throw new ReferralConfigError('UPSTASH_REDIS_REST_URL must be a valid HTTP(S) URL');
-    }
-  }
-  return {
-    apiHost,
-    apiPort,
-    apiToken,
-    appDomain,
-    allowedChainIds: parseAllowedChainIds(env.REFERRAL_ALLOWED_CHAIN_IDS),
-    cacheTtlMs: parsePositiveIntEnv(env, 'REFERRAL_CACHE_TTL_MS', DEFAULT_CACHE_TTL_MS, {
-      allowZero: true,
-    }),
-    cacheMaxEntries: parsePositiveIntEnv(
-      env,
-      'REFERRAL_CACHE_MAX_ENTRIES',
-      DEFAULT_CACHE_MAX_ENTRIES,
-    ),
-    maxInFlight: parsePositiveIntEnv(env, 'REFERRAL_MAX_IN_FLIGHT', DEFAULT_MAX_IN_FLIGHT),
-    shutdownGraceMs: parsePositiveIntEnv(
-      env,
-      'REFERRAL_SHUTDOWN_GRACE_MS',
-      DEFAULT_SHUTDOWN_GRACE_MS,
-    ),
-    rateLimit: {
-      windowMs: parsePositiveIntEnv(env, 'REFERRAL_RATE_WINDOW_MS', DEFAULT_RATE_WINDOW_MS),
-      globalMax: parsePositiveIntEnv(env, 'REFERRAL_RATE_GLOBAL_MAX', DEFAULT_RATE_GLOBAL_MAX),
-      perIpMax: parsePositiveIntEnv(env, 'REFERRAL_RATE_IP_MAX', DEFAULT_RATE_IP_MAX),
-      perAddressMax: parsePositiveIntEnv(
-        env,
-        'REFERRAL_RATE_ADDRESS_MAX',
-        DEFAULT_RATE_ADDRESS_MAX,
-      ),
-      redisRestUrl,
-      redisRestToken,
-    },
-  };
 }
 
 export function loadReferralBackupConfig(

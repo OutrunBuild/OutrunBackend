@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 
 import type { Logger } from 'pino';
 
-import { normalizeRequestId } from '../../claim/request-context.ts';
+import { normalizeRequestId } from '../../http/request-context.ts';
 import { logger as defaultLogger } from '../../logger.ts';
 import { errorMessageOf } from '../../redact.ts';
 import {

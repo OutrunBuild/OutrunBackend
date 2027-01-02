@@ -1,12 +1,12 @@
 import type { Pool } from 'pg';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { createViemChainReader } from '../../src/claim/chain.ts';
+import { createViemChainReader } from '../../src/airdrop/chain.ts';
 import {
-  ClaimConfigError,
-  loadClaimConfig,
-  loadClaimPolicyConfig,
-} from '../../src/claim/config.ts';
+  AirdropConfigError,
+  loadAirdropConfig,
+  loadAirdropPolicyConfig,
+} from '../../src/airdrop/config.ts';
 import { loadConfig } from '../../src/config.ts';
 import type { DirtyRow, DirtyStore } from '../../src/ingest/dirty.ts';
 import { fillHourGap } from '../../src/lanes/rollup/fill.ts';
@@ -25,7 +25,7 @@ import {
   BASE_DISTRIBUTOR,
   ETH_CREDIT,
   ETH_DISTRIBUTOR,
-} from '../helpers/claim-fixtures.ts';
+} from '../helpers/airdrop-fixtures.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
 import { FakeIndexer, createGate, makeBaseDeps, silentLogger } from '../helpers/worker-fixtures.ts';
 
@@ -54,18 +54,18 @@ function claimEnv(
 
 describe('finding repro: D06 blank signer address env', () => {
   it('does not turn a whitespace AIRDROP_SIGNER_EVM_ADDRESS into the invalid expected address 0x', () => {
-    const config = loadClaimConfig(claimEnv({ AIRDROP_SIGNER_EVM_ADDRESS: '   ' }));
+    const config = loadAirdropConfig(claimEnv({ AIRDROP_SIGNER_EVM_ADDRESS: '   ' }));
     expect(config.expectedEvmSignerAddress).toBeUndefined();
   });
 });
 
-describe('finding repro: D09 claim-reconcile skips chain RPC URL validation', () => {
+describe('finding repro: D09 airdrop-reconcile skips chain RPC URL validation', () => {
   it('rejects an http chain RPC URL in production when building the claim policy config', () => {
     const env = claimEnv({
       NODE_ENV: 'production',
       AIRDROP_ETHEREUM_RPC: 'http://rpc.internal',
     });
-    expect(() => loadClaimPolicyConfig(env)).toThrow(ClaimConfigError);
+    expect(() => loadAirdropPolicyConfig(env)).toThrow(AirdropConfigError);
   });
 });
 
@@ -156,7 +156,7 @@ describe('finding repro: D02 solana voucher rows are not filtered by poolId', ()
         return { rows: [] };
       },
     };
-    const store = await import('../../src/claim/store.ts');
+    const store = await import('../../src/airdrop/store.ts');
     await store.listSolanaVoucherRowsForEvm(
       db as never,
       'testnet',

@@ -29,19 +29,19 @@ const EXPECTED_TABLES = [
   'verse_candle_1m',
   'verse_candle_1h',
   'candle_sync_state',
-  'claim_snapshot',
-  'claim_evm_allocation',
-  'claim_solana_allocation',
-  'claim_chain_lock',
-  'claim_chain_lease',
-  'claim_intent',
-  'claim_authorization',
-  'claim_record',
+  'airdrop_snapshot',
+  'airdrop_evm_allocation',
+  'airdrop_solana_allocation',
+  'airdrop_chain_lock',
+  'airdrop_chain_lease',
+  'airdrop_intent',
+  'airdrop_authorization',
+  'airdrop_record',
   'solana_binding',
   'voucher_record',
-  'claim_sync_state',
-  'claim_finalized_checkpoint',
-  'claim_reorg_audit',
+  'airdrop_sync_state',
+  'airdrop_finalized_checkpoint',
+  'airdrop_reorg_audit',
   'referral_codes',
   'tg_subscriptions',
   'tg_bind_tokens',
@@ -151,7 +151,7 @@ const HOUR_BUCKET_STATE_COLUMNS: readonly ExpectedColumn[] = [
   ['updated_at', 'timestamp with time zone', true, 'now()'],
 ];
 
-const CLAIM_RECORD_COLUMNS = [
+const AIRDROP_RECORD_COLUMNS = [
   'environment',
   'campaign_id',
   'account',
@@ -165,14 +165,14 @@ const CLAIM_RECORD_COLUMNS = [
   'orphaned_at',
 ];
 
-const CLAIM_TRIGGERS = [
-  'claim_authorization_append_only',
-  'claim_chain_lock_append_only',
-  'claim_evm_allocation_active_immutable',
-  'claim_record_append_only',
-  'claim_reorg_audit_append_only',
-  'claim_snapshot_active_immutable',
-  'claim_solana_allocation_active_immutable',
+const AIRDROP_TRIGGERS = [
+  'airdrop_authorization_append_only',
+  'airdrop_chain_lock_append_only',
+  'airdrop_evm_allocation_active_immutable',
+  'airdrop_record_append_only',
+  'airdrop_reorg_audit_append_only',
+  'airdrop_snapshot_active_immutable',
+  'airdrop_solana_allocation_active_immutable',
   'solana_binding_append_only',
   'voucher_record_append_only',
 ];
@@ -364,8 +364,8 @@ describe('migrations/001_init baseline', () => {
     expect(await primaryKeyOf(pool, 'rollup_apr_state')).toEqual(['PRIMARY KEY (chain_id)']);
     expect(await primaryKeyOf(pool, 'hour_bucket_state')).toEqual(['PRIMARY KEY (chain_id)']);
 
-    expect(await columnNamesOf(pool, 'claim_record')).toEqual(CLAIM_RECORD_COLUMNS);
-    expect(await columnNamesOf(pool, 'claim_solana_allocation')).toContain('voucher_id');
+    expect(await columnNamesOf(pool, 'airdrop_record')).toEqual(AIRDROP_RECORD_COLUMNS);
+    expect(await columnNamesOf(pool, 'airdrop_solana_allocation')).toContain('voucher_id');
     expect(await columnNamesOf(pool, 'solana_binding')).toEqual([
       'environment',
       'pool_id',
@@ -380,21 +380,21 @@ describe('migrations/001_init baseline', () => {
       'evm_signature',
       'solana_signature',
     ]);
-    expect(await columnNamesOf(pool, 'claim_sync_state')).toEqual([
+    expect(await columnNamesOf(pool, 'airdrop_sync_state')).toEqual([
       'environment',
       'chain_id',
       'finalized_block',
       'updated_at',
       'finalized_block_hash',
     ]);
-    expect(await columnNamesOf(pool, 'claim_finalized_checkpoint')).toEqual([
+    expect(await columnNamesOf(pool, 'airdrop_finalized_checkpoint')).toEqual([
       'environment',
       'chain_id',
       'block_number',
       'block_hash',
       'created_at',
     ]);
-    expect(await columnNamesOf(pool, 'claim_reorg_audit')).toEqual([
+    expect(await columnNamesOf(pool, 'airdrop_reorg_audit')).toEqual([
       'id',
       'table_name',
       'action',
@@ -403,22 +403,22 @@ describe('migrations/001_init baseline', () => {
       'recorded_at',
     ]);
 
-    expect(await primaryKeyOf(pool, 'claim_snapshot')).toEqual(['PRIMARY KEY (id)']);
-    expect(await primaryKeyOf(pool, 'claim_intent')).toEqual(['PRIMARY KEY (id)']);
-    expect(await primaryKeyOf(pool, 'claim_evm_allocation')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_snapshot')).toEqual(['PRIMARY KEY (id)']);
+    expect(await primaryKeyOf(pool, 'airdrop_intent')).toEqual(['PRIMARY KEY (id)']);
+    expect(await primaryKeyOf(pool, 'airdrop_evm_allocation')).toEqual([
       'PRIMARY KEY (environment, campaign_id, account)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_solana_allocation')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_solana_allocation')).toEqual([
       'PRIMARY KEY (environment, pool_id, solana_pubkey)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_chain_lock')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_chain_lock')).toEqual([
       'PRIMARY KEY (environment, campaign_id, account)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_chain_lease')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_chain_lease')).toEqual([
       'PRIMARY KEY (environment, campaign_id, account)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_authorization')).toEqual(['PRIMARY KEY (id)']);
-    expect(await primaryKeyOf(pool, 'claim_record')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_authorization')).toEqual(['PRIMARY KEY (id)']);
+    expect(await primaryKeyOf(pool, 'airdrop_record')).toEqual([
       'PRIMARY KEY (environment, campaign_id, account)',
     ]);
     expect(await primaryKeyOf(pool, 'solana_binding')).toEqual([
@@ -427,13 +427,13 @@ describe('migrations/001_init baseline', () => {
     expect(await primaryKeyOf(pool, 'voucher_record')).toEqual([
       'PRIMARY KEY (environment, pool_id, voucher_id)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_sync_state')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_sync_state')).toEqual([
       'PRIMARY KEY (environment, chain_id)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_finalized_checkpoint')).toEqual([
+    expect(await primaryKeyOf(pool, 'airdrop_finalized_checkpoint')).toEqual([
       'PRIMARY KEY (environment, chain_id, block_number)',
     ]);
-    expect(await primaryKeyOf(pool, 'claim_reorg_audit')).toEqual(['PRIMARY KEY (id)']);
+    expect(await primaryKeyOf(pool, 'airdrop_reorg_audit')).toEqual(['PRIMARY KEY (id)']);
     expect(await columnNamesOf(pool, 'referral_codes')).toEqual([
       'code',
       'address',
@@ -503,19 +503,19 @@ describe('migrations/001_init baseline', () => {
     expect(await indexDefinition(pool, 'solana_binding_env_evm_idx')).toContain(
       '(environment, evm_address)',
     );
-    expect(await indexDefinition(pool, 'claim_record_chain_block_idx')).toContain(
+    expect(await indexDefinition(pool, 'airdrop_record_chain_block_idx')).toContain(
       'WHERE (orphaned_at IS NULL)',
     );
     expect(await indexDefinition(pool, 'voucher_record_pool_block_idx')).toContain(
       'WHERE (orphaned_at IS NULL)',
     );
-    expect(await indexDefinition(pool, 'claim_solana_allocation_voucher_id_key')).toContain(
+    expect(await indexDefinition(pool, 'airdrop_solana_allocation_voucher_id_key')).toContain(
       'CREATE UNIQUE INDEX',
     );
-    expect(await indexDefinition(pool, 'claim_intent_merkle_auth_reuse_idx')).toContain(
+    expect(await indexDefinition(pool, 'airdrop_intent_merkle_auth_reuse_idx')).toContain(
       "action = 'merkle_authorize'::text",
     );
-    expect(await indexDefinition(pool, 'claim_intent_voucher_auth_reuse_idx')).toContain(
+    expect(await indexDefinition(pool, 'airdrop_intent_voucher_auth_reuse_idx')).toContain(
       "action = 'voucher_authorize'::text",
     );
 
@@ -551,12 +551,12 @@ describe('migrations/001_init baseline', () => {
        WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace
        ORDER BY t.tgname`,
     );
-    expect(triggers.map((row) => row.tgname)).toEqual(CLAIM_TRIGGERS);
+    expect(triggers.map((row) => row.tgname)).toEqual(AIRDROP_TRIGGERS);
 
     const { rows: fk } = await pool.query<{ count: string }>(
       `SELECT count(*)::text AS count
        FROM pg_constraint
-       WHERE conname = 'claim_intent_snapshot_id_fkey' AND contype = 'f'`,
+       WHERE conname = 'airdrop_intent_snapshot_id_fkey' AND contype = 'f'`,
     );
     expect(fk[0]?.count).toBe('1');
   });

@@ -136,9 +136,8 @@ describe('checkCrossRepo', () => {
       'recompute.json',
       'heartbeat-note.json',
       'schema.json',
-      'referral-api.json',
+      'account-api.json',
       'metrics-api.json',
-      'notify-api.json',
     ]) {
       write(`contracts/${name}`, '{"fixture":true}');
       write(`OutrunDapp/contracts/outrun-backend/${name}`, '{"fixture":true}');

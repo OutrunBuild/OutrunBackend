@@ -36,11 +36,12 @@ Consumers:
 - The Dapp server calls the loopback-bound Airdrop API `/v1/airdrop/*` through
   Cloudflare Tunnel + Access. Browsers never call it directly and never receive
   `AIRDROP_API_TOKEN` or the Cloudflare Access service token. See §12.
-- The Dapp server calls the loopback-bound Notify API `/v1/notify/*` (port
-  `4179`) through Cloudflare Tunnel + Access for Telegram notification
+- The Dapp server calls the loopback-bound Account API (`127.0.0.1:4178`,
+  `/v1/account/health`, `/v1/referral/*`, `/v1/notify/*`) through Cloudflare
+  Tunnel + Access for referral short-code mapping and Telegram notification
   binding/status/unbinding. Browsers never call it directly and never receive
-  `NOTIFY_API_TOKEN` or the Cloudflare Access service token; status responses
-  expose only `{ enabled, bound, appDomain }`. See §15.
+  `ACCOUNT_API_TOKEN` or the Cloudflare Access service token; notify status
+  responses expose only `{ enabled, bound, appDomain }`. See §13 and §15.
 
 The derived tables are not the source of truth. They are rebuildable from
 onchain/subgraph reads by `pnpm backfill` plus one worker/reconcile cycle.
@@ -397,7 +398,7 @@ Production uses managed Postgres and separate service boundaries:
 | --- | --- | --- |
 | OutrunDapp | Vercel | Public HTTPS frontend, Preview/Staging/Production; no `DATABASE_URL` |
 | Metrics VPS | 4 vCPU / 8 GB VPS | Metrics worker, read-only Metrics API and recompute server; HTTP listeners on loopback behind `cloudflared` |
-| Airdrop API VPS | separate small VPS | Airdrop API on loopback behind `cloudflared`; outbound-only `claim-reconcile` |
+| Airdrop API VPS | separate small VPS | Airdrop API on loopback behind `cloudflared`; outbound-only `airdrop-reconcile` |
 | Signer Service VPS | separate private VPS | no public ingress; Airdrop API reaches it through private network + mTLS |
 | Postgres | managed Postgres | TLS, backups, PITR; separate worker, Metrics API read-only, Airdrop API and Signer roles |
 | Redis | Upstash Redis | shared rate-limit and short-lived state |
@@ -611,11 +612,11 @@ tracked in `docs/validation-plan.md`.
 
 `src/airdrop-api.ts` is a separate loopback Airdrop API process (`127.0.0.1:4177`,
 bearer token from `AIRDROP_API_TOKEN`, no browser CORS) serving `/v1/airdrop/*`.
-Its tables (`claim_snapshot`, `claim_evm_allocation`,
-`claim_solana_allocation`, `claim_chain_lock`, `claim_chain_lease`,
-`claim_intent`, `claim_authorization`, `claim_record`, `solana_binding`,
-`voucher_record`, `claim_sync_state`, `claim_finalized_checkpoint`, and
-`claim_reorg_audit`) live in the baseline migration `001_init.sql`. The
+Its tables (`airdrop_snapshot`, `airdrop_evm_allocation`,
+`airdrop_solana_allocation`, `airdrop_chain_lock`, `airdrop_chain_lease`,
+`airdrop_intent`, `airdrop_authorization`, `airdrop_record`, `solana_binding`,
+`voucher_record`, `airdrop_sync_state`, `airdrop_finalized_checkpoint`, and
+`airdrop_reorg_audit`) live in the baseline migration `001_init.sql`. The
 baseline includes the nullable Solana `voucher_id` unique key, binding proof
 columns, active snapshot and allocation immutability, authorization reuse
 indexes, verified finalized checkpoints, Claim/Voucher block provenance,
@@ -643,7 +644,7 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   `AIRDROP_BASE_ENABLED` toggle the default testnet chains; `AIRDROP_CHAINS_JSON`
   is mutually exclusive with the dedicated chain env keys and rejects mixed
   configuration. The default testnet chains (shared by Airdrop API, Signer
-  Service, and claim-reconcile through `loadClaimPolicyConfig`) read
+  Service, and airdrop-reconcile through `loadAirdropPolicyConfig`) read
   `AIRDROP_CAMPAIGN_CAP_WEI` (default `160000000000000000000`),
   `AIRDROP_SOLANA_POOL_CAP_WEI` (default `25000000000000000000`),
   `AIRDROP_SOLANA_MAX_CLAIM_WEI` (default `300000000000000000000`),
@@ -661,7 +662,7 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   (`validateSignerRequest`), reads tracked `claimed` state concurrently, and
   rejects the request with `CONFIG_MISMATCH` or `ALREADY_CLAIMED` as
   appropriate.
-  `claim-reconcile` loads the same shared configuration without comparing
+  `airdrop-reconcile` loads the same shared configuration without comparing
   campaign/pool parameters against chain state.
   Offline `activate` falls back to `AIRDROP_APPROVED_BY` and
   `AIRDROP_APPROVAL_REF` when the flags are omitted, and offline `import`,
@@ -699,13 +700,13 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   approval fields. Database triggers reject updates/deletes on active snapshots
   and inserts/updates/deletes on their allocation rows; only the one-time
   `voucher_id` backfill on a legacy NULL row is permitted.
-- `merkle_authorize` uses a two-phase chain lease (`claim_chain_lease`) before
-  calling the signer so permanent `claim_chain_lock` is never written before a
+- `merkle_authorize` uses a two-phase chain lease (`airdrop_chain_lease`) before
+  calling the signer so permanent `airdrop_chain_lock` is never written before a
   valid signature is issued. Definitive signer rejections release the lease
   immediately so the user can select another chain; uncertain transport
   timeouts retain the lease until `deadline` (at most 15 minutes) to prevent
-  cross-chain double-signing. On signing success, `claim_chain_lock`,
-  `claim_authorization`, and `claim_intent.response_json` commit atomically in
+  cross-chain double-signing. On signing success, `airdrop_chain_lock`,
+  `airdrop_authorization`, and `airdrop_intent.response_json` commit atomically in
   one transaction and clear the lease. Lease acquisition is a conditional
   upsert: an active lease is never overwritten, even by the same chain and
   nonce, so concurrent requests cannot both obtain signatures. Authorization requests
@@ -734,7 +735,7 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   campaign/paused reads for the startup-cache window, and shares one in-flight
   lookup for concurrent requests of the same address.
 - Airdrop API and Signer Service use separate configuration and trust boundaries.
-  `loadClaimConfig` requires the Airdrop API credentials, validates rate-limit
+  `loadAirdropConfig` requires the Airdrop API credentials, validates rate-limit
   settings, and requires `AIRDROP_SIGNER_PROVIDER=signer-service` in production.
   `loadSignerServicePolicyConfig` loads signing policy without
   `AIRDROP_API_TOKEN`, rejects the recursive `signer-service` provider, and
@@ -755,7 +756,7 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   service also verifies the domain, environment,
   deadline, and user EIP-712
   signature, then independently re-reads the active snapshot, eligibility,
-  permanent chain lock or matching unexpired `claim_chain_lease`, Solana
+  permanent chain lock or matching unexpired `airdrop_chain_lease`, Solana
   binding, existing claim/voucher record, on-chain campaign or VoucherPool
   configuration, pause state, time window, caps, `claimed`, and `usedVoucher`
   before signing. Voucher signing recomputes and verifies the stored EVM and
@@ -805,9 +806,9 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   waiting behind the connection pool. Production Redis REST and chain RPC URLs
   must use HTTPS.
 - Reconciliation is a separate process, not part of the Airdrop API server.
-  `pnpm claim-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
+  `pnpm airdrop-reconcile` scans `MerkleClaimed` and `VoucherClaimed` on all
   tracked chains from the persisted cursor/finalized cursor and writes
-  `claim_record`/`voucher_record` only from verified chain events and readbacks.
+  `airdrop_record`/`voucher_record` only from verified chain events and readbacks.
   Each applied chunk records a finalized checkpoint. If a stored cursor or an
   active record above the cursor no longer matches the canonical block hash,
   reconciliation finds the newest verified checkpoint, rewinds the cursor,
@@ -815,7 +816,7 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   replays from the next canonical block. An orphaned row is reinstated only if
   the replacement chain contains a valid event for the same account or voucher.
   Its PostgreSQL role needs `SELECT`, `INSERT`, and `UPDATE` on the claim and
-  voucher tables plus `INSERT` on `claim_reorg_audit`. The audit table is
+  voucher tables plus `INSERT` on `airdrop_reorg_audit`. The audit table is
   append-only and neither internal table is granted to the Signer Service.
   It uses policy configuration without Airdrop API credentials or signer access,
   holds a PostgreSQL advisory lock so replicas cannot overlap, and supports
@@ -831,26 +832,28 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   pool and exits non-zero if the pool fails to close.
 
 `pnpm airdrop-api` runs the server; `pnpm signer-service` runs the independent
-signer; and `pnpm claim-reconcile` runs reconciliation. `pnpm airdrop-api import
+signer; and `pnpm airdrop-reconcile` runs reconciliation. `pnpm airdrop-api import
 <global-dir>`, `pnpm airdrop-api seed-fixture <global-dir>`, and `pnpm airdrop-api
 activate <snapshot-id> --approved-by ... --approval-ref ...` handle offline
 lifecycle operations.
 
-## 13. Referral Short-Code API & R2 Disaster Recovery
+## 13. Account API (`/v1/referral/*`) & R2 Disaster Recovery
 
-`src/referral-api.ts` is a separate loopback HTTP service (`127.0.0.1:4178`,
-Bearer token from `REFERRAL_API_TOKEN`, no browser CORS) serving `/v1/referral/*`
-for Dapp server-side proxy routes behind Cloudflare Tunnel + Access. Its table
-`referral_codes` is added in append-only migration `002_referral_codes.sql` and
-never shares metrics worker locks.
+`src/account-api.ts` is the loopback Account HTTP service (`127.0.0.1:4178`,
+Bearer token from `ACCOUNT_API_TOKEN`, no browser CORS) serving
+`/v1/account/health`, `/v1/referral/*`, and (when `TELEGRAM_NOTIFY_BOT_USERNAME`
+is configured) `/v1/notify/*` for Dapp server-side proxy routes behind
+Cloudflare Tunnel + Access (wire contract `contracts/account-api.json`). Its
+table `referral_codes` lives in baseline migration `001_init.sql` and never
+shares metrics worker locks.
 
 - **Code grammar**: 8-character Crockford Base32 (`^[0-9A-HJKMNP-TV-Z]{8}$`, 40
   bits from `crypto.randomBytes(5)`, zero modulo bias), disjoint from 42-char
   `0x` EVM addresses. One permanent code per non-zero EVM address.
 - **Creation & proof**: `POST /v1/referral/codes` requires a valid EIP-712
   `CreateReferralCode` signature (`domain: { name: 'OutrunReferral', version: '1', chainId }`,
-  `action: 'CREATE_REFERRAL_CODE'`, `appDomain === REFERRAL_APP_DOMAIN`,
-  `now <= deadline <= now + 600`, `chainId` in `REFERRAL_ALLOWED_CHAIN_IDS`).
+  `action: 'CREATE_REFERRAL_CODE'`, `appDomain === ACCOUNT_APP_DOMAIN`,
+  `now <= deadline <= now + 600`, `chainId` in `ACCOUNT_ALLOWED_CHAIN_IDS`).
   Full proof columns (`app_domain`, `chain_id`, `nonce`, `deadline`, `signature`,
   `sig_version`) are persisted alongside `(code, address)` for offline
   self-verification. Writes use `INSERT ... ON CONFLICT (address) DO NOTHING`
@@ -912,22 +915,23 @@ contract is `contracts/metrics-api.json` and `tests/contracts/`.
   RPC endpoint (`METRICS_PRICE_RPC_URL` overrides the chain list; comma-separated
   URLs fail over in order).
 
-## 15. Telegram Notify API & Worker
+## 15. Telegram Notify Routes & Worker
 
-`src/notify-api.ts` is a loopback HTTP service (`127.0.0.1:4179`, Bearer token
-`NOTIFY_API_TOKEN`, no browser CORS) serving `/v1/notify/*` for Dapp server-side
-proxy routes behind Cloudflare Tunnel + Access. `src/notify-worker.ts` is a
-single-instance outbound-only worker (advisory lock `742119025`, exit `78` when
-busy, heartbeat row `service_heartbeat.id = 'notify-worker'`) that runs Telegram
-Bot `getUpdates` long polling, three key-event on-chain scanners, and a priority
-delivery dispatcher. Zero new npm dependencies are added (Node native `fetch` +
-`node:crypto` + existing `viem`/`pg`/`zod`). Its five tables live in append-only
-migrations `003_telegram_notify.sql` and `004_notify_delivery_addresses.sql`.
+Notification binding/status/unbinding routes (`/v1/notify/*`) are served by
+`src/account-api.ts` (`127.0.0.1:4178`, Bearer token `ACCOUNT_API_TOKEN`, no
+browser CORS) whenever `TELEGRAM_NOTIFY_BOT_USERNAME` is configured; when unset,
+`/v1/notify/*` fails closed with `503 SERVICE_UNAVAILABLE`. `src/notify-worker.ts`
+is a single-instance outbound-only worker (advisory lock `742119025`, exit `78`
+when busy, heartbeat row `service_heartbeat.id = 'notify-worker'`) that runs
+Telegram Bot `getUpdates` long polling, three key-event on-chain scanners, and a
+priority delivery dispatcher. Zero new npm dependencies are added (Node native
+`fetch` + `node:crypto` + existing `viem`/`pg`/`zod`). Its five tables live in
+baseline migration `001_init.sql`.
 
 - **Ownership proof & replay guard**: `POST /v1/notify/bind-tokens` and
   `POST /v1/notify/unbind` require EIP-712 signatures (`domain: { name: 'OutrunNotify', version: '1', chainId }`,
   `BindTelegramNotify` / `UnbindTelegramNotify`, `now <= deadline <= now + 600`,
-  `appDomain === NOTIFY_APP_DOMAIN`, `chainId` in `NOTIFY_ALLOWED_CHAIN_IDS`).
+  `appDomain === ACCOUNT_APP_DOMAIN`, `chainId` in `ACCOUNT_ALLOWED_CHAIN_IDS`).
   Both routes atomically record `nonce` in `tg_consumed_nonces` so neither bind
   nor unbind signatures can be replayed within their deadline window.
 - **Deep-link token & chat isolation**: Bind tokens are 24 random bytes encoded

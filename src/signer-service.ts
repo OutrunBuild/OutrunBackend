@@ -3,27 +3,27 @@ import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 
-import { createViemChainReader, type ChainReader } from './claim/chain.ts';
+import { createViemChainReader, type ChainReader } from './airdrop/chain.ts';
 import {
   loadSignerServicePolicyConfig,
-  ClaimConfigError,
-  type ClaimPolicyConfig,
-} from './claim/config.ts';
+  AirdropConfigError,
+  type AirdropPolicyConfig,
+} from './airdrop/config.ts';
 import {
   createSignerServiceServer,
   loadSignerServiceConfig,
   type SignerServiceConfig,
   type SignerServiceServer,
-} from './claim/signer-service.ts';
-import type { ClaimSigner } from './claim/signer.ts';
-import { buildSigner, type KmsModuleLoader } from './claim/signer-runtime.ts';
+} from './airdrop/signer-service.ts';
+import type { AirdropSigner } from './airdrop/signer.ts';
+import { buildSigner, type KmsModuleLoader } from './airdrop/signer-runtime.ts';
 import { createDatabasePool } from './db.ts';
 import { logger } from './logger.ts';
 import { errorMessageOf } from './redact.ts';
 
 interface SignerServiceRuntime {
   config: SignerServiceConfig;
-  claimConfig: ClaimPolicyConfig;
+  claimConfig: AirdropPolicyConfig;
   pool: Pool;
   server: SignerServiceServer;
 }
@@ -32,15 +32,15 @@ interface SignerServiceRuntimeDeps {
   pool?: Pool | undefined;
   createPool?: ((databaseUrl: string, max: number) => Pool) | undefined;
   readers?: Map<number, ChainReader> | undefined;
-  evmSigner?: ClaimSigner | undefined;
-  voucherSigner?: ClaimSigner | undefined;
+  evmSigner?: AirdropSigner | undefined;
+  voucherSigner?: AirdropSigner | undefined;
   kmsLoader?: KmsModuleLoader | undefined;
 }
 
 function requireDatabaseUrl(env: Record<string, string | undefined>): string {
   const value = env.DATABASE_URL?.trim();
   if (value === undefined || value.length === 0) {
-    throw new ClaimConfigError('DATABASE_URL is required');
+    throw new AirdropConfigError('DATABASE_URL is required');
   }
   return value;
 }

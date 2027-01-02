@@ -1,18 +1,18 @@
 import { privateKeyToAccount } from 'viem/accounts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { loadAccountApiConfig } from '../../src/account/config.ts';
+import { createAccountServer, type AccountServer } from '../../src/account/server.ts';
 import {
   MemoryRateLimitStore,
   RateLimitBackendError,
   type RateLimitStore,
-} from '../../src/claim/rate-limit.ts';
+} from '../../src/http/rate-limit.ts';
 import {
   CREATE_REFERRAL_CODE_TYPES,
   REFERRAL_CREATE_ACTION,
   referralTypedDataDomain,
 } from '../../src/referral/auth.ts';
-import { loadReferralConfig } from '../../src/referral/config.ts';
-import { createReferralServer, type ReferralServer } from '../../src/referral/server.ts';
 import { useDbSuite } from '../helpers/db-suite.ts';
 
 const databaseUrl = process.env.DATABASE_URL_TEST ?? '';
@@ -63,22 +63,22 @@ async function signPayload(
   };
 }
 
-describeDb('referral HTTP API server', () => {
+describeDb('account HTTP API server (referral routes)', () => {
   const getPool = useDbSuite(['referral_codes']);
-  let server: ReferralServer;
+  let server: AccountServer;
   let baseUrl: string;
   let limiter: MemoryRateLimitStore;
 
   beforeAll(async () => {
     limiter = new MemoryRateLimitStore(60_000);
-    const config = loadReferralConfig({
-      REFERRAL_API_TOKEN: TOKEN,
-      REFERRAL_APP_DOMAIN: APP_DOMAIN,
-      REFERRAL_RATE_IP_MAX: '20',
-      REFERRAL_RATE_ADDRESS_MAX: '10',
-      REFERRAL_RATE_GLOBAL_MAX: '100',
+    const config = loadAccountApiConfig({
+      ACCOUNT_API_TOKEN: TOKEN,
+      ACCOUNT_APP_DOMAIN: APP_DOMAIN,
+      ACCOUNT_RATE_IP_MAX: '20',
+      ACCOUNT_RATE_ADDRESS_MAX: '10',
+      ACCOUNT_RATE_GLOBAL_MAX: '100',
     });
-    server = createReferralServer({ pool: getPool(), config, rateLimitStore: limiter });
+    server = createAccountServer({ pool: getPool(), config, rateLimitStore: limiter });
     const port = await server.start(0, '127.0.0.1');
     baseUrl = `http://127.0.0.1:${port}`;
   });
@@ -96,18 +96,23 @@ describeDb('referral HTTP API server', () => {
     ...extra,
   });
 
-  it('rejects unauthenticated requests and responds to authenticated health checks', async () => {
-    const noAuth = await fetch(`${baseUrl}/v1/referral/health`);
+  it('rejects unauthenticated requests, responds to /v1/account/health, and returns 503 on /v1/notify/* when Telegram bot is unconfigured', async () => {
+    const noAuth = await fetch(`${baseUrl}/v1/account/health`);
     expect(noAuth.status).toBe(401);
 
-    const wrongAuth = await fetch(`${baseUrl}/v1/referral/health`, {
+    const wrongAuth = await fetch(`${baseUrl}/v1/account/health`, {
       headers: { authorization: 'Bearer wrong-token' },
     });
     expect(wrongAuth.status).toBe(401);
 
-    const ok = await fetch(`${baseUrl}/v1/referral/health`, { headers: authHeaders() });
+    const ok = await fetch(`${baseUrl}/v1/account/health`, { headers: authHeaders() });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ ok: true });
+    expect(await ok.json()).toEqual({ ok: true, notifyEnabled: false });
+
+    const notifyDisabled = await fetch(`${baseUrl}/v1/notify/accounts/${ACCOUNT_A.address}`, {
+      headers: authHeaders(),
+    });
+    expect(notifyDisabled.status).toBe(503);
   });
 
   it('creates a short code with EIP-712 proof, serves idempotently, caches hits, and never caches 404', async () => {
@@ -250,11 +255,11 @@ describeDb('referral HTTP API server', () => {
         throw new RateLimitBackendError('redis down');
       },
     };
-    const config = loadReferralConfig({
-      REFERRAL_API_TOKEN: TOKEN,
-      REFERRAL_APP_DOMAIN: APP_DOMAIN,
+    const config = loadAccountApiConfig({
+      ACCOUNT_API_TOKEN: TOKEN,
+      ACCOUNT_APP_DOMAIN: APP_DOMAIN,
     });
-    const isolated = createReferralServer({
+    const isolated = createAccountServer({
       pool: getPool(),
       config,
       rateLimitStore: brokenLimiter,

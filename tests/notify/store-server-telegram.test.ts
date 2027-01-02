@@ -3,6 +3,8 @@ import type { Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { loadAccountApiConfig } from '../../src/account/config.ts';
+import { type AccountServer, createAccountServer } from '../../src/account/server.ts';
 import {
   NOTIFY_BIND_ACTION,
   NOTIFY_UNBIND_ACTION,
@@ -12,8 +14,6 @@ import {
   hashBindToken,
   UNBIND_TELEGRAM_NOTIFY_TYPES,
 } from '../../src/notify/auth.ts';
-import { loadNotifyApiConfig } from '../../src/notify/config.ts';
-import { type NotifyServer, createNotifyServer } from '../../src/notify/server.ts';
 import {
   consumeBindToken,
   deleteAllByChat,
@@ -104,26 +104,28 @@ async function makeSignedBody(
 describeDb('notify API, store invariants, and Telegram command handler', () => {
   const getPool = useDbSuite(NOTIFY_TABLES);
   let pool: Pool;
-  let server: NotifyServer;
+  let server: AccountServer;
+  let serverOrigin: string;
   let baseUrl: string;
   let tokenCounter = 1;
 
   beforeAll(async () => {
     pool = getPool();
-    const config = loadNotifyApiConfig({
-      NOTIFY_API_TOKEN: API_TOKEN,
-      NOTIFY_APP_DOMAIN: APP_DOMAIN,
+    const config = loadAccountApiConfig({
+      ACCOUNT_API_TOKEN: API_TOKEN,
+      ACCOUNT_APP_DOMAIN: APP_DOMAIN,
       TELEGRAM_NOTIFY_BOT_USERNAME: 'OutrunNotifyBot',
-      NOTIFY_ALLOWED_CHAIN_IDS: '11155111,84532',
+      ACCOUNT_ALLOWED_CHAIN_IDS: '11155111,84532',
     });
-    server = createNotifyServer({
+    server = createAccountServer({
       pool,
       config,
       nowMs: () => NOW_MS,
       generateToken: () => generateBindToken(),
     });
     const port = await server.start(0, '127.0.0.1');
-    baseUrl = `http://127.0.0.1:${port}/v1/notify`;
+    serverOrigin = `http://127.0.0.1:${port}`;
+    baseUrl = `${serverOrigin}/v1/notify`;
   });
 
   beforeEach(() => {
@@ -135,8 +137,14 @@ describeDb('notify API, store invariants, and Telegram command handler', () => {
   });
 
   it('requires bearer token and returns privacy-minimal { bound } on status lookup', async () => {
-    const unauth = await fetch(`${baseUrl}/health`);
+    const unauth = await fetch(`${serverOrigin}/v1/account/health`);
     expect(unauth.status).toBe(401);
+
+    const health = await fetch(`${serverOrigin}/v1/account/health`, {
+      headers: { authorization: `Bearer ${API_TOKEN}` },
+    });
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({ ok: true, notifyEnabled: true });
 
     const statusRes = await fetch(`${baseUrl}/accounts/${ACCOUNTS[0]!.address}`, {
       headers: { authorization: `Bearer ${API_TOKEN}` },

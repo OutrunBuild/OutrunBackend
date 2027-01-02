@@ -338,12 +338,13 @@ Test the restore on a disposable database first, for example
 `createdb outrun_restore`, restore into it, and point a scratch `DATABASE_URL`
 at it for a `pnpm health` check.
 
-## Referral API & R2 disaster recovery
+## Account API (`/v1/referral/*` & `/v1/notify/*`), R2 DR & Notify Worker
 
-`pnpm referral-api` runs the loopback referral short-code API (`127.0.0.1:4178`,
-`/v1/referral/*`). Production exposes it via `cloudflared` (Cloudflare Tunnel +
-Access) to Vercel server routes only; browsers never receive `REFERRAL_API_TOKEN`
-or Cloudflare Access credentials.
+`pnpm account-api` runs the loopback Account API (`127.0.0.1:4178`), serving
+`/v1/account/health`, `/v1/referral/*`, and (when `TELEGRAM_NOTIFY_BOT_USERNAME`
+is set) `/v1/notify/*`. Production exposes it via `cloudflared` (Cloudflare
+Tunnel + Access) to Vercel server routes only; browsers never receive
+`ACCOUNT_API_TOKEN` or Cloudflare Access credentials.
 
 Daily off-site backups of `referral_codes` push deterministic gzipped JSONL
 snapshots and manifests (including full EIP-712 proof columns) to a dedicated
@@ -370,21 +371,17 @@ truncation); override only after manual investigation with `--allow-shrink`.
 and re-verifies every row's EIP-712 signature before writing inside one
 transaction.
 
-## Telegram Notify API & Worker
-
-`pnpm notify-api` serves the loopback binding/status API (`127.0.0.1:4179`,
-`/v1/notify/*`) behind Cloudflare Tunnel + Access for Vercel server routes only.
 `pnpm notify-worker` runs the single-instance Telegram long-polling bot,
 key-event on-chain scanners, and priority dispatcher (`NOTIFY_ADVISORY_LOCK_KEY = 742119025`;
 exits with code `78` if a second instance starts).
 
-1. Apply migrations `003_telegram_notify.sql` and `004_notify_delivery_addresses.sql`: `pnpm migrate`.
-2. Configure `NOTIFY_API_TOKEN`, `NOTIFY_APP_DOMAIN`, `TELEGRAM_NOTIFY_BOT_TOKEN`,
+1. Apply baseline migration `001_init.sql`: `pnpm migrate`.
+2. Configure `ACCOUNT_API_TOKEN`, `ACCOUNT_APP_DOMAIN`, `TELEGRAM_NOTIFY_BOT_TOKEN`,
    `TELEGRAM_NOTIFY_BOT_USERNAME`, and `NOTIFY_PUBLIC_WEB_ORIGIN` (use a dedicated
    bot token separate from `TELEGRAM_BOT_TOKEN` used by `pnpm health:alert`).
-3. Start `pnpm notify-api` and `pnpm notify-worker` (never run two worker
+3. Start `pnpm account-api` and `pnpm notify-worker` (never run two worker
    instances against the same bot token; do not auto-restart exit code `78`).
-4. Verify liveness via `GET http://127.0.0.1:4179/v1/notify/health` (Bearer auth)
+4. Verify liveness via `GET http://127.0.0.1:4178/v1/account/health` (Bearer auth)
    and `service_heartbeat.id = 'notify-worker'`.
 
 ## Blame
