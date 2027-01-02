@@ -138,6 +138,7 @@ describe('checkCrossRepo', () => {
       'schema.json',
       'referral-api.json',
       'metrics-api.json',
+      'notify-api.json',
     ]) {
       write(`contracts/${name}`, '{"fixture":true}');
       write(`OutrunDapp/contracts/outrun-backend/${name}`, '{"fixture":true}');

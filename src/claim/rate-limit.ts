@@ -10,7 +10,6 @@ export interface RateLimitDecision {
 }
 
 export interface RateLimitStore {
-  hasCapacity(entries: readonly RateLimitEntry[]): Promise<RateLimitDecision>;
   consumeMany(entries: readonly RateLimitEntry[]): Promise<RateLimitDecision>;
   consume(rawKey: string, max: number, windowMs?: number): Promise<RateLimitDecision>;
   reset?(): void;
@@ -123,10 +122,6 @@ export class MemoryRateLimitStore implements RateLimitStore {
 
   constructor(windowMs: number, nowMs?: () => number, maxBuckets?: number) {
     this.limiter = new RateLimiter(windowMs, nowMs, maxBuckets);
-  }
-
-  async hasCapacity(entries: readonly RateLimitEntry[]): Promise<RateLimitDecision> {
-    return this.limiter.hasCapacity(entries);
   }
 
   async consumeMany(entries: readonly RateLimitEntry[]): Promise<RateLimitDecision> {
@@ -260,7 +255,6 @@ export function createUpstashRedisRateLimitStore(
   };
 
   return {
-    hasCapacity: (entries) => run(entries, false),
     consumeMany: (entries) => run(entries, true),
     consume: (rawKey, max, windowMs) => run([{ key: rawKey, max, windowMs }], true),
   };

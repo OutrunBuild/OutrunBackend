@@ -18,13 +18,30 @@ import {
   METRICS_API_TOKEN_HEADER,
   METRICS_PRICE_DECIMALS,
   SORT_DEFINITIONS,
+  errorEnvelopeSchema,
+  healthResponseSchema,
   isValidBoundaryValue,
   rankedRequestSchema,
   rankedResponseSchema,
   totalsResponseSchema,
-  healthResponseSchema,
-  errorEnvelopeSchema,
 } from '../../src/metrics/api/contract.ts';
+import {
+  BIND_TELEGRAM_NOTIFY_TYPES,
+  DEFAULT_ALLOWED_NOTIFY_CHAIN_IDS,
+  NOTIFY_BIND_ACTION,
+  NOTIFY_BIND_TOKEN_BYTES,
+  NOTIFY_BIND_TOKEN_LENGTH,
+  NOTIFY_BIND_TOKEN_PATTERN,
+  NOTIFY_BIND_TOKEN_TTL_SECONDS,
+  NOTIFY_DOMAIN_NAME,
+  NOTIFY_DOMAIN_VERSION,
+  NOTIFY_MAX_ADDRESSES_PER_CHAT,
+  NOTIFY_MAX_DEADLINE_SKEW_SECONDS,
+  NOTIFY_UNBIND_ACTION,
+  UNBIND_TELEGRAM_NOTIFY_TYPES,
+} from '../../src/notify/auth.ts';
+import { NOTIFY_API_BASE_PATH, NOTIFY_API_PORT } from '../../src/notify/config.ts';
+import { NOTIFY_ERROR_CODES } from '../../src/notify/errors.ts';
 import {
   CREATE_REFERRAL_CODE_TYPES,
   DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS,
@@ -263,5 +280,67 @@ describe('metrics api wire contract', () => {
     const rows = contract.responses.rowsExample as { rows: Array<Record<string, unknown>> };
     const sample = SORT_DEFINITIONS.marketcap;
     expect(isValidBoundaryValue(String(rows.rows[0]?.sort_text), sample)).toBe(true);
+  });
+});
+
+interface NotifyApiContract {
+  port: number;
+  basePath: string;
+  bindToken: {
+    byteLength: number;
+    encodedLength: number;
+    pattern: string;
+    ttlSeconds: number;
+  };
+  limits: {
+    maxAddressesPerChat: number;
+  };
+  eip712: {
+    domainName: string;
+    domainVersion: string;
+    maxDeadlineSkewSeconds: number;
+    defaultAllowedChainIds: number[];
+    actions: {
+      bind: string;
+      unbind: string;
+    };
+    primaryTypes: {
+      bind: string;
+      unbind: string;
+    };
+    types: {
+      BindTelegramNotify: Array<{ name: string; type: string }>;
+      UnbindTelegramNotify: Array<{ name: string; type: string }>;
+    };
+  };
+  errorCodes: string[];
+}
+
+describe('notify api wire contract', () => {
+  const contract = readContract<NotifyApiContract>('notify-api.json');
+
+  it('matches server constants, bind token format, EIP-712 schema, and error codes', () => {
+    expect(contract.port).toBe(NOTIFY_API_PORT);
+    expect(contract.basePath).toBe(NOTIFY_API_BASE_PATH);
+    expect(contract.bindToken.byteLength).toBe(NOTIFY_BIND_TOKEN_BYTES);
+    expect(contract.bindToken.encodedLength).toBe(NOTIFY_BIND_TOKEN_LENGTH);
+    expect(contract.bindToken.pattern).toBe(NOTIFY_BIND_TOKEN_PATTERN.source);
+    expect(contract.bindToken.ttlSeconds).toBe(NOTIFY_BIND_TOKEN_TTL_SECONDS);
+    expect(contract.limits.maxAddressesPerChat).toBe(NOTIFY_MAX_ADDRESSES_PER_CHAT);
+    expect(contract.eip712.domainName).toBe(NOTIFY_DOMAIN_NAME);
+    expect(contract.eip712.domainVersion).toBe(NOTIFY_DOMAIN_VERSION);
+    expect(contract.eip712.maxDeadlineSkewSeconds).toBe(NOTIFY_MAX_DEADLINE_SKEW_SECONDS);
+    expect(contract.eip712.defaultAllowedChainIds).toEqual([...DEFAULT_ALLOWED_NOTIFY_CHAIN_IDS]);
+    expect(contract.eip712.actions.bind).toBe(NOTIFY_BIND_ACTION);
+    expect(contract.eip712.actions.unbind).toBe(NOTIFY_UNBIND_ACTION);
+    expect(contract.eip712.primaryTypes.bind).toBe('BindTelegramNotify');
+    expect(contract.eip712.primaryTypes.unbind).toBe('UnbindTelegramNotify');
+    expect(contract.eip712.types.BindTelegramNotify).toEqual([
+      ...BIND_TELEGRAM_NOTIFY_TYPES.BindTelegramNotify,
+    ]);
+    expect(contract.eip712.types.UnbindTelegramNotify).toEqual([
+      ...UNBIND_TELEGRAM_NOTIFY_TYPES.UnbindTelegramNotify,
+    ]);
+    expect(contract.errorCodes).toEqual([...NOTIFY_ERROR_CODES]);
   });
 });

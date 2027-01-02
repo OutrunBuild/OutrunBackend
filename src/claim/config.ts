@@ -699,13 +699,13 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
       }
     }
   }
-  const redisRestUrlRaw = env.AIRDROP_RATE_LIMIT_REDIS_REST_URL?.trim();
-  const redisRestTokenRaw = env.AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN?.trim();
+  const redisRestUrlRaw = env.UPSTASH_REDIS_REST_URL?.trim();
+  const redisRestTokenRaw = env.UPSTASH_REDIS_REST_TOKEN?.trim();
   const hasRedisUrl = redisRestUrlRaw !== undefined && redisRestUrlRaw.length > 0;
   const hasRedisToken = redisRestTokenRaw !== undefined && redisRestTokenRaw.length > 0;
   if (hasRedisUrl !== hasRedisToken) {
     throw new ClaimConfigError(
-      'AIRDROP_RATE_LIMIT_REDIS_REST_URL and AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN must be set together',
+      'UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be set together',
     );
   }
   if (hasRedisUrl) {
@@ -713,13 +713,13 @@ export function loadClaimConfig(env: Record<string, string | undefined>): ClaimC
     try {
       parsedRedis = new URL(redisRestUrlRaw!);
     } catch {
-      throw new ClaimConfigError('AIRDROP_RATE_LIMIT_REDIS_REST_URL must be a valid URL');
+      throw new ClaimConfigError('UPSTASH_REDIS_REST_URL must be a valid URL');
     }
     if (parsedRedis.protocol !== 'http:' && parsedRedis.protocol !== 'https:') {
-      throw new ClaimConfigError('AIRDROP_RATE_LIMIT_REDIS_REST_URL must use http or https');
+      throw new ClaimConfigError('UPSTASH_REDIS_REST_URL must use http or https');
     }
     if (env.NODE_ENV === 'production' && parsedRedis.protocol !== 'https:') {
-      throw new ClaimConfigError('production AIRDROP_RATE_LIMIT_REDIS_REST_URL must use https');
+      throw new ClaimConfigError('production UPSTASH_REDIS_REST_URL must use https');
     }
   }
   return {
