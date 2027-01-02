@@ -100,7 +100,7 @@ export function createRankingPriceReader(deps: RankingPriceReaderDeps): RankingP
       // ordered endpoints must cover the request budget without viem's default
       // retry loop, while still allowing normal public-RPC latency.
       transport: fallback(
-        deps.rpcUrls.map((url) => http(url, { timeout: 2_500, retryCount: 0 })),
+        deps.rpcUrls.map((url) => http(url, { timeout: 4_000, retryCount: 0 })),
         { rank: false, retryCount: 0 },
       ),
     });
