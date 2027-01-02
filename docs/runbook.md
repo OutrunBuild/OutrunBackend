@@ -109,7 +109,7 @@ copy `METRICS_API_TOKEN` or Access credentials into the browser.
    expected (UBNB has no feed); UETH RPC failures retain the last valid round
    for `METRICS_PRICE_RETENTION_MS` (default 5 min), then negative-cache for
    `METRICS_PRICE_FAILURE_TTL_MS` (default 10 s). Use `METRICS_PRICE_RPC_URL`
-   for a dedicated production HTTPS RPC.
+   (comma-separated for failover) for dedicated production HTTPS RPCs.
 6. Rollback: the API has no schema migration. Roll back the backend image/commit
    and restart the service. Stopping the API makes Dapp degrade to live and is
    an emergency degraded mode, not a clean rollback; restore the previous

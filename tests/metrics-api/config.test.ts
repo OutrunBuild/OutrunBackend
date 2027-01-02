@@ -75,19 +75,25 @@ describe('metrics api config', () => {
     ).toThrow(MetricsApiConfigError);
   });
 
-  it('accepts a previous token for rotation and validates the RPC override', () => {
+  it('accepts a previous token for rotation and validates the RPC override list', () => {
     const config = loadMetricsApiConfig(
       env({
         METRICS_API_TOKEN_PREVIOUS: 'previous-token',
-        METRICS_PRICE_RPC_URL: 'https://rpc.example',
+        METRICS_PRICE_RPC_URL: 'https://rpc.example, https://rpc2.example',
       }),
       entries,
     );
     expect(config.apiTokenPrevious).toBe('previous-token');
-    expect(config.priceRpcUrls).toEqual(['https://rpc.example']);
+    expect(config.priceRpcUrls).toEqual(['https://rpc.example', 'https://rpc2.example']);
     expect(() =>
       loadMetricsApiConfig(env({ METRICS_PRICE_RPC_URL: 'not a url' }), entries),
     ).toThrow(MetricsApiConfigError);
+    expect(() =>
+      loadMetricsApiConfig(env({ METRICS_PRICE_RPC_URL: 'https://rpc.example, bad' }), entries),
+    ).toThrow(MetricsApiConfigError);
+    expect(() => loadMetricsApiConfig(env({ METRICS_PRICE_RPC_URL: ',' }), entries)).toThrow(
+      MetricsApiConfigError,
+    );
     expect(() =>
       loadMetricsApiConfig(
         env({

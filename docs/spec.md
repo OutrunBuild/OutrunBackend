@@ -300,7 +300,7 @@ required `METRICS_API_TOKEN` (production ≥32 chars) and
 `METRICS_API_SHUTDOWN_GRACE_MS` (`20000`), `METRICS_API_REQUEST_TIMEOUT_MS`
 (`8000`), `METRICS_PRICE_TTL_MS` (`30000`), `METRICS_PRICE_RETENTION_MS`
 (`300000`), `METRICS_PRICE_FAILURE_TTL_MS` (`10000`), `METRICS_PRICE_RPC_URL`
-(optional; HTTPS in production), `METRICS_API_TOKEN_PREVIOUS` (rotation
+(optional comma-separated URLs; HTTPS in production), `METRICS_API_TOKEN_PREVIOUS` (rotation
 window), `METRICS_STALE_MS` (`3600000`), `METRICS_GATE_TTL_MS` (`30000`), and
 `METRICS_PROBE_TTL_MS` (`30000`).
 
@@ -904,5 +904,6 @@ contract is `contracts/metrics-api.json` and `tests/contracts/`.
 - **Prices**: the ranking price reader caches success for
   `METRICS_PRICE_TTL_MS` with stale-while-revalidate, retains the last valid
   round for `METRICS_PRICE_RETENTION_MS` during RPC failures, negatively caches
-  failures for `METRICS_PRICE_FAILURE_TTL_MS`, and uses one 4000 ms attempt per
-  RPC endpoint (`METRICS_PRICE_RPC_URL` overrides the chain list).
+  failures for `METRICS_PRICE_FAILURE_TTL_MS`, and uses one 3000 ms attempt per
+  RPC endpoint (`METRICS_PRICE_RPC_URL` overrides the chain list; comma-separated
+  URLs fail over in order).
