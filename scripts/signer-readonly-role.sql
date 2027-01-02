@@ -30,12 +30,12 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM outrun_signer_ro;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM outrun_signer_ro;
 
 GRANT SELECT ON TABLE
-  public.claim_snapshot,
-  public.claim_evm_allocation,
-  public.claim_solana_allocation,
-  public.claim_chain_lock,
-  public.claim_chain_lease,
+  public.airdrop_snapshot,
+  public.airdrop_evm_allocation,
+  public.airdrop_solana_allocation,
+  public.airdrop_chain_lock,
+  public.airdrop_chain_lease,
   public.solana_binding,
-  public.claim_record,
+  public.airdrop_record,
   public.voucher_record
 TO outrun_signer_ro;

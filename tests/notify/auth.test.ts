@@ -13,7 +13,8 @@ import {
   UNBIND_TELEGRAM_NOTIFY_TYPES,
   validateNotifyProof,
 } from '../../src/notify/auth.ts';
-import { loadNotifyApiConfig, loadNotifyWorkerConfig } from '../../src/notify/config.ts';
+import { loadAccountApiConfig } from '../../src/account/config.ts';
+import { loadNotifyWorkerConfig } from '../../src/notify/config.ts';
 
 const TEST_ACCOUNT = privateKeyToAccount(
   '0x1111111111111111111111111111111111111111111111111111111111111111',
@@ -171,33 +172,39 @@ describe('notify auth & config', () => {
 
   it('normalizes loopback hosts and rejects non-loopback or malformed ones', () => {
     const base = {
-      NOTIFY_API_TOKEN: '0123456789abcdef',
-      NOTIFY_APP_DOMAIN: 'outrun.build',
+      ACCOUNT_API_TOKEN: '0123456789abcdef',
+      ACCOUNT_APP_DOMAIN: 'outrun.build',
       TELEGRAM_NOTIFY_BOT_USERNAME: 'OutrunNotifyBot',
     };
-    expect(loadNotifyApiConfig({ ...base, NOTIFY_API_HOST: '[::1]' }).apiHost).toBe('::1');
-    expect(loadNotifyApiConfig({ ...base, NOTIFY_API_HOST: '::1' }).apiHost).toBe('::1');
-    expect(loadNotifyApiConfig({ ...base, NOTIFY_API_HOST: 'localhost' }).apiHost).toBe(
+    expect(loadAccountApiConfig({ ...base, ACCOUNT_API_HOST: '[::1]' }).apiHost).toBe('::1');
+    expect(loadAccountApiConfig({ ...base, ACCOUNT_API_HOST: '::1' }).apiHost).toBe('::1');
+    expect(loadAccountApiConfig({ ...base, ACCOUNT_API_HOST: 'localhost' }).apiHost).toBe(
       'localhost',
     );
     for (const host of ['[::1', '::2', '127.0.0.1.evil.com', '[0.0.0.0]']) {
-      expect(() => loadNotifyApiConfig({ ...base, NOTIFY_API_HOST: host })).toThrow(/loopback/);
+      expect(() => loadAccountApiConfig({ ...base, ACCOUNT_API_HOST: host })).toThrow(/loopback/);
     }
   });
 
   it('validates API and Worker env config strictly', () => {
-    const apiCfg = loadNotifyApiConfig({
-      NOTIFY_API_TOKEN: '0123456789abcdef',
-      NOTIFY_APP_DOMAIN: 'outrun.build',
+    const apiCfg = loadAccountApiConfig({
+      ACCOUNT_API_TOKEN: '0123456789abcdef',
+      ACCOUNT_APP_DOMAIN: 'outrun.build',
       TELEGRAM_NOTIFY_BOT_USERNAME: '@OutrunNotifyBot',
     });
-    expect(apiCfg.botUsername).toBe('OutrunNotifyBot');
-    expect(apiCfg.apiPort).toBe(4179);
+    expect(apiCfg.notify?.botUsername).toBe('OutrunNotifyBot');
+    expect(apiCfg.apiPort).toBe(4178);
+
+    const referralOnlyCfg = loadAccountApiConfig({
+      ACCOUNT_API_TOKEN: '0123456789abcdef',
+      ACCOUNT_APP_DOMAIN: 'outrun.build',
+    });
+    expect(referralOnlyCfg.notify).toBeNull();
 
     expect(() =>
-      loadNotifyApiConfig({
-        NOTIFY_API_TOKEN: 'short',
-        NOTIFY_APP_DOMAIN: 'outrun.build',
+      loadAccountApiConfig({
+        ACCOUNT_API_TOKEN: 'short',
+        ACCOUNT_APP_DOMAIN: 'outrun.build',
         TELEGRAM_NOTIFY_BOT_USERNAME: 'OutrunNotifyBot',
       }),
     ).toThrow(/at least 16/);
@@ -214,28 +221,28 @@ describe('notify auth & config', () => {
 
   it('rejects non-loopback host, out-of-range port, weak production token, and invalid Redis URL', () => {
     const base = {
-      NOTIFY_API_TOKEN: '0123456789abcdef',
-      NOTIFY_APP_DOMAIN: 'outrun.build',
+      ACCOUNT_API_TOKEN: '0123456789abcdef',
+      ACCOUNT_APP_DOMAIN: 'outrun.build',
       TELEGRAM_NOTIFY_BOT_USERNAME: 'OutrunNotifyBot',
     };
-    expect(() => loadNotifyApiConfig({ ...base, NOTIFY_API_HOST: '0.0.0.0' })).toThrow(
+    expect(() => loadAccountApiConfig({ ...base, ACCOUNT_API_HOST: '0.0.0.0' })).toThrow(
       /bind loopback/,
     );
-    expect(() => loadNotifyApiConfig({ ...base, NOTIFY_API_PORT: '70000' })).toThrow(/<= 65535/);
+    expect(() => loadAccountApiConfig({ ...base, ACCOUNT_API_PORT: '70000' })).toThrow(/<= 65535/);
     expect(() =>
-      loadNotifyApiConfig({ ...base, NODE_ENV: 'production', NOTIFY_API_TOKEN: 'a'.repeat(16) }),
+      loadAccountApiConfig({ ...base, NODE_ENV: 'production', ACCOUNT_API_TOKEN: 'a'.repeat(16) }),
     ).toThrow(/at least 32 bytes/);
     expect(() =>
-      loadNotifyApiConfig({
+      loadAccountApiConfig({
         ...base,
         NODE_ENV: 'production',
-        NOTIFY_API_TOKEN: 'a'.repeat(32),
+        ACCOUNT_API_TOKEN: 'a'.repeat(32),
         UPSTASH_REDIS_REST_URL: 'http://redis.example.test',
         UPSTASH_REDIS_REST_TOKEN: 'token',
       }),
     ).toThrow(/must use https/);
     expect(() =>
-      loadNotifyApiConfig({
+      loadAccountApiConfig({
         ...base,
         UPSTASH_REDIS_REST_URL: 'redis',
         UPSTASH_REDIS_REST_TOKEN: 'token',

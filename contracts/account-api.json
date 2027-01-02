@@ -1,0 +1,106 @@
+{
+  "note": "Cross-repo wire contract for OutrunBackend Account API (/v1/account/health, /v1/referral/*, /v1/notify/*). Pinned by OutrunBackend and mirrored under OutrunDapp/contracts/outrun-backend/.",
+  "port": 4178,
+  "basePath": "/v1/account",
+  "health": { "method": "GET", "path": "/v1/account/health" },
+  "referral": {
+    "basePath": "/v1/referral",
+    "code": {
+      "alphabet": "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+      "length": 8,
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{8}$"
+    },
+    "eip712": {
+      "domainName": "OutrunReferral",
+      "domainVersion": "1",
+      "primaryType": "CreateReferralCode",
+      "action": "CREATE_REFERRAL_CODE",
+      "maxDeadlineSkewSeconds": 600,
+      "defaultAllowedChainIds": [1, 8453, 56, 11155111, 84532, 421614],
+      "types": {
+        "CreateReferralCode": [
+          { "name": "appDomain", "type": "string" },
+          { "name": "account", "type": "address" },
+          { "name": "action", "type": "string" },
+          { "name": "nonce", "type": "bytes32" },
+          { "name": "deadline", "type": "uint256" }
+        ]
+      }
+    },
+    "routes": {
+      "lookupByCode": { "method": "GET", "path": "/v1/referral/codes/:code" },
+      "lookupByAccount": { "method": "GET", "path": "/v1/referral/accounts/:address" },
+      "createCode": { "method": "POST", "path": "/v1/referral/codes" }
+    },
+    "errorCodes": [
+      "UNAUTHORIZED",
+      "INVALID_REQUEST",
+      "INVALID_SIGNATURE",
+      "EXPIRED_SIGNATURE",
+      "NOT_FOUND",
+      "RATE_LIMITED",
+      "RATE_LIMIT_UNAVAILABLE",
+      "SERVICE_UNAVAILABLE",
+      "INTERNAL_ERROR"
+    ]
+  },
+  "notify": {
+    "basePath": "/v1/notify",
+    "bindToken": {
+      "byteLength": 24,
+      "encodedLength": 32,
+      "pattern": "^[A-Za-z0-9_-]{32}$",
+      "ttlSeconds": 300
+    },
+    "limits": {
+      "maxAddressesPerChat": 5
+    },
+    "eip712": {
+      "domainName": "OutrunNotify",
+      "domainVersion": "1",
+      "maxDeadlineSkewSeconds": 600,
+      "defaultAllowedChainIds": [1, 8453, 56, 11155111, 84532, 421614],
+      "actions": {
+        "bind": "BIND_TELEGRAM_NOTIFY",
+        "unbind": "UNBIND_TELEGRAM_NOTIFY"
+      },
+      "primaryTypes": {
+        "bind": "BindTelegramNotify",
+        "unbind": "UnbindTelegramNotify"
+      },
+      "types": {
+        "BindTelegramNotify": [
+          { "name": "appDomain", "type": "string" },
+          { "name": "account", "type": "address" },
+          { "name": "action", "type": "string" },
+          { "name": "nonce", "type": "bytes32" },
+          { "name": "deadline", "type": "uint256" }
+        ],
+        "UnbindTelegramNotify": [
+          { "name": "appDomain", "type": "string" },
+          { "name": "account", "type": "address" },
+          { "name": "action", "type": "string" },
+          { "name": "nonce", "type": "bytes32" },
+          { "name": "deadline", "type": "uint256" }
+        ]
+      }
+    },
+    "routes": {
+      "accountStatus": { "method": "GET", "path": "/v1/notify/accounts/:address" },
+      "createBindToken": { "method": "POST", "path": "/v1/notify/bind-tokens" },
+      "unbind": { "method": "POST", "path": "/v1/notify/unbind" }
+    },
+    "errorCodes": [
+      "UNAUTHORIZED",
+      "INVALID_REQUEST",
+      "INVALID_SIGNATURE",
+      "EXPIRED_SIGNATURE",
+      "NONCE_REUSED",
+      "NOT_FOUND",
+      "RATE_LIMITED",
+      "RATE_LIMIT_UNAVAILABLE",
+      "SERVICE_UNAVAILABLE",
+      "INTERNAL_ERROR"
+    ]
+  }
+}

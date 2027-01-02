@@ -25,11 +25,12 @@ Tunnel + Access:
   Access. It has no browser CORS and does not hold signing keys; the
   independent Signer Service signs and the separate reconcile process fills
   finalized on-chain records. See `docs/spec.md` §12.
-- **Telegram Notify API & Worker:** a loopback process at `127.0.0.1:4179`
-  serving `/v1/notify/*` to the Dapp server through Cloudflare Tunnel +
-  Access, plus the single-instance `pnpm notify-worker` long-polling Telegram
-  bot with three high-risk on-chain scanners. See `docs/spec.md` §15 and
-  `docs/runbook.md`.
+- **Account API & Telegram Notify Worker:** a loopback process at
+  `127.0.0.1:4178` (`pnpm account-api`) serving `/v1/account/health`,
+  `/v1/referral/*`, and `/v1/notify/*` to the Dapp server through Cloudflare
+  Tunnel + Access, plus the single-instance `pnpm notify-worker` long-polling
+  Telegram bot with three high-risk on-chain scanners. See `docs/spec.md` §13,
+  §15 and `docs/runbook.md`.
 
 `verse_metrics`, `verse_totals`, `sync_state`, and `service_heartbeat` are
 derived indexes of onchain/subgraph reads. `docs/spec.md` is the authoritative
@@ -103,10 +104,10 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm hooks`     | `lefthook install --force`                                      | Install git hooks into `core.hooksPath` (pre-commit Biome, pre-push verify). |
 | `pnpm migrate`   | `node --env-file-if-exists=.env --env-file-if-exists=.env.local ./node_modules/node-pg-migrate/bin/node-pg-migrate.js up` | Apply SQL migrations. |
 | `pnpm airdrop-api` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/airdrop-api.ts` | Run Airdrop API, or `import`, `seed-fixture`, `activate` snapshots. |
-| `pnpm notify-api` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/notify-api.ts` | Run the loopback Telegram Notify API. |
+| `pnpm account-api` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/account-api.ts` | Run the loopback Account API (`/v1/referral/*` and `/v1/notify/*`). |
 | `pnpm notify-worker` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/notify-worker.ts` | Run the single-instance Telegram Notify worker and scanners. |
 | `pnpm signer-service` | `node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts` | Run the independent signing service. |
-| `pnpm claim-reconcile` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/claim-reconcile.ts` | Run finalized-only claim reconciliation (`--once` for one pass). |
+| `pnpm airdrop-reconcile` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/airdrop-reconcile.ts` | Run finalized-only airdrop reconciliation (`--once` for one pass). |
 | `pnpm backfill`  | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/backfill.ts`                | Backfill from onchain reads. |
 | `pnpm health`    | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/health.ts`                  | Health snapshot (JSON; exit 0/2/1). |
 | `pnpm health:alert` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/health-alert.ts`     | Health probe + healthchecks.io ping / webhook / Telegram; `--dry-run`. |

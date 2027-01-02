@@ -3,25 +3,25 @@ import { pathToFileURL } from 'node:url';
 import type { Pool } from 'pg';
 import type { Logger } from 'pino';
 
-import { createViemChainReader, type ChainReader } from './claim/chain.ts';
+import { createViemChainReader, type ChainReader } from './airdrop/chain.ts';
 import {
-  loadClaimConfig,
-  parseClaimCampaignId,
-  parseClaimEnvironment,
-  ClaimConfigError,
-  type ClaimConfig,
-} from './claim/config.ts';
-import { loadValidatedSnapshot } from './claim/manifest.ts';
-import { createClaimServer, type ClaimServer } from './claim/server.ts';
-import { createClaimService, type ClaimService } from './claim/service.ts';
-import type { ClaimSigner } from './claim/signer.ts';
-import { buildSigner, type KmsModuleLoader } from './claim/signer-runtime.ts';
+  loadAirdropConfig,
+  parseAirdropCampaignId,
+  parseAirdropEnvironment,
+  AirdropConfigError,
+  type AirdropConfig,
+} from './airdrop/config.ts';
+import { loadValidatedSnapshot } from './airdrop/manifest.ts';
+import { createAirdropServer, type AirdropServer } from './airdrop/server.ts';
+import { createAirdropService, type AirdropService } from './airdrop/service.ts';
+import type { AirdropSigner } from './airdrop/signer.ts';
+import { buildSigner, type KmsModuleLoader } from './airdrop/signer-runtime.ts';
 import {
   activateSnapshot,
   backfillVoucherIds,
   countMissingVoucherIds,
   importValidatedSnapshot,
-} from './claim/store.ts';
+} from './airdrop/store.ts';
 import { createDatabasePool } from './db.ts';
 import { logger } from './logger.ts';
 import { errorMessageOf } from './redact.ts';
@@ -29,30 +29,31 @@ import { assertLocalDatabaseTarget } from './seed.ts';
 
 function requireEnv(env: Record<string, string | undefined>, name: string): string {
   const value = env[name]?.trim();
-  if (value === undefined || value.length === 0) throw new ClaimConfigError(`${name} is required`);
+  if (value === undefined || value.length === 0)
+    throw new AirdropConfigError(`${name} is required`);
   return value;
 }
 
-interface ClaimRuntimeDeps {
+interface AirdropRuntimeDeps {
   pool?: Pool;
   createPool?: (databaseUrl: string) => Pool;
   readers?: Map<number, ChainReader>;
-  evmSigner?: ClaimSigner;
-  voucherSigner?: ClaimSigner;
+  evmSigner?: AirdropSigner;
+  voucherSigner?: AirdropSigner;
   kmsLoader?: KmsModuleLoader;
 }
 
-interface ClaimRuntime {
-  service: ClaimService;
-  server: ClaimServer;
-  config: ClaimConfig;
+interface AirdropRuntime {
+  service: AirdropService;
+  server: AirdropServer;
+  config: AirdropConfig;
 }
 
-export type ClaimRuntimeFactory = (
+export type AirdropRuntimeFactory = (
   env: Record<string, string | undefined>,
   log: Logger,
-  deps: ClaimRuntimeDeps,
-) => Promise<ClaimRuntime>;
+  deps: AirdropRuntimeDeps,
+) => Promise<AirdropRuntime>;
 
 function parseNonNegativeIntegerEnv(
   value: string | undefined,
@@ -62,11 +63,11 @@ function parseNonNegativeIntegerEnv(
   const trimmed = value?.trim();
   if (trimmed === undefined || trimmed === '') return fallback;
   if (!/^[0-9]+$/.test(trimmed)) {
-    throw new ClaimConfigError(`${name} must be a non-negative integer`);
+    throw new AirdropConfigError(`${name} must be a non-negative integer`);
   }
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed)) {
-    throw new ClaimConfigError(`${name} must be a non-negative integer`);
+    throw new AirdropConfigError(`${name} must be a non-negative integer`);
   }
   return parsed;
 }
@@ -87,16 +88,16 @@ export function parseShutdownGraceMs(env: Record<string, string | undefined>): n
   );
 }
 
-export async function buildClaimRuntime(
+export async function buildAirdropRuntime(
   env: Record<string, string | undefined> = process.env,
   log: Logger = logger,
-  deps: ClaimRuntimeDeps = {},
-): Promise<ClaimRuntime> {
+  deps: AirdropRuntimeDeps = {},
+): Promise<AirdropRuntime> {
   const startupCacheMs = parseStartupCacheMs(env);
-  const config = loadClaimConfig(env);
+  const config = loadAirdropConfig(env);
   const databaseUrl = env.DATABASE_URL?.trim();
   if (databaseUrl === undefined || databaseUrl.length === 0) {
-    throw new ClaimConfigError('DATABASE_URL is required');
+    throw new AirdropConfigError('DATABASE_URL is required');
   }
   let pool: Pool;
   if (deps.pool !== undefined) {
@@ -131,7 +132,7 @@ export async function buildClaimRuntime(
       );
     }
   }
-  const service = createClaimService({
+  const service = createAirdropService({
     config,
     pool,
     evmSigner,
@@ -140,12 +141,12 @@ export async function buildClaimRuntime(
     logger: log,
     startupCacheMs,
   });
-  const server = createClaimServer({ service, config, logger: log });
+  const server = createAirdropServer({ service, config, logger: log });
   return { service, server, config };
 }
 
-interface ClaimShutdownDeps {
-  server: ClaimServer;
+interface AirdropShutdownDeps {
+  server: AirdropServer;
   pool: Pick<Pool, 'end'>;
   graceMs: number;
   log?: Logger | undefined;
@@ -153,7 +154,7 @@ interface ClaimShutdownDeps {
 
 const shutdownPromises = new WeakMap<object, Promise<void>>();
 
-export function shutdownAirdropApi(deps: ClaimShutdownDeps): Promise<void> {
+export function shutdownAirdropApi(deps: AirdropShutdownDeps): Promise<void> {
   const existing = shutdownPromises.get(deps.server);
   if (existing !== undefined) return existing;
   const shutdown = (async () => {
@@ -197,7 +198,7 @@ export async function ensureVoucherIdsBackfilled(pool: Pool): Promise<void> {
     await backfillVoucherIds(pool);
     const missingAfter = await countMissingVoucherIds(pool);
     if (missingAfter > 0) {
-      throw new ClaimConfigError('claim_solana_allocation still has rows without voucher_id');
+      throw new AirdropConfigError('airdrop_solana_allocation still has rows without voucher_id');
     }
   }
 }
@@ -208,7 +209,7 @@ async function runServe(
 ): Promise<void> {
   const graceMs = parseShutdownGraceMs(env);
   parseStartupCacheMs(env);
-  const runtimeFactory = cliDeps.runtimeFactory ?? buildClaimRuntime;
+  const runtimeFactory = cliDeps.runtimeFactory ?? buildAirdropRuntime;
   const { service, server } = await runtimeFactory(env, logger, {
     createPool: cliDeps.createPool,
   });
@@ -259,7 +260,7 @@ interface ClaimCliDeps {
   createPool?: ((databaseUrl: string) => Pool) | undefined;
   print?: ((value: unknown) => void) | undefined;
   runServe?: (() => Promise<void>) | undefined;
-  runtimeFactory?: ClaimRuntimeFactory | undefined;
+  runtimeFactory?: AirdropRuntimeFactory | undefined;
 }
 
 async function withPool<T>(
@@ -290,13 +291,13 @@ export async function runCli(
     await (deps.runServe !== undefined ? deps.runServe() : runServe(env, deps));
     return;
   }
-  const environment = parseClaimEnvironment(env);
+  const environment = parseAirdropEnvironment(env);
   if (command === 'import') {
     const dir = args[1];
     if (dir === undefined)
-      throw new ClaimConfigError('usage: import <global-dir> [--environment testnet]');
+      throw new AirdropConfigError('usage: import <global-dir> [--environment testnet]');
     const envName = readFlag(args, '--environment') ?? environment;
-    if (envName !== 'testnet') throw new ClaimConfigError('import is testnet only');
+    if (envName !== 'testnet') throw new AirdropConfigError('import is testnet only');
     const snapshot = loadValidatedSnapshot(dir, 'production');
     const result = await withPool(
       env,
@@ -315,9 +316,9 @@ export async function runCli(
   if (command === 'seed-fixture') {
     const dir = args[1];
     if (dir === undefined)
-      throw new ClaimConfigError('usage: seed-fixture <global-dir> [--environment testnet]');
+      throw new AirdropConfigError('usage: seed-fixture <global-dir> [--environment testnet]');
     const envName = readFlag(args, '--environment') ?? environment;
-    if (envName !== 'testnet') throw new ClaimConfigError('seed-fixture is testnet only');
+    if (envName !== 'testnet') throw new AirdropConfigError('seed-fixture is testnet only');
     const allowRemote =
       args.includes('--allow-remote') || env.AIRDROP_FIXTURE_ALLOW_REMOTE?.trim() === '1';
     const databaseUrl = requireEnv(env, 'DATABASE_URL');
@@ -329,7 +330,7 @@ export async function runCli(
       expectedSha.length > 0 &&
       expectedSha !== snapshot.manifestSha256
     ) {
-      throw new ClaimConfigError(
+      throw new AirdropConfigError(
         'fixture manifest sha256 does not match AIRDROP_FIXTURE_MANIFEST_SHA256',
       );
     }
@@ -355,16 +356,16 @@ export async function runCli(
   if (command === 'activate') {
     const snapshotIdRaw = args[1];
     if (snapshotIdRaw === undefined || !/^[0-9]+$/.test(snapshotIdRaw)) {
-      throw new ClaimConfigError(
+      throw new AirdropConfigError(
         'usage: activate <snapshot-id> --approved-by <name> --approval-ref <ref>',
       );
     }
     const approvedBy = readFlag(args, '--approved-by') ?? env.AIRDROP_APPROVED_BY ?? '';
     const approvalRef = readFlag(args, '--approval-ref') ?? env.AIRDROP_APPROVAL_REF ?? '';
     if (approvedBy.length === 0 || approvalRef.length === 0) {
-      throw new ClaimConfigError('activate requires --approved-by and --approval-ref');
+      throw new AirdropConfigError('activate requires --approved-by and --approval-ref');
     }
-    const campaignId = parseClaimCampaignId(env);
+    const campaignId = parseAirdropCampaignId(env);
     const snapshotId = Number(snapshotIdRaw);
     const result = await withPool(
       env,
@@ -389,7 +390,7 @@ export async function runCli(
     });
     return;
   }
-  throw new ClaimConfigError(`unknown airdrop-api command: ${command}`);
+  throw new AirdropConfigError(`unknown airdrop-api command: ${command}`);
 }
 
 const isMain =

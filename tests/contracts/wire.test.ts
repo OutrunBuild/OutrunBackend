@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
 
+import { ACCOUNT_API_BASE_PATH, ACCOUNT_API_PORT } from '../../src/account/config.ts';
 import { parseWorkerLaneErrors } from '../../src/health/parse.ts';
 import {
   DEFAULT_LIMIT,
@@ -40,7 +41,7 @@ import {
   NOTIFY_UNBIND_ACTION,
   UNBIND_TELEGRAM_NOTIFY_TYPES,
 } from '../../src/notify/auth.ts';
-import { NOTIFY_API_BASE_PATH, NOTIFY_API_PORT } from '../../src/notify/config.ts';
+import { NOTIFY_API_BASE_PATH } from '../../src/notify/config.ts';
 import { NOTIFY_ERROR_CODES } from '../../src/notify/errors.ts';
 import {
   CREATE_REFERRAL_CODE_TYPES,
@@ -55,7 +56,7 @@ import {
   REFERRAL_CODE_LENGTH,
   REFERRAL_CODE_PATTERN,
 } from '../../src/referral/code.ts';
-import { REFERRAL_API_BASE_PATH, REFERRAL_API_PORT } from '../../src/referral/config.ts';
+import { REFERRAL_API_BASE_PATH } from '../../src/referral/config.ts';
 import { REFERRAL_ERROR_CODES } from '../../src/referral/errors.ts';
 import {
   bodySchema,
@@ -132,47 +133,113 @@ describe('worker heartbeat note contract', () => {
   });
 });
 
-interface ReferralApiContract {
+interface AccountApiContract {
   port: number;
   basePath: string;
-  code: {
-    alphabet: string;
-    length: number;
-    pattern: string;
-  };
-  eip712: {
-    domainName: string;
-    domainVersion: string;
-    primaryType: string;
-    action: string;
-    maxDeadlineSkewSeconds: number;
-    defaultAllowedChainIds: number[];
-    types: {
-      CreateReferralCode: Array<{ name: string; type: string }>;
+  health: { method: string; path: string };
+  referral: {
+    basePath: string;
+    code: {
+      alphabet: string;
+      length: number;
+      pattern: string;
     };
+    eip712: {
+      domainName: string;
+      domainVersion: string;
+      primaryType: string;
+      action: string;
+      maxDeadlineSkewSeconds: number;
+      defaultAllowedChainIds: number[];
+      types: {
+        CreateReferralCode: Array<{ name: string; type: string }>;
+      };
+    };
+    errorCodes: string[];
   };
-  errorCodes: string[];
+  notify: {
+    basePath: string;
+    bindToken: {
+      byteLength: number;
+      encodedLength: number;
+      pattern: string;
+      ttlSeconds: number;
+    };
+    limits: {
+      maxAddressesPerChat: number;
+    };
+    eip712: {
+      domainName: string;
+      domainVersion: string;
+      maxDeadlineSkewSeconds: number;
+      defaultAllowedChainIds: number[];
+      actions: {
+        bind: string;
+        unbind: string;
+      };
+      primaryTypes: {
+        bind: string;
+        unbind: string;
+      };
+      types: {
+        BindTelegramNotify: Array<{ name: string; type: string }>;
+        UnbindTelegramNotify: Array<{ name: string; type: string }>;
+      };
+    };
+    errorCodes: string[];
+  };
 }
 
-describe('referral api wire contract', () => {
-  const contract = readContract<ReferralApiContract>('referral-api.json');
+describe('account api wire contract', () => {
+  const contract = readContract<AccountApiContract>('account-api.json');
 
-  it('matches server constants, code grammar, EIP-712 schema, and error codes', () => {
-    expect(contract.port).toBe(REFERRAL_API_PORT);
-    expect(contract.basePath).toBe(REFERRAL_API_BASE_PATH);
-    expect(contract.code.alphabet).toBe(REFERRAL_CODE_ALPHABET);
-    expect(contract.code.length).toBe(REFERRAL_CODE_LENGTH);
-    expect(contract.code.pattern).toBe(REFERRAL_CODE_PATTERN.source);
-    expect(contract.eip712.domainName).toBe(REFERRAL_DOMAIN_NAME);
-    expect(contract.eip712.domainVersion).toBe(REFERRAL_DOMAIN_VERSION);
-    expect(contract.eip712.primaryType).toBe('CreateReferralCode');
-    expect(contract.eip712.action).toBe(REFERRAL_CREATE_ACTION);
-    expect(contract.eip712.maxDeadlineSkewSeconds).toBe(REFERRAL_MAX_DEADLINE_SKEW_SECONDS);
-    expect(contract.eip712.defaultAllowedChainIds).toEqual([...DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS]);
-    expect(contract.eip712.types.CreateReferralCode).toEqual([
+  it('matches server constants, referral code grammar, notify token format, EIP-712 schemas, and error codes', () => {
+    expect(contract.port).toBe(ACCOUNT_API_PORT);
+    expect(contract.basePath).toBe(ACCOUNT_API_BASE_PATH);
+    expect(contract.health).toEqual({ method: 'GET', path: `${ACCOUNT_API_BASE_PATH}/health` });
+
+    expect(contract.referral.basePath).toBe(REFERRAL_API_BASE_PATH);
+    expect(contract.referral.code.alphabet).toBe(REFERRAL_CODE_ALPHABET);
+    expect(contract.referral.code.length).toBe(REFERRAL_CODE_LENGTH);
+    expect(contract.referral.code.pattern).toBe(REFERRAL_CODE_PATTERN.source);
+    expect(contract.referral.eip712.domainName).toBe(REFERRAL_DOMAIN_NAME);
+    expect(contract.referral.eip712.domainVersion).toBe(REFERRAL_DOMAIN_VERSION);
+    expect(contract.referral.eip712.primaryType).toBe('CreateReferralCode');
+    expect(contract.referral.eip712.action).toBe(REFERRAL_CREATE_ACTION);
+    expect(contract.referral.eip712.maxDeadlineSkewSeconds).toBe(
+      REFERRAL_MAX_DEADLINE_SKEW_SECONDS,
+    );
+    expect(contract.referral.eip712.defaultAllowedChainIds).toEqual([
+      ...DEFAULT_ALLOWED_REFERRAL_CHAIN_IDS,
+    ]);
+    expect(contract.referral.eip712.types.CreateReferralCode).toEqual([
       ...CREATE_REFERRAL_CODE_TYPES.CreateReferralCode,
     ]);
-    expect(contract.errorCodes).toEqual([...REFERRAL_ERROR_CODES]);
+    expect(contract.referral.errorCodes).toEqual([...REFERRAL_ERROR_CODES]);
+
+    expect(contract.notify.basePath).toBe(NOTIFY_API_BASE_PATH);
+    expect(contract.notify.bindToken.byteLength).toBe(NOTIFY_BIND_TOKEN_BYTES);
+    expect(contract.notify.bindToken.encodedLength).toBe(NOTIFY_BIND_TOKEN_LENGTH);
+    expect(contract.notify.bindToken.pattern).toBe(NOTIFY_BIND_TOKEN_PATTERN.source);
+    expect(contract.notify.bindToken.ttlSeconds).toBe(NOTIFY_BIND_TOKEN_TTL_SECONDS);
+    expect(contract.notify.limits.maxAddressesPerChat).toBe(NOTIFY_MAX_ADDRESSES_PER_CHAT);
+    expect(contract.notify.eip712.domainName).toBe(NOTIFY_DOMAIN_NAME);
+    expect(contract.notify.eip712.domainVersion).toBe(NOTIFY_DOMAIN_VERSION);
+    expect(contract.notify.eip712.maxDeadlineSkewSeconds).toBe(NOTIFY_MAX_DEADLINE_SKEW_SECONDS);
+    expect(contract.notify.eip712.defaultAllowedChainIds).toEqual([
+      ...DEFAULT_ALLOWED_NOTIFY_CHAIN_IDS,
+    ]);
+    expect(contract.notify.eip712.actions.bind).toBe(NOTIFY_BIND_ACTION);
+    expect(contract.notify.eip712.actions.unbind).toBe(NOTIFY_UNBIND_ACTION);
+    expect(contract.notify.eip712.primaryTypes.bind).toBe('BindTelegramNotify');
+    expect(contract.notify.eip712.primaryTypes.unbind).toBe('UnbindTelegramNotify');
+    expect(contract.notify.eip712.types.BindTelegramNotify).toEqual([
+      ...BIND_TELEGRAM_NOTIFY_TYPES.BindTelegramNotify,
+    ]);
+    expect(contract.notify.eip712.types.UnbindTelegramNotify).toEqual([
+      ...UNBIND_TELEGRAM_NOTIFY_TYPES.UnbindTelegramNotify,
+    ]);
+    expect(contract.notify.errorCodes).toEqual([...NOTIFY_ERROR_CODES]);
   });
 });
 
@@ -280,67 +347,5 @@ describe('metrics api wire contract', () => {
     const rows = contract.responses.rowsExample as { rows: Array<Record<string, unknown>> };
     const sample = SORT_DEFINITIONS.marketcap;
     expect(isValidBoundaryValue(String(rows.rows[0]?.sort_text), sample)).toBe(true);
-  });
-});
-
-interface NotifyApiContract {
-  port: number;
-  basePath: string;
-  bindToken: {
-    byteLength: number;
-    encodedLength: number;
-    pattern: string;
-    ttlSeconds: number;
-  };
-  limits: {
-    maxAddressesPerChat: number;
-  };
-  eip712: {
-    domainName: string;
-    domainVersion: string;
-    maxDeadlineSkewSeconds: number;
-    defaultAllowedChainIds: number[];
-    actions: {
-      bind: string;
-      unbind: string;
-    };
-    primaryTypes: {
-      bind: string;
-      unbind: string;
-    };
-    types: {
-      BindTelegramNotify: Array<{ name: string; type: string }>;
-      UnbindTelegramNotify: Array<{ name: string; type: string }>;
-    };
-  };
-  errorCodes: string[];
-}
-
-describe('notify api wire contract', () => {
-  const contract = readContract<NotifyApiContract>('notify-api.json');
-
-  it('matches server constants, bind token format, EIP-712 schema, and error codes', () => {
-    expect(contract.port).toBe(NOTIFY_API_PORT);
-    expect(contract.basePath).toBe(NOTIFY_API_BASE_PATH);
-    expect(contract.bindToken.byteLength).toBe(NOTIFY_BIND_TOKEN_BYTES);
-    expect(contract.bindToken.encodedLength).toBe(NOTIFY_BIND_TOKEN_LENGTH);
-    expect(contract.bindToken.pattern).toBe(NOTIFY_BIND_TOKEN_PATTERN.source);
-    expect(contract.bindToken.ttlSeconds).toBe(NOTIFY_BIND_TOKEN_TTL_SECONDS);
-    expect(contract.limits.maxAddressesPerChat).toBe(NOTIFY_MAX_ADDRESSES_PER_CHAT);
-    expect(contract.eip712.domainName).toBe(NOTIFY_DOMAIN_NAME);
-    expect(contract.eip712.domainVersion).toBe(NOTIFY_DOMAIN_VERSION);
-    expect(contract.eip712.maxDeadlineSkewSeconds).toBe(NOTIFY_MAX_DEADLINE_SKEW_SECONDS);
-    expect(contract.eip712.defaultAllowedChainIds).toEqual([...DEFAULT_ALLOWED_NOTIFY_CHAIN_IDS]);
-    expect(contract.eip712.actions.bind).toBe(NOTIFY_BIND_ACTION);
-    expect(contract.eip712.actions.unbind).toBe(NOTIFY_UNBIND_ACTION);
-    expect(contract.eip712.primaryTypes.bind).toBe('BindTelegramNotify');
-    expect(contract.eip712.primaryTypes.unbind).toBe('UnbindTelegramNotify');
-    expect(contract.eip712.types.BindTelegramNotify).toEqual([
-      ...BIND_TELEGRAM_NOTIFY_TYPES.BindTelegramNotify,
-    ]);
-    expect(contract.eip712.types.UnbindTelegramNotify).toEqual([
-      ...UNBIND_TELEGRAM_NOTIFY_TYPES.UnbindTelegramNotify,
-    ]);
-    expect(contract.errorCodes).toEqual([...NOTIFY_ERROR_CODES]);
   });
 });

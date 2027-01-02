@@ -1,12 +1,12 @@
 # AGENTS.md — OutrunBackend
 
-本仓包含 verse 指标 worker 与 Season 1 空投运行时（Airdrop API、Signer Service、reconcile）。它与 `../OutrunDapp` 是独立兄弟仓，运行时不 import 前端；指标链事实在 `config/chains.json`，Claim 链配置来自 `AIRDROP_*`。系统模型只写在 `docs/spec.md`，本文件只放跨仓 ABI、命令、配置不变量和改动静止线。
+本仓包含 verse 指标 worker 与 Season 1 空投运行时（Airdrop API、Signer Service、airdrop-reconcile）。与 `../OutrunDapp` 独立、运行时不 import 前端；指标链事实在 `config/chains.json`，Airdrop 链配置来自 `AIRDROP_*`。系统模型见 `docs/spec.md`，本文件只放跨仓 ABI、命令、配置不变量和红线。
 
 **写作规则：本文件与代码注释只描述当前状态，不写历史、历史决策或遗留语义。代码、测试、文档三者必须对齐；测试是可执行的契约。唯一例外是 `docs/adr/`：它记录决策的理由与历史。**
 
 ## 1. 跨仓契约
 
-Dapp 目标仅经服务端消费四个面：只读 Metrics API、可配置 recompute 端点、Airdrop API `/v1/airdrop/*`、Notify API `/v1/notify/*`。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12、§14–§15。
+Dapp 目标仅经服务端消费四个面：只读 Metrics API、可配置 recompute 端点、Airdrop API `/v1/airdrop/*`、Account API（`/v1/referral/*` 与 `/v1/notify/*`）。浏览器不得直接访问或持有 token。生产 Vercel 不连接 Postgres；本地/测试保留只读直连回退。细节见 `docs/spec.md` §1–§2、§8–§9、§12–§15。
 
 **1）只读 Metrics API。** `127.0.0.1:4181`（`src/metrics-api.ts`），Bearer 鉴权，生产经 Tunnel + Access；只读 `.env.metrics-api` 与 `outrun_ro`（`METRICS_API_DATABASE_URL`），执行闸门与 USD 折算，返回原始行、`prices`（8 位十进制字符串）与 `rankedAssets`；Dapp 持有 `CURSOR_SECRET` 游标，API 收 `position.seg`。Dapp 经 `OUTRUN_METRICS_API_URL`/`TOKEN` + Access 调用，降级 `api → graph(search) → live → none`；本地保留 `db` 回退，Vercel 禁配 `DATABASE_URL`。契约见 `contracts/metrics-api.json`、`tests/contracts/`。
 
@@ -18,9 +18,9 @@ Dapp 目标仅经服务端消费四个面：只读 Metrics API、可配置 recom
 
 **2）`POST http://127.0.0.1:4176/recompute`。** 回环监听（容器内 `RECOMPUTE_HOST=0.0.0.0`，宿主只发 `127.0.0.1:4176`），token 恒时比较不记日志。契约见 `contracts/recompute.json`：header `x-recompute-token`，body `{ chainId, verseId: string }`，返回 `200 { ok: true }`。生产经 `OUTRUN_RECOMPUTE_URL`、`RECOMPUTE_TOKEN` + Access 调用；客户端超时 2.5s、失败不抛。
 
-**3）Airdrop API。** `127.0.0.1:4177`，Tunnel + Access 暴露 `/v1/airdrop/*`；无私钥，签名走 Signer Service，回执由 `claim-reconcile` 补齐。路径/字段/错误码/状态枚举为跨仓 ABI（`docs/spec.md` §12）。
+**3）Airdrop API。** `127.0.0.1:4177`，Tunnel + Access 暴露 `/v1/airdrop/*`；无私钥，签名走 Signer Service，回执由 `airdrop-reconcile` 补齐。路径/字段/错误码/状态枚举为跨仓 ABI（`docs/spec.md` §12）。
 
-**4）Notify API。** `127.0.0.1:4179`，Tunnel + Access 暴露 `/v1/notify/*`（Telegram 绑定/状态/解绑）；`pnpm notify-worker` 单实例长轮询 Bot 并跑三类链上扫描器（`docs/spec.md` §15）。
+**4）Account API。** `127.0.0.1:4178`，Tunnel + Access 暴露 `/v1/referral/*` 与 `/v1/notify/*`（推荐短码 + Telegram 通知绑定/状态/解绑，契约 `contracts/account-api.json`）；`pnpm notify-worker` 单实例长轮询 Bot 并跑三类链上扫描器（`docs/spec.md` §13、§15）。
 
 规则：
 
@@ -57,8 +57,8 @@ pnpm dev                      # node --watch src/worker.ts
 | 覆盖率报告 | `pnpm coverage`（`vitest run --coverage`） |
 | 安装 git hooks | `pnpm hooks`（`lefthook install --force`，尊重 `core.hooksPath`；pre-commit Biome + pre-push verify） |
 | 应用迁移 | `pnpm migrate` |
-| Airdrop 进程 | `pnpm airdrop-api`、`pnpm signer-service`、`pnpm claim-reconcile [--once]` |
-| Referral / Metrics / Notify | `pnpm referral-api`（4178）、`pnpm referral:backup`、`pnpm referral:restore`、`pnpm metrics-api`（4181，`.env.metrics-api`）、`pnpm notify-api`（4179）、`pnpm notify-worker` |
+| Airdrop 进程 | `pnpm airdrop-api`、`pnpm signer-service`、`pnpm airdrop-reconcile [--once]` |
+| Account / Metrics / Notify | `pnpm account-api`（4178）、`pnpm referral:backup`、`pnpm referral:restore`、`pnpm metrics-api`（4181，`.env.metrics-api`）、`pnpm notify-worker` |
 | 回填 | `pnpm backfill [--chain=<id>] [--limit=<rows>] [--rate=<rows/s>]` |
 | 健康快照 | `pnpm health`（JSON 到 stdout；退出码 0 健康 / 2 不健康 / 1 探针自身失败） |
 | 健康告警 | `pnpm health:alert`（healthchecks.io ping；可选 webhook/Telegram；`--dry-run`） |
@@ -67,7 +67,7 @@ pnpm dev                      # node --watch src/worker.ts
 - 本仓没有 `pnpm gates`、skill 路由。内环 `pnpm check`；交付前 `pnpm verify`。CI 跑 `pnpm audit:deps`、`pnpm verify`、Docker 镜像构建与 `docker compose ... config` 校验并上传覆盖率；密钥扫描由 GitHub 原生 Secret Scanning 与 Push Protection 负责。
 - 跨仓契约 fixture 在 `contracts/`，由 `tests/contracts/` 守护；前端 vendored 副本在 `../OutrunDapp/contracts/outrun-backend/`，`pnpm invariants` 在两个 checkout 都存在时逐文件对比。
 - **零构建**：Node 26 原生 type stripping 直接跑 `.ts`，没有 `build` 脚本、不产出 JS；相对 import 带 `.ts` 后缀。`erasableSyntaxOnly` 禁止 `enum`、`namespace`、参数属性等不可擦除语法。
-- 测试按域放在 `tests/`（`price/`、`structure/`、`worker/`、`reconcile/`、`treasury/`、`rollup/`、`properties/`、`contracts/`、`claim/`、`metrics-api/`，跨域套件在顶层）。DB 套件依赖 `DATABASE_URL_TEST`；默认值是 unix socket 上的 `postgres:///outrun_test?host=/var/run/postgresql`，置空则 DB 套件跳过。`vitest.config.ts` 固定 `fileParallelism: false`，因为套件共享同一个测试库，`migrations.test` 会中途 `DROP SCHEMA public CASCADE`；不要并行化测试文件。
+- 测试按域放在 `tests/`（`price/`、`structure/`、`worker/`、`reconcile/`、`treasury/`、`rollup/`、`properties/`、`contracts/`、`airdrop/`、`referral/`、`notify/`、`metrics-api/`）。DB 套件用 `DATABASE_URL_TEST`（默认本地 unix socket `outrun_test`，置空跳过）。`vitest.config.ts` 固定 `fileParallelism: false`（共享测试库且 `migrations.test` 会重建 schema）。
 - 所有 runtime 脚本按顺序读 `.env` 和 `.env.local`，没有 dotenv 依赖；Metrics API 只读 `.env.metrics-api` 与 `.env.metrics-api.local`，Signer 只读 `.env.signer` 与 `.env.signer.local`。
 - 指标 worker 必需 ENV：`DATABASE_URL`、`RECOMPUTE_TOKEN`、`SUBGRAPH_URL_421614` / `SUBGRAPH_URL_84532` / `SUBGRAPH_URL_11155111`；Metrics API 用 `METRICS_API_*`（`.env.metrics-api.example`）。Airdrop 运行时配置与生产强制项见 `docs/spec.md` §12。
 - 本地/自托管用 `docker compose -f docker-compose.yml -f compose.prod.yml up -d --wait`；生产托管 Postgres 不运行 compose Postgres。recompute 仅发布 `127.0.0.1:4176:4176`；entrypoint 把退出码 78 映射为 0。部署单实例、先停旧再起新，supervisor 不自动重启 78（`docs/spec.md` §8–§9）。
@@ -81,8 +81,8 @@ pnpm dev                      # node --watch src/worker.ts
 | `src/backfill.ts` | 独立 CLI，走自己的可恢复 cursor `sync_state.backfill_cursor`，与实时 watermark 解耦。 |
 | `src/health.ts` + `src/health/` | 只读快照：`snapshot.ts` 生成报告，`parse.ts` 解析心跳 note，`records.ts` 写状态记录。 |
 | `src/recompute.ts` | 单 verse 的写后刷新端点，内部跑真实 lane，不做指标数学。 |
-| `src/airdrop-api.ts`、`src/signer-service.ts`、`src/claim-reconcile.ts` | 独立 Airdrop API（4177）、Signer Service（4180）和 finalized 扫链进程；边界见 `docs/spec.md` §12。 |
-| `src/notify-api.ts`、`src/notify-worker.ts`、`src/notify/` | 独立 Notify API（4179）与单实例 Telegram 长轮询通知 worker；边界见 `docs/spec.md` §15。 |
+| `src/airdrop-api.ts`、`src/signer-service.ts`、`src/airdrop-reconcile.ts` | 独立 Airdrop API（4177）、Signer Service（4180）和 finalized 扫链进程；边界见 `docs/spec.md` §12。 |
+| `src/account-api.ts`、`src/notify-worker.ts` | 独立 Account API（4178：`/v1/referral/*` + `/v1/notify/*`）与单实例 Telegram 长轮询通知 worker；边界见 `docs/spec.md` §13、§15。 |
 | `src/seed.ts` | 合成种子；默认拒绝非本地库。 |
 | `src/config.ts` | 启动时用 zod 校验 ENV 与 `chains.json`，失败抛 `ConfigError`。 |
 
