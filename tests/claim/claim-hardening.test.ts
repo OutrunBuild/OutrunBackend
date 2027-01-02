@@ -716,10 +716,17 @@ describe.skipIf(!databaseUrl)('claim security hardening', () => {
       expect(() =>
         loadClaimConfig({
           ...productionBase,
-          AIRDROP_RATE_LIMIT_REDIS_REST_URL: 'http://redis.internal',
-          AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN: 'r'.repeat(40),
+          UPSTASH_REDIS_REST_URL: 'http://redis.internal',
+          UPSTASH_REDIS_REST_TOKEN: 'r'.repeat(40),
         }),
       ).toThrow(/must use https/);
+      expect(
+        loadClaimConfig({
+          ...productionBase,
+          UPSTASH_REDIS_REST_URL: 'https://redis.internal',
+          UPSTASH_REDIS_REST_TOKEN: 'r'.repeat(40),
+        }).rateLimit.redisRestUrl,
+      ).toBe('https://redis.internal');
       expect(() =>
         loadClaimConfig({
           ...productionBase,
@@ -756,9 +763,6 @@ describe.skipIf(!databaseUrl)('claim security hardening', () => {
 
     // Failing Redis store: POST fails closed with 503, GET degrades to local memory limiter
     const failingStore: RateLimitStore = {
-      async hasCapacity() {
-        throw new RateLimitBackendError('redis down');
-      },
       async consumeMany() {
         throw new RateLimitBackendError('redis down');
       },

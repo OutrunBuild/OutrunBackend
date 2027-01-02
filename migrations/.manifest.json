@@ -2,6 +2,8 @@
   "note": "SHA-256 of applied migrations. Append new files; run pnpm invariants:update.",
   "files": {
     "001_init.sql": "a0b674cd9daf5f5849bede822b33ab0aea2b4a9354d2ffe48b3fef3ec18cb093",
-    "002_referral_codes.sql": "9373af2035994723f87723e86f4fc4bb37b503f25325fe887fe1e87232d667c8"
+    "002_referral_codes.sql": "9373af2035994723f87723e86f4fc4bb37b503f25325fe887fe1e87232d667c8",
+    "003_telegram_notify.sql": "730cb18af4eb0f61588d17970310787cebed12686b03c654039fb6f4cfcbb59e",
+    "004_notify_delivery_addresses.sql": "17c8e47b0432f924db300ac8192ad457991da8c73a1ed75e49333fd569e1489a"
   }
 }

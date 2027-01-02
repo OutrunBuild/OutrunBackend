@@ -243,9 +243,6 @@ describeDb('referral HTTP API server', () => {
 
   it('fails closed with 503 when shared rate-limit backend is unavailable', async () => {
     const brokenLimiter: RateLimitStore = {
-      async hasCapacity() {
-        throw new RateLimitBackendError('redis down');
-      },
       async consumeMany() {
         throw new RateLimitBackendError('redis down');
       },

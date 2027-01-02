@@ -36,6 +36,11 @@ Consumers:
 - The Dapp server calls the loopback-bound Airdrop API `/v1/airdrop/*` through
   Cloudflare Tunnel + Access. Browsers never call it directly and never receive
   `AIRDROP_API_TOKEN` or the Cloudflare Access service token. See §12.
+- The Dapp server calls the loopback-bound Notify API `/v1/notify/*` (port
+  `4179`) through Cloudflare Tunnel + Access for Telegram notification
+  binding/status/unbinding. Browsers never call it directly and never receive
+  `NOTIFY_API_TOKEN` or the Cloudflare Access service token; status responses
+  expose only `{ enabled, bound, appDomain }`. See §15.
 
 The derived tables are not the source of truth. They are rebuildable from
 onchain/subgraph reads by `pnpm backfill` plus one worker/reconcile cycle.
@@ -793,7 +798,7 @@ The browser never receives the Airdrop API URL, service token, or bearer token.
   the `AIRDROP_STARTUP_CACHE_MS` success cache (default 30 seconds), while failed
   startup validation is not cached. All routes
   support either in-memory or shared Upstash Redis REST rate limiting
-  (`AIRDROP_RATE_LIMIT_REDIS_REST_URL` / `AIRDROP_RATE_LIMIT_REDIS_REST_TOKEN`),
+  (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`),
   failing closed with HTTP `503` on write/sign/private-query routes when Redis
   is unavailable. Authenticated handlers are bounded by `AIRDROP_MAX_IN_FLIGHT`
   (default `16`); requests above the bound fail fast with `429` instead of
@@ -867,7 +872,6 @@ never shares metrics worker locks.
   validates SHA-256 hashes, row count, uniqueness, and re-verifies every row's
   EIP-712 signature before atomic single-transaction restore (`--apply`).
 
-
 ## 14. Read-only Metrics API
 
 `src/metrics-api.ts` is a separate loopback HTTP service (`127.0.0.1:4181`,
@@ -907,3 +911,57 @@ contract is `contracts/metrics-api.json` and `tests/contracts/`.
   failures for `METRICS_PRICE_FAILURE_TTL_MS`, and uses one 3000 ms attempt per
   RPC endpoint (`METRICS_PRICE_RPC_URL` overrides the chain list; comma-separated
   URLs fail over in order).
+
+## 15. Telegram Notify API & Worker
+
+`src/notify-api.ts` is a loopback HTTP service (`127.0.0.1:4179`, Bearer token
+`NOTIFY_API_TOKEN`, no browser CORS) serving `/v1/notify/*` for Dapp server-side
+proxy routes behind Cloudflare Tunnel + Access. `src/notify-worker.ts` is a
+single-instance outbound-only worker (advisory lock `742119025`, exit `78` when
+busy, heartbeat row `service_heartbeat.id = 'notify-worker'`) that runs Telegram
+Bot `getUpdates` long polling, three key-event on-chain scanners, and a priority
+delivery dispatcher. Zero new npm dependencies are added (Node native `fetch` +
+`node:crypto` + existing `viem`/`pg`/`zod`). Its five tables live in append-only
+migrations `003_telegram_notify.sql` and `004_notify_delivery_addresses.sql`.
+
+- **Ownership proof & replay guard**: `POST /v1/notify/bind-tokens` and
+  `POST /v1/notify/unbind` require EIP-712 signatures (`domain: { name: 'OutrunNotify', version: '1', chainId }`,
+  `BindTelegramNotify` / `UnbindTelegramNotify`, `now <= deadline <= now + 600`,
+  `appDomain === NOTIFY_APP_DOMAIN`, `chainId` in `NOTIFY_ALLOWED_CHAIN_IDS`).
+  Both routes atomically record `nonce` in `tg_consumed_nonces` so neither bind
+  nor unbind signatures can be replayed within their deadline window.
+- **Deep-link token & chat isolation**: Bind tokens are 24 random bytes encoded
+  as unpadded base64url (32 chars, strictly `^[A-Za-z0-9_-]{32}$`, under
+  Telegram's 64-char `/start` payload limit). Only `SHA-256(token)` is persisted
+  in `tg_bind_tokens` (5 min TTL, single-use atomic consume). `/start <token>`
+  accepts `chat.type === 'private'` only, enforces `1 EVM address -> 1 chat_id`
+  (atomic overwrite on re-bind) and `1 chat_id -> max 5 EVM addresses`.
+- **Privacy & PII scrub**: `GET /v1/notify/accounts/:address` returns only
+  `{ bound: boolean }` (never `chat_id`, username, or `boundAt`). Unbind,
+  `/stop`, and Telegram HTTP `403` hard-delete `tg_subscriptions` and immediately
+  scrub pending deliveries for the removed address/chat. Terminal rows in
+  `tg_notify_deliveries` (`sent` / `dropped`) immediately NULL `chat_id`,
+  `message_text`, and `addresses`, keeping only `dedupe_key` for idempotency.
+  Bot tokens, raw `chat_id`, tokens, and signatures are never logged.
+- **Reverse-intersection scanners & priority dispatch**:
+  - **P0 (`protection-window`, 2 min)**: Reads recent Subgraph `VerseStageChange(stage='unlocked')`
+    within the 24h window + `GenesisParticipation`, intersects with
+    `tg_subscriptions`, verifies live `Launcher.userGenesisData(verseId, account)`
+    (`genesisFund > 0 && !isRedeemed`) via Multicall3, and enqueues `t0` and
+    `t18h` notifications grouped per chat.
+  - **P1 (`dao-rewards`, 15 min)**: Reads Subgraph `GovernanceCycle(status='started', cycleId > 1)`
+    within `7d` / `24h` of `endTime`, pulls candidate `GovernanceVote` voters
+    within `[prevStartTime - 1d, max(prevEndTime, cycleStart) + 1d]`, intersects
+    with `tg_subscriptions`, and verifies live `Incentivizer.getClaimableReward(user)`
+    via Multicall3.
+  - **P2 (`dao-proposals`, 3 min)**: Per-DAO scoped (never global broadcast).
+    Cursor-walks Subgraph `GovernanceProposal(status='created')`, pulls
+    `VaultDelegation` + `VaultDelegateWeight` and reads live `vault.totalSupply()`
+    (1 RPC call per proposal), applies dust-floor filtering (`NOTIFY_PROPOSAL_DUST_BPS`,
+    default `1` bp) and per-DAO rolling 24h cap (`NOTIFY_PROPOSAL_DAILY_CAP`,
+    default `3`), intersects with `tg_subscriptions`, and strips URLs/markdown
+    from user-submitted descriptions (`link_preview_options.is_disabled = true`,
+    fixed canonical official DApp URL).
+  - **Dispatcher**: Drains `tg_notify_deliveries` by `priority ASC, next_attempt_at ASC, created_at ASC`,
+    50 ms pacing, honors HTTP `429 retry_after`, purges blocked chats on HTTP
+    `403`, and retries transient errors with exponential backoff (max 5 attempts).

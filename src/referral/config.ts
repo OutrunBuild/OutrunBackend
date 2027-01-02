@@ -115,11 +115,11 @@ export function loadReferralConfig(env: Record<string, string | undefined>): Ref
   if (apiPort > 65_535) {
     throw new ReferralConfigError('REFERRAL_API_PORT must be <= 65535');
   }
-  const redisRestUrl = env.REFERRAL_RATE_LIMIT_REDIS_REST_URL?.trim() || undefined;
-  const redisRestToken = env.REFERRAL_RATE_LIMIT_REDIS_REST_TOKEN?.trim() || undefined;
+  const redisRestUrl = env.UPSTASH_REDIS_REST_URL?.trim() || undefined;
+  const redisRestToken = env.UPSTASH_REDIS_REST_TOKEN?.trim() || undefined;
   if ((redisRestUrl !== undefined) !== (redisRestToken !== undefined)) {
     throw new ReferralConfigError(
-      'REFERRAL_RATE_LIMIT_REDIS_REST_URL and REFERRAL_RATE_LIMIT_REDIS_REST_TOKEN must be set together',
+      'UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN must be set together',
     );
   }
   if (redisRestUrl !== undefined) {
@@ -129,9 +129,7 @@ export function loadReferralConfig(env: Record<string, string | undefined>): Ref
         throw new Error('bad protocol');
       }
     } catch {
-      throw new ReferralConfigError(
-        'REFERRAL_RATE_LIMIT_REDIS_REST_URL must be a valid HTTP(S) URL',
-      );
+      throw new ReferralConfigError('UPSTASH_REDIS_REST_URL must be a valid HTTP(S) URL');
     }
   }
   return {

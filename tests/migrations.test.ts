@@ -43,6 +43,11 @@ const EXPECTED_TABLES = [
   'claim_finalized_checkpoint',
   'claim_reorg_audit',
   'referral_codes',
+  'tg_subscriptions',
+  'tg_bind_tokens',
+  'tg_consumed_nonces',
+  'tg_notify_deliveries',
+  'tg_notify_cursors',
 ] as const;
 
 type ExpectedColumn = readonly [string, string, boolean, string];
@@ -443,6 +448,18 @@ describe('migrations/001_init baseline', () => {
     expect(await primaryKeyOf(pool, 'referral_codes')).toEqual(['PRIMARY KEY (code)']);
     expect(await indexDefinition(pool, 'referral_codes_created_at_idx')).toContain(
       '(created_at, code)',
+    );
+    expect(await primaryKeyOf(pool, 'tg_subscriptions')).toEqual(['PRIMARY KEY (address)']);
+    expect(await primaryKeyOf(pool, 'tg_bind_tokens')).toEqual(['PRIMARY KEY (token_hash)']);
+    expect(await primaryKeyOf(pool, 'tg_consumed_nonces')).toEqual(['PRIMARY KEY (nonce)']);
+    expect(await primaryKeyOf(pool, 'tg_notify_deliveries')).toEqual(['PRIMARY KEY (dedupe_key)']);
+    expect(await columnNamesOf(pool, 'tg_notify_deliveries')).toContain('addresses');
+    expect(await primaryKeyOf(pool, 'tg_notify_cursors')).toEqual(['PRIMARY KEY (cursor_key)']);
+    expect(await indexDefinition(pool, 'tg_subscriptions_chat_id_idx')).toContain(
+      '(chat_id, address)',
+    );
+    expect(await indexDefinition(pool, 'tg_notify_deliveries_pending_idx')).toContain(
+      '(priority, next_attempt_at, created_at)',
     );
 
     expect(await indexDefinition(pool, 'verse_metrics_stage_verse')).toContain(
