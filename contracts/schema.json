@@ -83,13 +83,6 @@
       "swap_count": "integer",
       "first_swap_key": "bigint",
       "last_swap_key": "bigint"
-    },
-    "candle_sync_state": {
-      "chain_id": "integer",
-      "last_block_number": "bigint",
-      "last_log_index": "integer",
-      "last_swap_ts": "bigint",
-      "updated_at": "timestamp with time zone"
     }
   }
 }

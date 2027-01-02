@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { probeIndexerReadiness } from '../../src/lanes/structure.ts';
+import { invalidateIndexerReadiness } from '../../src/lanes/structure/readiness.ts';
 import {
   CHAIN_A,
   CHAIN_B,
@@ -219,6 +220,54 @@ describe.skipIf(!databaseUrl)('structure lane: readiness', () => {
         [CHAIN_A],
       );
       expect(count.rows[0]?.n).toBe('600');
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('reuses a successful readiness probe across rounds and re-probes after invalidation', async () => {
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ]);
+    const probeCount = (): number =>
+      world.graphA.requests.filter((request) => request.query.includes('IndexerReadiness')).length;
+    try {
+      await world.run();
+      expect(probeCount()).toBe(1);
+
+      await world.run();
+      expect(probeCount()).toBe(1);
+
+      invalidateIndexerReadiness(world.graphA.url);
+      await world.run();
+      expect(probeCount()).toBe(2);
+    } finally {
+      await world.pool.end();
+    }
+  });
+
+  it('invalidates the cached probe when a structure scan fails and reports the chain unready next round', async () => {
+    const world = await setupWorld([
+      fakeVerse({ chainId: CHAIN_A, verseId: 7n, ts: 1_700_000_100n, normal: 10n * E18 }),
+    ]);
+    try {
+      await world.run();
+      const probeBefore = world.graphA.requests.filter((request) =>
+        request.query.includes('IndexerReadiness'),
+      ).length;
+      expect(probeBefore).toBe(1);
+
+      // With a warm probe cache the failed scan is the only signal; it drops
+      // the cache entry, so the next round probes again and skips the chain.
+      world.graphA.mode = 'all-error';
+      const degraded = await world.run();
+      expect(degraded.notReady).toBeUndefined();
+      const next = await world.run();
+      expect(next.notReady?.map((chain) => chain.chainId)).toContain(CHAIN_A);
+      expect(
+        world.graphA.requests.filter((request) => request.query.includes('IndexerReadiness'))
+          .length,
+      ).toBe(2);
     } finally {
       await world.pool.end();
     }

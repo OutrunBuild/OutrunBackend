@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  checkCandleStreamBoundary,
   checkCrossRepo,
   checkLaneImports,
   checkMigrations,
@@ -45,6 +46,25 @@ describe('checkNumeric', () => {
       ].join('\n'),
     );
     expect(checkNumeric(root)).toEqual([]);
+  });
+});
+
+describe('checkCandleStreamBoundary', () => {
+  it('flags DB/RPC imports in the stream process and allows pure modules', () => {
+    write(
+      'src/candles/stream-server.ts',
+      "import type { Pool } from 'pg';\nimport { store } from './store.ts';\n",
+    );
+    write(
+      'src/candle-stream.ts',
+      "import { createCandleStreamServer } from './candles/stream-server.ts';\n",
+    );
+    expect(checkCandleStreamBoundary(root).join('\n')).toContain('store.ts');
+    write(
+      'src/candles/stream-server.ts',
+      "import type { Pool } from 'pg';\nimport { createCandleIpcServer } from './ipc.ts';\n",
+    );
+    expect(checkCandleStreamBoundary(root)).toEqual([]);
   });
 });
 

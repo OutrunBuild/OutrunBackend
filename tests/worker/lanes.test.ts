@@ -5,6 +5,7 @@ import { loadConfig, type Config } from '../../src/config.ts';
 import { STRUCTURE_LANE_ID, health } from '../../src/health.ts';
 import { createDirtyStore, type DirtyStore } from '../../src/ingest/dirty.ts';
 import { createWatermarkStore } from '../../src/ingest/watermark.ts';
+import { invalidateIndexerReadiness } from '../../src/lanes/structure/readiness.ts';
 import { USD_SCALE, type TreasuryPriceSnapshot } from '../../src/metrics/treasury-assets.ts';
 import { toTreasuryPriceSnapshot } from '../../src/prices/usd-snapshot.ts';
 import { startWorker, type WorkerDeps } from '../../src/worker.ts';
@@ -95,6 +96,9 @@ describe.skipIf(!databaseUrl)('worker main loop: lanes', () => {
       // A subgraph redeployed after startup loses the readiness field: every
       // structure round now writes nothing, which is not a clean round.
       indexer.mode = 'error';
+      // The structure lane's reader is a fake here, so the failed Graph read
+      // that would invalidate the cached probe in production is simulated.
+      invalidateIndexerReadiness(indexer.url);
       await waitFor(async () => (await structureError())?.includes('indexer not ready') === true);
       const degraded = await health({ pool, config });
       expect(

@@ -28,7 +28,6 @@ import { treasuryEventFeedError, WORKER_START_ID } from '../health/records.ts';
 import { dirtyRefKey, type DirtyRow, type DirtyStore } from '../ingest/dirty.ts';
 import { openBackfillGateIfReady } from '../ingest/gate.ts';
 import { beatHeartbeat } from '../ingest/watermark.ts';
-import { CANDLE_LANE_MS, createCandleGraphReader, runCandleLane } from '../lanes/candle.ts';
 import { runPriceLane } from '../lanes/price.ts';
 import { RECONCILE_LANE_MS } from '../lanes/reconcile.ts';
 import { createRollupGraphReader, runRollupLane } from '../lanes/rollup.ts';
@@ -252,8 +251,6 @@ export function startWorker(deps: WorkerDeps): Worker {
 
   function buildLaneSpecs(whitelist: Record<number, readonly TreasuryAsset[]>): LaneSpec[] {
     const rollupReader = createRollupGraphReader(runtime.deps.config);
-    const candleReader =
-      runtime.deps.candleReader ?? createCandleGraphReader(runtime.deps.config, whitelist);
     const treasuryIntervalMs = runtime.deps.intervals?.treasury ?? TREASURY_LANE_MS;
     const structureIntervalMs = runtime.deps.intervals?.structure ?? STRUCTURE_LANE_MS;
     const priceIntervalMs = runtime.deps.intervals?.price ?? runtime.deps.config.priceLaneMs;
@@ -395,18 +392,6 @@ export function startWorker(deps: WorkerDeps): Worker {
             dirtyFailed: retries.failed,
           };
         },
-      },
-      {
-        name: 'candle',
-        intervalMs: runtime.deps.intervals?.candle ?? CANDLE_LANE_MS,
-        run: (signal) =>
-          runCandleLane({
-            pool: runtime.deps.pool,
-            config: runtime.deps.config,
-            reader: candleReader,
-            logger: runtime.log,
-            signal,
-          }),
       },
     ];
     // The daily reconcile lane is mounted when the caller supplies runReconcile

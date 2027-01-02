@@ -15,6 +15,15 @@ function report(overrides: Partial<HealthReport> = {}): HealthReport {
     generatedAt: '2026-12-12T00:00:00.000Z',
     heartbeat: { id: 'worker', beatAt: null, ageSeconds: 120, stale: true },
     indexer: { ready: false, reason: 'subgraph not ready', chainId: 421614, checkedAt: null },
+    candle: {
+      ready: null,
+      reason: null,
+      checkedAt: null,
+      ageSeconds: null,
+      stale: false,
+      chains: [],
+      stream: null,
+    },
     lanes: [
       {
         lane: 'price',

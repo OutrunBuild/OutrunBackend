@@ -17,7 +17,8 @@ export const RECONCILE_LANE_ID = 'reconcile-lane';
 export const STRUCTURE_LANE_ID = 'structure-lane';
 export const PRICE_LANE_ID = 'price-lane';
 export const ROLLUP_LANE_ID = 'rollup-lane';
-export const CANDLE_LANE_ID = 'candle-lane';
+/** The independent candle-worker's heartbeat note (finalization, tail, WS and registry health). */
+export const CANDLE_WORKER_HEARTBEAT_ID = 'candle-worker';
 
 /**
  * Lanes whose liveness health reports. `fallbackMs` is the default cadence,
@@ -31,7 +32,6 @@ export const LANE_HEARTBEATS = [
   { lane: 'treasury', id: TREASURY_LANE_ID, fallbackMs: 20 * 60_000 },
   // Matches RECONCILE_LANE_MS (1 day).
   { lane: 'reconcile', id: RECONCILE_LANE_ID, fallbackMs: 24 * 60 * 60_000 },
-  { lane: 'candle', id: CANDLE_LANE_ID, fallbackMs: 30_000 },
 ] as const;
 
 export type LaneHeartbeatName = (typeof LANE_HEARTBEATS)[number]['lane'];

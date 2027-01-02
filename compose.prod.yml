@@ -65,3 +65,96 @@ services:
       options:
         max-size: "50m"
         max-file: "10"
+  candle-worker:
+    build:
+      context: .
+    image: outrun-backend:${OUTRUN_TAG:-local}
+    entrypoint: ["node"]
+    command: ["src/candle-worker.ts"]
+    restart: on-failure:5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # The candle processes bind loopback ports and share a Unix socket. Host
+    # networking keeps that loopback on the host and lets the standby bind
+    # 127.0.0.1:4182 only after it wins the chain leases.
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@127.0.0.1:${POSTGRES_PORT:-5433}/${POSTGRES_DB:?POSTGRES_DB is required}
+      CANDLE_API_HOST: 127.0.0.1
+      CANDLE_IPC_SOCKET: /run/outrun/candle.sock
+    volumes:
+      - candles-ipc:/run/outrun
+    stop_grace_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
+  candle-worker-standby:
+    build:
+      context: .
+    image: outrun-backend:${OUTRUN_TAG:-local}
+    entrypoint: ["node"]
+    command: ["src/candle-worker.ts"]
+    restart: on-failure:5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@127.0.0.1:${POSTGRES_PORT:-5433}/${POSTGRES_DB:?POSTGRES_DB is required}
+      CANDLE_API_HOST: 127.0.0.1
+      CANDLE_IPC_SOCKET: /run/outrun/candle.sock
+    profiles: ["standby"]
+    volumes:
+      - candles-ipc:/run/outrun
+    stop_grace_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "10"
+  candle-stream:
+    build:
+      context: .
+    image: outrun-backend:${OUTRUN_TAG:-local}
+    entrypoint: ["node"]
+    command: ["src/candle-stream.ts"]
+    restart: on-failure:5
+    network_mode: host
+    environment:
+      CANDLE_IPC_TOKEN: ${CANDLE_IPC_TOKEN:?CANDLE_IPC_TOKEN is required}
+      CANDLE_IPC_SOCKET: /run/outrun/candle.sock
+      CANDLE_STREAM_HOST: 127.0.0.1
+      CANDLE_STREAM_PORT: ${CANDLE_STREAM_PORT:-4183}
+      CANDLE_STREAM_ALLOWED_ORIGINS: ${CANDLE_STREAM_ALLOWED_ORIGINS:-}
+      CANDLE_STREAM_GLOBAL_MAX: ${CANDLE_STREAM_GLOBAL_MAX:-500}
+      CANDLE_STREAM_IP_MAX: ${CANDLE_STREAM_IP_MAX:-8}
+      CANDLE_STREAM_PREFIX_MAX: ${CANDLE_STREAM_PREFIX_MAX:-32}
+      CANDLE_STREAM_ASN_MAX: ${CANDLE_STREAM_ASN_MAX:-64}
+      CANDLE_STREAM_TOPIC_MAX: ${CANDLE_STREAM_TOPIC_MAX:-64}
+      CANDLE_STREAM_CONNECT_WINDOW_MS: ${CANDLE_STREAM_CONNECT_WINDOW_MS:-10000}
+      CANDLE_STREAM_CONNECT_IP_MAX: ${CANDLE_STREAM_CONNECT_IP_MAX:-30}
+      CANDLE_STREAM_MAX_TTL_MS: ${CANDLE_STREAM_MAX_TTL_MS:-1800000}
+      CANDLE_STREAM_MAX_BUFFERED_BYTES: ${CANDLE_STREAM_MAX_BUFFERED_BYTES:-262144}
+      CANDLE_STREAM_HEARTBEAT_MS: ${CANDLE_STREAM_HEARTBEAT_MS:-15000}
+      CANDLE_STREAM_RETRY_MIN_MS: ${CANDLE_STREAM_RETRY_MIN_MS:-5000}
+      CANDLE_STREAM_RETRY_MAX_MS: ${CANDLE_STREAM_RETRY_MAX_MS:-30000}
+      CANDLE_STREAM_TRUST_CF_CONNECTING_IP: ${CANDLE_STREAM_TRUST_CF_CONNECTING_IP:-0}
+      CANDLE_STREAM_TRUST_PROXY: ${CANDLE_STREAM_TRUST_PROXY:-0}
+      CANDLE_STREAM_ASN_HEADER: ${CANDLE_STREAM_ASN_HEADER:-cf-asn}
+    volumes:
+      - candles-ipc:/run/outrun
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+volumes:
+  candles-ipc:

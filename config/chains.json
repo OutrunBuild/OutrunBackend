@@ -54,7 +54,14 @@
           "decimals": 18,
           "priceFamily": "bnb"
         }
-      ]
+      ],
+      "candleStartBlock": 78010136,
+      "candleFinality": {
+        "mode": "tag",
+        "confirmations": 7200,
+        "blockTimeSeconds": 2,
+        "maxTailBlocks": 12000
+      }
     },
     "421614": {
       "chainId": 421614,
@@ -107,7 +114,14 @@
           "decimals": 18,
           "priceFamily": "bnb"
         }
-      ]
+      ],
+      "candleStartBlock": 342076954,
+      "candleFinality": {
+        "mode": "tag",
+        "confirmations": 3600,
+        "blockTimeSeconds": 0.25,
+        "maxTailBlocks": 8000
+      }
     },
     "11155111": {
       "chainId": 11155111,
@@ -162,7 +176,14 @@
           "decimals": 18,
           "priceFamily": "bnb"
         }
-      ]
+      ],
+      "candleStartBlock": 12434790,
+      "candleFinality": {
+        "mode": "tag",
+        "confirmations": 64,
+        "blockTimeSeconds": 12,
+        "maxTailBlocks": 500
+      }
     }
   }
 }

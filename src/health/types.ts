@@ -98,6 +98,42 @@ export type LaneHealth = {
   skipped: number | null;
 };
 
+export type CandleChainHealth = {
+  chainId: number;
+  leaseHeld: boolean;
+  ready: boolean;
+  reason: string | null;
+  finalizedBlockNumber: string | null;
+  finalizedBlockHash: string | null;
+  finalizedBlockTimestamp: string | null;
+  promotedThroughTs: string;
+  overlayStartBlock: string;
+  coveredThroughBlock: string | null;
+  tailBlocks: string;
+  maxTailBlocks: string | null;
+  tailExceeded: boolean;
+  barrierBlock: string | null;
+  wsConnected: boolean;
+  lastReconcileAt: number | null;
+  lastReconcileError: string | null;
+  lastFinalizeError: string | null;
+  finalizationMode: string | null;
+  tagReliable: boolean | null;
+  rpcRequests: number;
+  rpcGetLogsCalls: number;
+};
+
+/** Independent candle-worker readiness; null = no candle heartbeat recorded yet. */
+export type CandleHealth = {
+  ready: boolean | null;
+  reason: string | null;
+  checkedAt: string | null;
+  ageSeconds: number | null;
+  stale: boolean;
+  chains: CandleChainHealth[];
+  stream: { connections: number; activeTopics: number } | null;
+};
+
 export type HealthReport = {
   /** Indexer ready, worker heartbeat fresh, no lagging chain, no stale/failed lane.
    *  Data-quality counts (null ratios, unpriced assets, reconcile mismatches) do not flip it. */
@@ -110,6 +146,8 @@ export type HealthReport = {
     stale: boolean;
   };
   indexer: IndexerState;
+  /** Candle RPC stream readiness, reported separately from the indexer probe. */
+  candle: CandleHealth;
   /** Per-lane liveness: age, cadence, stale flag, last error. */
   lanes: LaneHealth[];
   reconcile: ReconcileState;

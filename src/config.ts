@@ -18,6 +18,29 @@ export class ConfigError extends Error {
   }
 }
 
+export type CandleFinalityMode = 'tag' | 'confirmations';
+
+export type CandleFinalityConfig = {
+  mode: CandleFinalityMode;
+  /** Conservative confirmation depth used when mode is confirmations or a tag probe is unreliable. */
+  confirmations: number;
+  /** Expected block time, used to derive tail caps and backfill time estimates. */
+  blockTimeSeconds: number;
+  /** Hard cap on unfinalized tail blocks per chain. */
+  maxTailBlocks: number;
+};
+
+export type CandleChainConfig = {
+  chainId: number;
+  /** Deployment block of the Memeverse contracts; missing means no RPC candle start. */
+  startBlock: number | null;
+  finality: CandleFinalityConfig;
+  rpcUrls: readonly string[];
+  poolManager: string;
+  hook: string;
+  launcher: string;
+};
+
 export type Config = {
   databaseUrl: string;
   chains: number[];
@@ -25,6 +48,8 @@ export type Config = {
   subgraphUrls: Readonly<Record<number, string>>;
   /** Per-chain treasury subset: only assets that exist on that chain with a verified address. */
   treasuryWhitelist: Readonly<Record<number, readonly TreasuryWhitelistEntry[]>>;
+  /** Per-chain candle RPC stream configuration derived from config/chains.json. */
+  candleChains: Readonly<Record<number, CandleChainConfig>>;
   priceLaneMs: number;
   writeRate: number;
   /** Per-request deadline for POST /recompute; the site awaits it after a write. */
@@ -94,6 +119,13 @@ const treasuryWhitelistSchema = z.array(treasuryAssetSchema).superRefine((entrie
 
 type TreasuryWhitelistEntry = z.infer<typeof treasuryAssetSchema>;
 
+const candleFinalitySchema = z.object({
+  mode: z.enum(['tag', 'confirmations']).default('confirmations'),
+  confirmations: z.number().int().min(0).default(12),
+  blockTimeSeconds: z.number().positive().default(12),
+  maxTailBlocks: z.number().int().positive().default(500),
+});
+
 // chains.json entries: subgraphUrl is an empty-string placeholder by design — the real
 // endpoint is supplied at runtime via SUBGRAPH_URL_<CHAINID>.
 const chainEntrySchema = z.object({
@@ -106,6 +138,9 @@ const chainEntrySchema = z.object({
   nativeUsdFeed: hexAddress.nullable().default(null),
   contracts: z.record(z.string(), hexAddress),
   treasuryWhitelist: treasuryWhitelistSchema,
+  /** Deployment block for the RPC candle stream; required by the candle worker/backfill. */
+  candleStartBlock: z.number().int().positive().optional(),
+  candleFinality: candleFinalitySchema.optional(),
 });
 
 export type ChainConfigEntry = z.infer<typeof chainEntrySchema>;
@@ -230,6 +265,31 @@ function resolveSubgraphUrls(
  * (pure w.r.t. env). `entries` lets a caller that already parsed the manifest
  * (createRuntime's single read) reuse it instead of opening the file again.
  */
+/** Build the per-chain candle RPC configuration from parsed chains.json entries. */
+export function buildCandleChains(
+  entries: readonly ChainConfigEntry[],
+): Record<number, CandleChainConfig> {
+  const out: Record<number, CandleChainConfig> = {};
+  for (const entry of entries) {
+    const finality = entry.candleFinality ?? {
+      mode: 'confirmations' as const,
+      confirmations: 12,
+      blockTimeSeconds: 12,
+      maxTailBlocks: 500,
+    };
+    out[entry.chainId] = {
+      chainId: entry.chainId,
+      startBlock: entry.candleStartBlock ?? null,
+      finality,
+      rpcUrls: entry.rpc.public,
+      poolManager: (entry.contracts.UniswapV4PoolManager ?? '').toLowerCase(),
+      hook: (entry.contracts.MemeverseUniswapHook ?? '').toLowerCase(),
+      launcher: (entry.contracts.MemeverseLauncher ?? '').toLowerCase(),
+    };
+  }
+  return out;
+}
+
 export function loadConfig(env: Env = process.env, entries?: readonly ChainConfigEntry[]): Config {
   const parsedEnv = envSchema.safeParse(env);
   if (!parsedEnv.success) {
@@ -254,6 +314,7 @@ export function loadConfig(env: Env = process.env, entries?: readonly ChainConfi
   for (const entry of Object.values(chainsFile)) {
     treasuryWhitelist[entry.chainId] = entry.treasuryWhitelist;
   }
+  const candleChains = buildCandleChains(Object.values(chainsFile));
 
   return {
     databaseUrl: parsedEnv.data.DATABASE_URL,
@@ -261,6 +322,7 @@ export function loadConfig(env: Env = process.env, entries?: readonly ChainConfi
     chains,
     subgraphUrls,
     treasuryWhitelist,
+    candleChains,
     priceLaneMs: parsedEnv.data.PRICE_LANE_MS,
     writeRate: parsedEnv.data.WRITE_RATE,
     recomputeTimeoutMs: parsedEnv.data.RECOMPUTE_TIMEOUT_MS,

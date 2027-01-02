@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { STRUCTURE_LOOKBACK_SECONDS } from '../../src/lanes/structure.ts';
+import { invalidateIndexerReadiness } from '../../src/lanes/structure/readiness.ts';
 import {
   CHAIN_A,
   CHAIN_B,
@@ -127,8 +128,9 @@ describe.skipIf(!databaseUrl)('structure lane: omni totals', () => {
       for (const request of [...world.graphA.requests, ...world.graphB.requests]) {
         expect(request.query).not.toContain('verseId_in');
       }
-      // B round 2: probe + one scan page re-walking its unchanged verse in the window.
-      expect(world.graphB.requests.length - requestsBefore.b).toBe(2);
+      // B round 2: the one-hour readiness cache skips the probe, so only the
+      // scan page re-walking its unchanged verse in the window is requested.
+      expect(world.graphB.requests.length - requestsBefore.b).toBe(1);
 
       expect(await dirtyRows(pool)).toEqual([
         { chain_id: CHAIN_B, verse_id: '7', lane: 'price', attempts: 0, last_error: null },
@@ -180,6 +182,9 @@ describe.skipIf(!databaseUrl)('structure lane: omni totals', () => {
 
       // Round 2: chain A's indexer is down; chain B changed.
       world.graphA.mode = 'probe-error';
+      // Round 1 cached a successful probe; a real schema regression fails the
+      // lane's Graph reads and invalidates it, so force the same invalidation.
+      invalidateIndexerReadiness(world.graphA.url);
       world.graphB.rows[0] = fakeVerse({
         chainId: CHAIN_B,
         verseId: 7n,

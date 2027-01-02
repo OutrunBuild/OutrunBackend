@@ -101,6 +101,8 @@ in the same change.
 | `src/metrics-api.ts` + `src/metrics/api/` | loopback read-only Metrics API (`127.0.0.1:4181`, Bearer token, no CORS); reads `verse_metrics`/`verse_totals` with the `outrun_ro` role, executes the backfill/heartbeat gate, prices cross-asset sorts, and returns raw ranking rows (§14). |
 | `src/seed.ts` | synthetic seed; refuses non-local databases by default. |
 | `src/config.ts` | zod-validated ENV and `chains.json` at startup; failures throw `ConfigError`. |
+| `src/candle-worker.ts` + `src/candles/` | independent candle writer/read process: per-chain advisory lease and standby competition, RPC log stream/reconcile, in-memory unfinalized tail, finalized candle writes, private History API `127.0.0.1:4182`, and the worker side of the local IPC channel. It does not mount metrics lanes and does not depend on subgraph readiness. |
+| `src/candle-stream.ts` + `src/candles/stream-server.ts` | independent public SSE process bound to `127.0.0.1:4183`; holds no database or server-RPC credentials and receives snapshots/bars/resets from the active `candle-worker` over bounded local IPC. |
 
 Lane implementations live in `src/lanes/<name>/`; `src/lanes/<name>.ts`
 re-exports their public surface.
@@ -113,7 +115,7 @@ re-exports their public surface.
 | treasury | 20 min | `treasury_assets`, `treasury_usd`, `treasury_as_of` |
 | reconcile | 24 h | sampled verification, missing-row inserts, daily `local_supply` re-read, 25 h bucket repair |
 
-Every lane writes only the columns it owns. Cross-lane problems are queued as
+The metrics worker runs metrics lanes only; candle history and live streams are owned by `candle-worker` and `candle-stream` (§16). Every lane writes only the columns it owns. Cross-lane problems are queued as
 `dirty(lane)` instead of being written directly. `recompute` feeds the target
 verse through the real structure/price lanes with a scoped dirty store and
 environment scanning suppressed; it is not a second write implementation.
@@ -126,6 +128,12 @@ environment scanning suppressed; it is not a second write implementation.
   advancing. Verse pages also read `_meta.block.number` (the scan watermark);
   Vault pages read `_meta.block.timestamp`; bucket pages need no header. BigInt
   fields are converted once in the reader and never pass through `Number`.
+  A subgraph HTTP 429 records a per-endpoint cooldown: the later of
+  `Retry-After` and `x-ratelimit-reset` wins (60 s fallback, 24 h cap), and
+  every Graph call and the readiness probe fail fast until it expires. The
+  treasury event feed reads the head and all three feed roots in one GraphQL
+  request when a persisted cursor exists; the first poll and deployment changes
+  still read the head and then the feeds.
 - `src/ingest/dirty.ts` is the `(chain, verse, lane)` retry queue. `takeDirty`
   does not claim; only a failed attempt calls `markDirtyFailed`, which adds an
   attempt and backs off. At `DIRTY_MAX_ATTEMPTS` (5) lanes stop taking the row
@@ -294,6 +302,30 @@ Operational variables outside `config.ts`:
 | `SEED_ALLOW_REMOTE` | unset | `1` allows `pnpm seed` against a non-local database (also `--allow-remote`). |
 | `OUTRUN_TAG` | `local` | image tag for the compose worker build and `up`. |
 
+Candle RPC stream variables (read by `src/candle-worker.ts`, `src/candles/backfill.ts`, and `scripts/cutover-candles.ts`; the stream process reads only the IPC/stream subset):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RPC_URL_<chainId>` | first `rpc.public` entry | dedicated server-side HTTP RPC for the chain; required in production and used only by the candle worker/backfill/cutover. |
+| `WS_RPC_URL_<chainId>` | derived from `rpc.public` (`http->ws`, `https->wss`) | server-side WebSocket endpoint for `eth_subscribe('logs')`. |
+| `CANDLE_API_TOKEN` | none (required) | Bearer token for the private History API; constant-time compare; production requires at least 32 characters. |
+| `CANDLE_API_HOST`, `CANDLE_API_PORT` | `127.0.0.1`, `4182` | History API bind address/port; port conflict fails startup. |
+| `CANDLE_API_TRUST_PROXY` | loopback host: `1`, otherwise `0` | trust the first `x-forwarded-for` hop for History API per-IP rate limiting when the loopback listener is reached through a co-located reverse proxy; set `0` to fail closed. |
+| `CANDLE_IPC_TOKEN`, `CANDLE_IPC_SOCKET` | none (required), `/tmp/outrun-candle-ipc.sock` | internal IPC authentication and Unix socket path; production token at least 32 characters. |
+| `CANDLE_STREAM_HOST`, `CANDLE_STREAM_PORT` | `127.0.0.1`, `4183` | public SSE bind address/port; port conflict fails startup. |
+| `CANDLE_STREAM_ALLOWED_ORIGINS` | empty | exact comma-separated origin allowlist for SSE CORS; `*` is rejected. |
+| `CANDLE_STREAM_TRUST_CF_CONNECTING_IP`, `CANDLE_STREAM_TRUST_PROXY` | `0`, `0` | when unset/0, proxy headers are ignored and the socket address is the client IP. |
+| `CANDLE_STREAM_ASN_HEADER` | `cf-asn` | trusted-proxy ASN header used for per-ASN connection quotas. |
+| `CANDLE_RECONCILE_MS`, `CANDLE_FINALITY_POLL_MS` | `60000`, `300000` | periodic HTTP log reconcile and finalized-head polling cadence. |
+| `CANDLE_HEARTBEAT_MS`, `CANDLE_LEASE_POLL_MS` | `30000`, `5000` | candle-worker health heartbeat and standby/lease retry cadence. |
+| `CANDLE_LOG_RANGE_BLOCKS`, `CANDLE_MAX_POOLS_PER_FILTER` | `10000`, `10` | provider `eth_getLogs` block-range and topic-sharding guardrails; also the backfill dry-run budget model. |
+| `CANDLE_MAX_TAIL_BLOCKS_<chainId>` | chain `candleFinality.maxTailBlocks` | per-chain tail cap; exceeding it degrades health and caps each promotion transaction to a `maxTailBlocks`-sized chunk so the overlay catches up without deadlocking. |
+| `CANDLE_STREAM_GLOBAL_MAX`, `CANDLE_STREAM_IP_MAX`, `CANDLE_STREAM_PREFIX_MAX`, `CANDLE_STREAM_ASN_MAX`, `CANDLE_STREAM_TOPIC_MAX` | `500`, `8`, `32`, `64`, `64` | connection/subscription quotas. |
+| `CANDLE_STREAM_CONNECT_WINDOW_MS`, `CANDLE_STREAM_CONNECT_IP_MAX` | `10000`, `30` | per-IP connection-rate window and cap. |
+| `CANDLE_STREAM_MAX_TTL_MS`, `CANDLE_STREAM_MAX_BUFFERED_BYTES` | `1800000`, `262144` | maximum connection TTL and slow-client write-buffer limit. |
+| `CANDLE_STREAM_HEARTBEAT_MS`, `CANDLE_STREAM_RETRY_MIN_MS`, `CANDLE_STREAM_RETRY_MAX_MS` | `15000`, `5000`, `30000` | SSE heartbeat interval and randomized EventSource retry range. |
+| `CANDLE_BACKFILL_CONFIRM_BUDGET` | unset | `1` is equivalent to `--confirm-budget` for `pnpm backfill:candles`. |
+
 The recompute port `4176` (`RECOMPUTE_PORT`) and the shutdown grace
 `SHUTDOWN_GRACE_MS` (30 s) are code constants, not environment overrides.
 
@@ -334,6 +366,13 @@ Copy changes manually when deployments change; never import OutrunDapp code at
 runtime. `subgraphUrl` ships as an empty-string placeholder by design; the real
 endpoint is `SUBGRAPH_URL_<chainId>`.
 
+Each chain entry also carries `candleStartBlock` (the deployment block; the
+candle worker/backfill refuses to scan from genesis when it is absent) and
+`candleFinality` `{ mode: tag | confirmations, confirmations, blockTimeSeconds,
+maxTailBlocks }`. A `tag` chain probes `eth_getBlockByNumber('finalized')` and
+falls back to the conservative confirmation depth when the tag errors or is not
+strictly behind latest; `confirmations` uses `latest - confirmations`.
+
 `treasuryWhitelist` is a per-chain subset of the fixed seven-asset universe
 (UUSD/UETH/UBNB/USDC/USDT/WETH/WBNB): a chain lists only assets that exist
 there with a verifiable address. Each entry is
@@ -371,11 +410,16 @@ Local and self-hosted deployment runs two containers on one host:
 | --- | --- | --- |
 | `postgres` | `postgres:16-alpine` | volume `pgdata`, healthcheck `pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB`, host `127.0.0.1:${POSTGRES_PORT:-5433}:5432`, `restart: unless-stopped`, json-file logs 10 MB × 3. Credentials and database come from required `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` values; no password is hardcoded in compose. |
 | `worker` | built from `Dockerfile` (`node:26-bookworm-slim`, pnpm 12.28, production deps) | only in `compose.prod.yml`; `depends_on` postgres healthy, `restart: on-failure:5`, `env_file: .env`, healthcheck `node src/health.ts --live`, json-file logs 50 MB × 10. |
+| `candle-worker` | same image, `node src/candle-worker.ts` | exists in `compose.prod.yml`; `network_mode: host`, binds the History API to `127.0.0.1:4182` (`CANDLE_API_HOST`), reaches Postgres at `127.0.0.1:${POSTGRES_PORT:-5433}`, shares the `candles-ipc` volume at `/run/outrun`, `restart: on-failure:5`. |
+| `candle-worker-standby` | same image, `node src/candle-worker.ts` | optional (`profiles: ["standby"]`); `network_mode: host`, shares the IPC volume, competes for the same per-chain leases and binds no port/IPC while standby. |
+| `candle-stream` | same image, `node src/candle-stream.ts` | exists in `compose.prod.yml`; `network_mode: host`, binds `127.0.0.1:4183` (`CANDLE_STREAM_HOST`), shares the `candles-ipc` volume, explicit env allowlist (no database/RPC secrets). |
 
-Compose creates one default bridge network for the project. Inside it the
-worker reaches Postgres at `postgres:5432`; on the host, `pnpm migrate`,
-`pnpm backfill`, and `pnpm health` use the `.env` `DATABASE_URL` at
-`localhost:5433`.
+Compose creates one default bridge network for the remaining services: the
+metrics `worker` reaches Postgres at `postgres:5432`. The candle services use
+host networking so their loopback ports and shared IPC socket live on host
+loopback and they reach Postgres at `127.0.0.1:${POSTGRES_PORT:-5433}`; host
+commands (`pnpm migrate`, `pnpm backfill`, `pnpm health`) use the `.env`
+`DATABASE_URL` at `localhost:5433`.
 
 Ports and bind:
 
@@ -405,7 +449,14 @@ Production uses managed Postgres and separate service boundaries:
 | KMS | AWS KMS | two asymmetric signing keys, Signer Service role only |
 
 Cloudflare Tunnel + Access exposes only the server-to-server Metrics API,
-recompute endpoint and Airdrop API hostnames. Vercel functions present the
+History API (`candles-api.<domain>` -> `127.0.0.1:4182`, Access service token),
+recompute endpoint and Airdrop API hostnames. The public SSE hostname
+`candles-stream.<domain>` maps to `127.0.0.1:4183` without Access (browsers
+cannot carry an Access service token), with Cloudflare rate limiting/WAF and
+caching/transform disabled; unmatched hostnames/paths 404. The SSE origin is
+the only candle origin in the Dapp `connect-src` CSP; the Dapp server proxies
+History API with `CANDLE_API_TOKEN` + `CF-Access-Client-Id/Secret` and no
+`DATABASE_URL`. Vercel functions present the
 Cloudflare Access service token headers `CF-Access-Client-Id` /
 `CF-Access-Client-Secret` and each service's application token
 (`Authorization: Bearer` for Metrics API and Airdrop API, `x-recompute-token` for
@@ -456,10 +507,11 @@ returns `503 UNAVAILABLE` when that check fails.
 
 | Field | Contents |
 | --- | --- |
-| `ok` | `indexer.ready === true` and `heartbeat.stale === false` and no `laggingChains` and every lane not stale with `lastError === null`. Data-quality counters do not flip it. |
+| `ok` | `indexer.ready === true`, `candle.ready !== false`, `heartbeat.stale === false`, no `laggingChains`, and every lane not stale with `lastError === null`. Data-quality counters do not flip it. |
 | `generatedAt` | probe timestamp. |
 | `heartbeat` | `{ id, beatAt, ageSeconds, stale }` for the worker row; stale after 1 h, the same line the site uses. |
 | `indexer` | `{ ready, reason, chainId, checkedAt }`; `reason` is the readiness failure cause. |
+| `candle` | `{ ready, reason, checkedAt, ageSeconds, stale, chains, stream }` from the `service_heartbeat` row `id='candle-worker'`; `ready` is `null` before the first note, otherwise true only when every configured chain reports ready and the beat is fresh. Each chain carries lease/finalized/promoted/overlay/tail/barrier/WS/reconcile/finalize/RPC-budget fields plus `stream` connection/topic counts. |
 | `lanes` | per lane `{ lane, beatAt, ageSeconds, intervalMs, stale, lastError, runs, skipped }`; stale past 2× cadence, and a missing row is stale only after the `worker-start` grace. |
 | `reconcile` | last diff report: counts, `partial`, `partialChains`, `coverageDays`, dormant candidates. |
 | `dirty` | per lane `{ lane, pending, exhausted }`; `exhausted` rows are at the 5-attempt cap. |
@@ -486,8 +538,11 @@ treasury and reconcile lanes persist their own richer reports. A lane's
 `lastError` folds in a treasury event-feed failure or stale poll and a partial
 reconcile round, and clears on the next clean round.
 
+Candle readiness is reported separately from the subgraph indexer probe: `candle.ready` can be true while `indexer.ready` is false, because the candle worker uses RPC logs rather than The Graph. The worker writes `id='candle-worker'` with `{ ready, reason, chains, stream, checkedAt }` every `CANDLE_HEARTBEAT_MS` while it holds at least one chain lease; a standby process writes nothing.
+
 Alert rules:
 
+- **Candle degraded.** `candle.ready === false`: check per-chain `reason`, `lastReconcileError`, `lastFinalizeError`, `barrierBlock`, `tailExceeded`, `wsConnected`, `finalizationMode`/`tagReliable`, and the worker logs (RPC/token values are redacted). A finalized stall, metadata barrier, RPC outage, or tail cap degrades health and pauses the affected data path rather than writing unfinalized data; a tail above the cap still promotes bounded chunks until the overlay catches up.
 - **Exit 78.** The log line `worker busy (exit 78)` means a duplicate worker;
   stop one instance. Do not auto-restart it.
 - **Stale lane.** `lanes[].stale === true` or `lanes[].lastError !== null`, or
@@ -501,7 +556,9 @@ Alert rules:
   5 s to 5 min. The probe requires the subgraph to expose `lastActivityAt`,
   `totalLeveragedDebt`, and `totalCreditInterest`, and the newest verse's
   `lastActivityAt` to be non-zero. Fix the subgraph endpoint or deployment; the
-  worker recovers without a restart.
+  worker recovers without a restart. The timed structure lane reuses a
+  successful probe for one hour; a failed structure Graph read invalidates the
+  cache so the next round probes again.
 
 `pnpm health:alert` runs the liveness snapshot (same as `pnpm health --live`,
 without the null-ratio scans) from a 5-minute host systemd timer. It pings
@@ -969,3 +1026,190 @@ baseline migration `001_init.sql`.
   - **Dispatcher**: Drains `tg_notify_deliveries` by `priority ASC, next_attempt_at ASC, created_at ASC`,
     50 ms pacing, honors HTTP `429 retry_after`, purges blocked chats on HTTP
     `403`, and retries transient errors with exponential backoff (max 5 attempts).
+
+
+## 16. Candle RPC stream (finalized history + live SSE)
+
+### 16.1 Topology and boundaries
+
+The candle path is two independent processes plus the shared Postgres candle
+tables. It does not use The Graph. `verse_candle_1m` / `verse_candle_1h` hold
+finalized history; `candle_pool`, `candle_stream_state`, and
+`candle_backfill_checkpoint` hold the pool registry, finalized stream boundary,
+and backfill progress.
+
+- **`candle-worker`** (`src/candle-worker.ts` + `src/candles/`): one process
+  per host or an optional standby on the same host. It holds one session-level
+  Postgres advisory lease per configured chain (`candleChainLeaseKey(chainId)`).
+  A process that holds no lease is a standby: it binds no port and writes no
+  finalized rows or broadcasts. Losing the lease session immediately stops the
+  engines, closes the History API/IPC listeners, and reconnects/retries the
+  lease; re-acquiring rebuilds the chain from `overlay_start_block` and
+  reconciles before serving again. Active workers bind the private History API
+  on `127.0.0.1:4182` (token required, fail-fast on port conflict) and the local
+  IPC Unix socket. Startup of the History API/IPC does not depend on Graph
+  readiness or subgraph probes.
+- **`candle-stream`** (`src/candle-stream.ts` + `src/candles/stream-server.ts`):
+  binds `127.0.0.1:4183` only and exposes `GET /v1/candles/stream`. It holds
+  no database URL or server-RPC credentials; it is a stateless fanout layer
+  that authenticates to the worker IPC with `CANDLE_IPC_TOKEN`, validates
+  connection quotas/CORS, adds per-connection `seq`, and streams events. It
+  reconnects IPC and resubscribes; when no worker IPC is available it answers
+  `503`, and capacity exhaustion rejects new connections instead of blocking
+  the worker. The port serves no History route; the History port serves no SSE
+  route.
+
+The production RPC prerequisite is a PAYG/dedicated/self-hosted provider that
+supports the required `eth_getLogs` block range for the chain's finality tail
+(Alchemy Free's 10-block limit cannot serve tail reconciliation). Server RPC
+URLs/keys live only in the candle-worker environment (`RPC_URL_<chainId>`,
+`WS_RPC_URL_<chainId>`); browser read-only RPC and wallet providers never serve
+candles. `CANDLE_LOG_RANGE_BLOCKS` and `CANDLE_MAX_POOLS_PER_FILTER` bound
+requests, and `pnpm backfill:candles --dry-run` reports blocks, calls, CU and
+hours before any write.
+
+### 16.2 Registry, tail ledger, finalization and reorgs
+
+- **Pool registry:** Hook `PoolInitialized` and
+  `PoolInitializationAuthorized` events are paired by poolId (out-of-order events
+  stay pending). The Launcher `getVerseIdByMemecoin` selects the memecoin side
+  of the pool; only one non-zero side is a main pool, both zero or both non-zero
+  is discarded. `getMemeverseByVerseId` verifies the uAsset/memecoin and ERC20
+  `decimals()` are read and cached. `startPriceX96` seeds the first open price.
+  Finalized pools persist in `candle_pool`; unfinalized registrations live in
+  memory and roll back with the tail.
+- **Fail-closed metadata barrier:** any unpaired init/auth event, unknown-pool
+  swap, or failed Launcher/decimals read records a barrier block; promotion
+  never advances past that block and the unknown-swap buffer has a hard cap that
+  pauses acceptance rather than evicting logs. Persistent errors retry on later
+  reconciles and keep health degraded.
+- **Swap keys and logs:** `Swap` logs come from the shared PoolManager filtered
+  by registered main-pool `poolId` topics (sharded to the provider topic cap);
+  HTTP `eth_getLogs` is the reconciliation/backfill source and WS
+  `eth_subscribe('logs')` is the low-latency source. Every swap is keyed by
+  `(chainId, blockNumber, blockHash, logIndex)`, ordered by `logIndex` inside a
+  block, deduped idempotently, and its block timestamp is read from the
+  canonical block header whose hash must equal the log's `blockHash`.
+- **Tail ledger:** per chain in memory from `overlay_start_block` to the head:
+  canonical block headers/hashes, ordered swaps, and 1m buckets aggregated with
+  the existing `sqrtPriceX96`/uAsset-leg math and prior-close continuity
+  (seeded from finalized history; `startPriceX96` only for a brand-new pool).
+  Periodic reconcile (and every WS reconnect) fetches the canonical range from
+  `overlay_start_block`, detects hash/log divergence, rolls back to the common
+  ancestor, rebuilds the tail, and bumps `revision`; it never rewrites finalized
+  history. A mismatch at or below a recorded finalized block is rejected as a
+  provider inconsistency.
+- **Finalization:** on each poll the finalized head is resolved (reliable
+  `finalized` tag or configured confirmation depth; unreliable tags fall back
+  conservatively and are reported). Promotion requires canonical coverage
+  through the finalized target and no metadata barrier before it; when the tail
+  exceeds `maxTailBlocks`, each promotion advances a bounded chunk around
+  `maxTailBlocks` (never the full tail; at most one minute beyond the cap to
+  cross a minute boundary) and health stays degraded until it catches up. Only 1m
+  buckets whose end time is `<= finalized timestamp`
+  are promoted; `verse_candle_1h` receives only complete finalized hours
+  derived from 1m, never a partial hour. Promotion is one transaction: upsert
+  finalized pools/1m, roll complete hours, update `candle_stream_state`
+  (`finalized_block_number/hash/timestamp`, `promoted_through_ts`,
+  `overlay_start_block/hash`, `registry_through_block/hash`), and prune 1m rows
+  older than 30 days. Only after commit are promoted swaps removed from memory;
+  the new overlay boundary is the first canonical block with timestamp `>=`
+  `promoted_through_ts`. Reads dedupe by bucket start with finalized rows
+  winning over the tail.
+
+### 16.3 History API (private, 4182)
+
+`GET /v1/candles/history?chainId=&verseId=&tf=&before=&limit=&includeProvisional=0|1`
+on `127.0.0.1:4182`, requiring `Authorization: Bearer <CANDLE_API_TOKEN>`
+(constant-time compare; empty/short tokens fail startup/config). Query
+parameters are strict: chainId in config, verseId decimal uint256, tf in
+`1m/5m/15m/1h/4h/1d/1w`, `before` floor-aligned to the tf step, `limit`
+normalized to the canonical ladder (max 500), `includeProvisional` 0/1; unknown
+or duplicate queries are rejected. Per-IP/global rate limits, in-flight cap,
+and query timeout apply; errors are generic JSON with no RPC/stack details.
+
+- Default `includeProvisional=0` returns only finalized, fully closed buckets:
+  1m/5m/15m from `verse_candle_1m` (30-day retention window; older requests
+  return `hasMore=false`), and 1h/4h/1d/1w from complete finalized
+  `verse_candle_1h` rows (permanent). Only buckets containing swaps exist.
+- `includeProvisional=1` overlays the finalized 1m base and the in-memory tail
+  to synthesize completed-but-not-yet-finalized buckets and the current open
+  bucket; buckets that are not fully finalized are marked `provisional`.
+- Response: `candles[{ t, o, h, l, c, v }]` ascending, where `v` is the
+  uAsset volume as an exact decimal string in display units; `hasMore`,
+  `indexedThroughTs`, `finalizedThroughTs`, `provisional`, `cacheable`.
+  Cacheable finalized-only non-empty pages omit the volatile `head`/`revision`
+  and may be publicly cached (`s-maxage=60, stale-while-revalidate=120`);
+  provisional, empty, error, and auth responses are `no-store` and include
+  `head`/`revision` as applicable. All SQL is parameterized read-only.
+
+### 16.4 Public SSE (4183)
+
+`GET /v1/candles/stream?chainId=&verseId=&tf=` on `127.0.0.1:4183` with the
+same strict parameter validation plus pool existence (checked by the worker
+against the registered `candle_pool`/tail registry; unknown verse returns
+`404`). CORS allows only exact origins listed in
+`CANDLE_STREAM_ALLOWED_ORIGINS` (no `*`, no cookies/credentials); every
+response carries `Vary: Origin` and matching requests only receive
+`Access-Control-Allow-Origin`. Client identity ignores
+`CF-Connecting-IP`/`X-Forwarded-For` unless the corresponding trust switch is
+explicitly enabled. Quotas cover global, per-IP, per-prefix, per-ASN, per-topic
+connections, per-IP connect rate, connection TTL, and a per-connection write
+buffer; a slow client is disconnected, and per-topic overflow evicts the oldest
+connection rather than blocking the worker.
+
+Headers: `Content-Type: text/event-stream; charset=utf-8`,
+`Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`,
+`Vary: Origin`. Protocol `v:1`: the first bytes send a randomized
+`retry: <5000..30000>`, then `event: snapshot` with
+`{ v, chainId, verseId, tf, revision, seq, head, finalizedThroughTs, tailFromTs, truncated, candles }`
+carrying the unfinalized tail snapshot (capped by
+`CANDLE_STREAM_MAX_SNAPSHOT_CANDLES`, oldest dropped and `truncated=true`).
+`event: bar` carries one whole candle for the latest/current bucket
+(`{ v, chainId, verseId, tf, revision, seq, candle }`); `event: reset`
+replaces the tail with a fresh snapshot whenever previously sent buckets change
+(reorg, tail rebuild, delayed-log repair, or promotion). `seq` increments per
+connection event; `revision` changes whenever the chain tail is rebuilt/reset
+or the worker restarts. Every `CANDLE_STREAM_HEARTBEAT_MS` the stream writes
+`: hb` plus `event: ping` with `{ seq, at }`. No empty bucket is ever emitted.
+
+### 16.5 Backfill and cutover
+
+- `pnpm backfill:candles [--chain=<id>] [--from=<block>] [--to=<block>] [--dry-run] [--confirm-budget]`:
+  takes the per-chain candle lease (mutually exclusive with live workers and
+  cutover), scans the registry from `candleStartBlock`, and processes the
+  finalized range in hour-aligned block windows. Each window fetches logs with
+  adaptive range/topic sharding, writes closed minutes within the 30-day
+  retention window (`>= cutoff` only; older swaps are aggregated directly into
+  complete 1h rows), and commits its rows plus `candle_backfill_checkpoint`
+  atomically before the next window. An interruption resumes by rewinding to
+  the first block of the checkpoint's hour so that hour is rescanned and
+  rolled up completely; existing `candle_pool` rows are reloaded so resumed
+  runs keep the full pool set. `--dry-run` prints the budget model (blocks,
+  `eth_getLogs` calls, header calls, estimated CU/hours) and exits;
+  non-dry-run requires `--confirm-budget` or
+  `CANDLE_BACKFILL_CONFIRM_BUDGET=1`. The tool never scans from genesis when
+  `candleStartBlock` is missing and is never run automatically at startup.
+- `pnpm cutover:candles [--chain=<id>] [--cutover-block=<n>] [--dry-run]`:
+  holds all selected chain leases, resolves the finalized cutover block (or
+  verifies the explicit block is at/below it), scans the registry through
+  cutover, recomputes the trailing three-hour hour-aligned window ending at the
+  cutover block from RPC, deletes unfinalized 1m rows and incomplete 1h rows in
+  one transaction, verifies no row crosses `promoted_through_ts`, and
+  initializes `candle_stream_state` (`promoted_through_ts`,
+  `overlay_start_block/hash`, `finalized_block_*`, `registry_through_*`) for
+  `candle-worker`. Cutover is one-way: recover before the first worker write by
+  restoring the pre-cutover backup; after writes, fix-forward or restore it.
+
+### 16.6 Health and operations
+
+`pnpm health` reports `candle` `{ ready, reason, checkedAt, ageSeconds, stale,
+chains, stream }` separately from `indexer`; each chain includes lease,
+finalized/promoted/overlay/covered block, tail/maxTail/tailExceeded, barrier,
+WS connected, last reconcile/finalize timestamps and errors, finalization mode
+and tag reliability, and RPC request/getLogs counters. Alert on
+`candle.ready === false`, a held-but-not-ready chain, a growing metadata
+barrier, `tailExceeded`, or finalization stalled past the chain's expected
+finality delay. Standby workers write no heartbeat. Logs never include RPC URLs
+or tokens; all candle errors pass through `errorMessageOf` (http/ws/wss URL
+redaction plus registered secrets).

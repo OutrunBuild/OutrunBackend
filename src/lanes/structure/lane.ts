@@ -14,7 +14,7 @@ import { createRaiseAssetResolver } from '../../metrics/treasury-assets.ts';
 import { createSharedWritePacer } from '../../pacing.ts';
 
 import { drainDirty } from './dirty.ts';
-import { probeIndexerReadiness } from './readiness.ts';
+import { invalidateIndexerReadiness, probeIndexerReadinessCached } from './readiness.ts';
 import { scanChain } from './scan.ts';
 import { syncThresholds } from './thresholds.ts';
 import type {
@@ -30,9 +30,10 @@ import { errorMessageOf as errorMessage } from '../../redact.ts';
 // ---------------------------------------------------------------------------
 
 /**
- * One structure-lane round: readiness self-check, threshold sync,
- * dirty(structure) drain, then the per-chain change scan. A chain whose indexer
- * is not ready is skipped for the whole round — no threshold sync, no
+ * One structure-lane round: readiness self-check (a successful probe is cached
+ * for an hour and invalidated by a failed structure Graph read), threshold
+ * sync, dirty(structure) drain, then the per-chain change scan. A chain whose
+ * indexer is not ready is skipped for the whole round — no threshold sync, no
  * dirty(structure) re-read, no scan — while the other chains proceed, and the
  * skipped chains come back in `notReady` so the worker keeps them on the lane
  * as its last error until a ready round. A chain with no data this round is
@@ -51,7 +52,11 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
     const reason =
       endpoint === undefined
         ? 'no subgraph endpoint configured'
-        : await probeIndexerReadiness(endpoint, deps.config.graphRequestTimeoutMs, deps.signal);
+        : await probeIndexerReadinessCached(
+            endpoint,
+            deps.config.graphRequestTimeoutMs,
+            deps.signal,
+          );
     if (reason !== null) {
       log.error(
         { chainId, indexerNotReady: true, reason },
@@ -96,6 +101,8 @@ export async function runStructureLane(deps: StructureLaneDeps): Promise<Structu
         written += result.written;
       } catch (error) {
         if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+        const endpoint = ctx.deps.config.subgraphUrls[chainId];
+        if (endpoint !== undefined) invalidateIndexerReadiness(endpoint);
         // Each fully written page advances the watermark; a failed page leaves
         // the bookmark there, so the next round resumes from that page.
         log.error(
