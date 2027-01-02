@@ -95,6 +95,20 @@ function validateHttpUrl(raw: string, name: string, production: boolean): string
   return raw;
 }
 
+function validateHttpUrlList(raw: string, name: string, production: boolean): string[] {
+  const urls: string[] = [];
+  for (const part of raw.split(',')) {
+    const value = part.trim();
+    if (value.length === 0) continue;
+    const validated = validateHttpUrl(value, name, production);
+    if (!urls.includes(validated)) urls.push(validated);
+  }
+  if (urls.length === 0) {
+    throw new MetricsApiConfigError(`${name} must include at least one URL`);
+  }
+  return urls;
+}
+
 function loadChainEntriesFromFile(): ChainConfigEntry[] {
   const raw = readFileSync(new URL('../../../config/chains.json', import.meta.url), 'utf8');
   return parseChainsConfig(JSON.parse(raw));
@@ -174,10 +188,10 @@ export function loadMetricsApiConfig(
   const probeTtlMs = parsePositiveIntEnv(env, 'METRICS_PROBE_TTL_MS', DEFAULT_PROBE_TTL_MS);
 
   const priceRpcOverride = env.METRICS_PRICE_RPC_URL?.trim();
-  const priceRpcOverrideUrl =
+  const priceRpcOverrideUrls =
     priceRpcOverride === undefined || priceRpcOverride.length === 0
       ? undefined
-      : validateHttpUrl(priceRpcOverride, 'METRICS_PRICE_RPC_URL', production);
+      : validateHttpUrlList(priceRpcOverride, 'METRICS_PRICE_RPC_URL', production);
 
   let chainEntries: readonly ChainConfigEntry[];
   if (entries === undefined) {
@@ -206,7 +220,7 @@ export function loadMetricsApiConfig(
   }));
   const feedChain = chains.find((chain) => chain.chainId === NATIVE_FAMILY_CHAIN_ID);
   const priceRpcUrls =
-    priceRpcOverrideUrl !== undefined ? [priceRpcOverrideUrl] : [...(feedChain?.rpcUrls ?? [])];
+    priceRpcOverrideUrls !== undefined ? priceRpcOverrideUrls : [...(feedChain?.rpcUrls ?? [])];
   if (priceRpcUrls.length === 0) {
     throw new MetricsApiConfigError(
       'no price RPC URL configured (set METRICS_PRICE_RPC_URL or config/chains.json)',
