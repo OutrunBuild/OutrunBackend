@@ -27,3 +27,4 @@ GRANT SELECT ON
   verse_candle_1h,
   candle_sync_state
 TO outrun_ro;
+ALTER ROLE outrun_ro SET default_transaction_read_only = on;

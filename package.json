@@ -34,7 +34,8 @@
     "signer-service": "node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts",
     "referral-api": "node --env-file-if-exists=.env --env-file-if-exists=.env.local src/referral-api.ts",
     "referral:backup": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/referral-backup.ts backup",
-    "referral:restore": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/referral-backup.ts restore"
+    "referral:restore": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/referral-backup.ts restore",
+    "metrics-api": "node --env-file-if-exists=.env.metrics-api --env-file-if-exists=.env.metrics-api.local src/metrics-api.ts"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.1197.0",

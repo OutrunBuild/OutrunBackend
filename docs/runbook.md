@@ -12,11 +12,12 @@ is the separate manual batch writer.
 Production target with the OutrunDapp frontend on Vercel uses managed Postgres
 instead of this compose Postgres container. The metrics VPS runs the worker,
 the read-only Metrics API and the recompute endpoint behind Cloudflare Tunnel +
-Access. The Airdrop API and Signer Service run on separate VPS boundaries. The
-Vercel frontend receives no `DATABASE_URL` and calls only the authenticated
-backend API hostnames. The read-only Metrics API and remote recompute client
-are implementation targets; until they land, the direct read-only Postgres
-adapter remains local/self-hosted only.
+Access. The read-only Metrics API runs in its own process with `.env.metrics-api`
+and the `outrun_ro` role; the Airdrop API and Signer Service run on separate VPS
+boundaries. The Vercel frontend receives no `DATABASE_URL` and calls only the
+authenticated backend API hostnames. The remote recompute client in OutrunDapp
+remains a target; the direct read-only Postgres adapter is local/self-hosted
+only.
 
 The Season 1 Airdrop API, Signer Service, and claim reconciliation run in
 separate processes with separate deployment and production requirements. See
@@ -71,10 +72,48 @@ provision the role as a database role with `CREATEROLE`:
 psql "$DATABASE_URL" -v ro_password='<secret>' -f deploy/readonly-role.sql
 ```
 
-Set the Metrics API process's server-side `DATABASE_URL` to the `outrun_ro`
-role. Do not copy this URL into Vercel or any browser-visible environment. The
-script is idempotent; an existing role keeps its password. Rotate with
-`ALTER ROLE`.
+Set the Metrics API process's `METRICS_API_DATABASE_URL` (in `.env.metrics-api`)
+to the `outrun_ro` role. Do not copy this URL into Vercel or any browser-visible
+environment. The script is idempotent; an existing role keeps its password.
+Rotate with `ALTER ROLE`. Also set the role-level read-only default
+(`ALTER ROLE outrun_ro SET default_transaction_read_only = on`) and verify the
+pool option `-c default_transaction_read_only=on` against the target endpoint:
+transaction-mode PgBouncer rejects startup options, so use the direct session
+endpoint or the managed pooler's supported option path. The pool is built by
+`createDatabasePool` so connection error listeners remain attached.
+
+## Metrics API
+
+`pnpm metrics-api` runs the loopback read-only API (`127.0.0.1:4181`,
+`/v1/metrics/*`) using only `.env.metrics-api` and `.env.metrics-api.local`
+(copy `.env.metrics-api.example`, mode `0600`). Production exposes it through
+`cloudflared` (Cloudflare Tunnel + Access) to the Vercel server only; never
+copy `METRICS_API_TOKEN` or Access credentials into the browser.
+
+1. Provision `outrun_ro` (see above), then start the service:
+   `sudo cp deploy/systemd/outrun-metrics-api.service /etc/systemd/system/`
+   and `sudo systemctl enable --now outrun-metrics-api`.
+   The unit sets `NODE_ENV=production`; container and direct production launches
+   must set it themselves. Container deployments use the worker image with
+   `--entrypoint node src/metrics-api.ts` and the same env file.
+2. Verify liveness:
+   `curl -H "Authorization: Bearer $METRICS_API_TOKEN" http://127.0.0.1:4181/v1/metrics/health`
+   (200 means `SELECT 1` on `outrun_ro` succeeded).
+3. Logs are structured JSON (requestId, route, status, latencyMs, outcome); no
+   token or SQL parameter values are logged. The API reads only `outrun_ro`
+   tables and cannot write.
+4. Rotate `METRICS_API_TOKEN` without downtime: put the new token in
+   `METRICS_API_TOKEN` and the old one in `METRICS_API_TOKEN_PREVIOUS`, restart
+   the API, roll out the Vercel env, then remove the previous token and restart.
+5. Price feed troubleshooting: `outcome: "fallback"` with unpriced UBNB rows is
+   expected (UBNB has no feed); UETH RPC failures retain the last valid round
+   for `METRICS_PRICE_RETENTION_MS` (default 5 min), then negative-cache for
+   `METRICS_PRICE_FAILURE_TTL_MS` (default 10 s). Use `METRICS_PRICE_RPC_URL`
+   for a dedicated production HTTPS RPC.
+6. Rollback: the API has no schema migration. Roll back the backend image/commit
+   and restart the service. Stopping the API makes Dapp degrade to live and is
+   an emergency degraded mode, not a clean rollback; restore the previous
+   service build or Dapp build instead.
 
 ## Upgrade
 

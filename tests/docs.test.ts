@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { loadConfig } from '../src/config.ts';
+import { loadMetricsApiConfig } from '../src/metrics/api/config.ts';
 
 const read = (path: string): string => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
@@ -58,9 +59,9 @@ describe('documented pnpm commands', () => {
   });
 });
 
-function parseEnvExample(): Map<string, string> {
+function parseEnvExample(path = '.env.example'): Map<string, string> {
   const values = new Map<string, string>();
-  for (const line of read('.env.example').split('\n')) {
+  for (const line of read(path).split('\n')) {
     const match = /^\s*#?\s*([A-Z][A-Z0-9_]*)=(.*)$/.exec(line);
     if (match) values.set(match[1]!, match[2]!.trim());
   }
@@ -90,6 +91,31 @@ describe('.env.example defaults', () => {
     ];
     for (const [key, value] of pairs) {
       expect(example.get(key), `.env.example ${key}`).toBe(String(value));
+    }
+  });
+
+  it('matches the Metrics API config defaults', () => {
+    const example = parseEnvExample('.env.metrics-api.example');
+    const config = loadMetricsApiConfig({
+      METRICS_API_TOKEN: 'example-token',
+      METRICS_API_DATABASE_URL: 'postgres://example/outrun_ro',
+    });
+    const pairs: ReadonlyArray<readonly [string, string | number]> = [
+      ['METRICS_API_HOST', config.apiHost],
+      ['METRICS_API_PORT', config.apiPort],
+      ['METRICS_API_DB_POOL_MAX', config.dbPoolMax],
+      ['METRICS_API_MAX_IN_FLIGHT', config.maxInFlight],
+      ['METRICS_API_SHUTDOWN_GRACE_MS', config.shutdownGraceMs],
+      ['METRICS_API_REQUEST_TIMEOUT_MS', config.requestTimeoutMs],
+      ['METRICS_PRICE_TTL_MS', config.priceTtlMs],
+      ['METRICS_PRICE_RETENTION_MS', config.priceRetentionMs],
+      ['METRICS_PRICE_FAILURE_TTL_MS', config.priceFailureTtlMs],
+      ['METRICS_STALE_MS', config.staleMs],
+      ['METRICS_GATE_TTL_MS', config.gateTtlMs],
+      ['METRICS_PROBE_TTL_MS', config.probeTtlMs],
+    ];
+    for (const [key, value] of pairs) {
+      expect(example.get(key), `.env.metrics-api.example ${key}`).toBe(String(value));
     }
   });
 });

@@ -10,23 +10,24 @@ system document: README is onboarding, AGENTS is the rules sheet.
 
 OutrunBackend contains the verse-metrics runtime and the Season 1 claim
 runtime. The metrics runtime materializes the verse metrics the site displays
-into Postgres and exposes a loopback refresh endpoint. The production target
-adds a loopback read-only Metrics API behind Cloudflare Tunnel + Access, while
-the direct Postgres read adapter remains local/self-hosted until that API is
-implemented. The airdrop runtime exposes `/v1/airdrop/*` through a separate Airdrop
-API, signer, and reconciliation process boundary documented in §12. Neither
-runtime imports the frontend; metric chain facts live in `config/chains.json`,
-and claim chain configuration comes from `AIRDROP_*` environment variables.
+into Postgres, exposes a loopback refresh endpoint, and runs a loopback
+read-only Metrics API behind Cloudflare Tunnel + Access (§14); the direct
+Postgres read adapter remains the local/self-hosted fallback. The airdrop runtime
+exposes `/v1/airdrop/*` through a separate Airdrop API, signer, and
+reconciliation process boundary documented in §12. Neither runtime imports the
+frontend; metric chain facts live in `config/chains.json`, and claim chain
+configuration comes from `AIRDROP_*` environment variables.
 
 Consumers:
 
 - Production Dapp (Vercel) calls the read-only Metrics API over HTTPS through
   Cloudflare Tunnel + Access. The API reads `verse_metrics`, `verse_totals`,
   `sync_state`, and `service_heartbeat` with a read-only Postgres role and
-  returns bounded JSON plus opaque cursors. The Vercel process receives no
-  `DATABASE_URL`; the direct read-only Postgres adapter in
-  `OutrunDapp/lib/data/metrics-repository.ts` remains only for local/test and
-  self-hosted fallback until the Metrics API is implemented.
+  returns bounded raw ranking rows, prices, and `rankedAssets`; Dapp signs and
+  verifies its own cursor (`CURSOR_SECRET`) and posts validated boundary
+  segments. The Vercel process receives no `DATABASE_URL`; the direct
+  read-only Postgres adapter in `OutrunDapp/lib/data/metrics-repository.ts`
+  remains for local/test and self-hosted fallback.
 - The site's write path calls a configurable recompute URL
   (`OUTRUN_RECOMPUTE_URL`; default `POST http://127.0.0.1:4176/recompute`) with
   `x-recompute-token` and `{ chainId: number, verseId: decimal string }`.
@@ -79,7 +80,7 @@ Units and null semantics:
 - `verse_id` crosses SQL/JSON as a decimal string and stays `bigint` in code.
 
 Cross-repo ABI (tables, columns, types, units, Metrics API response and cursor
-contract, recompute protocol) changes must update the frontend code and tests
+position contract, recompute protocol) changes must update the frontend code and tests
 in the same change.
 
 ## 3. Processes and lanes
@@ -91,6 +92,7 @@ in the same change.
 | `src/backfill.ts` | resumable batch writer with its own cursor; run manually. |
 | `src/health.ts` + `src/health/` | `snapshot.ts` builds the read-only report, `parse.ts` parses heartbeat notes, `records.ts` writes them; CLI exits 0 healthy, 2 unhealthy, 1 probe failure. |
 | `src/recompute.ts` | single-verse refresh endpoint; runs the real structure/price lanes, not a second write implementation. |
+| `src/metrics-api.ts` + `src/metrics/api/` | loopback read-only Metrics API (`127.0.0.1:4181`, Bearer token, no CORS); reads `verse_metrics`/`verse_totals` with the `outrun_ro` role, executes the backfill/heartbeat gate, prices cross-asset sorts, and returns raw ranking rows (§14). |
 | `src/seed.ts` | synthetic seed; refuses non-local databases by default. |
 | `src/config.ts` | zod-validated ENV and `chains.json` at startup; failures throw `ConfigError`. |
 
@@ -289,6 +291,19 @@ Operational variables outside `config.ts`:
 The recompute port `4176` (`RECOMPUTE_PORT`) and the shutdown grace
 `SHUTDOWN_GRACE_MS` (30 s) are code constants, not environment overrides.
 
+Metrics API process variables load only from `.env.metrics-api` and
+`.env.metrics-api.local` (`.env.metrics-api.example` holds the defaults):
+required `METRICS_API_TOKEN` (production ≥32 chars) and
+`METRICS_API_DATABASE_URL` (`outrun_ro`; production rejects the worker
+`DATABASE_URL`); optional `METRICS_API_HOST` (`127.0.0.1`), `METRICS_API_PORT`
+(`4181`), `METRICS_API_DB_POOL_MAX` (`6`), `METRICS_API_MAX_IN_FLIGHT` (`12`),
+`METRICS_API_SHUTDOWN_GRACE_MS` (`20000`), `METRICS_API_REQUEST_TIMEOUT_MS`
+(`8000`), `METRICS_PRICE_TTL_MS` (`30000`), `METRICS_PRICE_RETENTION_MS`
+(`300000`), `METRICS_PRICE_FAILURE_TTL_MS` (`10000`), `METRICS_PRICE_RPC_URL`
+(optional; HTTPS in production), `METRICS_API_TOKEN_PREVIOUS` (rotation
+window), `METRICS_STALE_MS` (`3600000`), `METRICS_GATE_TTL_MS` (`30000`), and
+`METRICS_PROBE_TTL_MS` (`30000`).
+
 ### 7.2 config/chains.json
 
 The manifest mirrors the OutrunDapp testnet deployments and is a cross-repo
@@ -391,17 +406,19 @@ Cloudflare Access service token headers `CF-Access-Client-Id` /
 recompute). Backend VPSs accept no public inbound traffic. The Vercel frontend
 never connects directly to Postgres.
 
-Metrics API signs and verifies its own opaque cursors; the Dapp fallback uses
-its separate `CURSOR_SECRET`. The existing compose override remains a
-local/self-hosted-Postgres deployment and cannot be used unchanged with managed
-Postgres because it starts a local Postgres service and overrides the worker's
-`DATABASE_URL`. Production requires a separate service definition that does
-not start compose Postgres.
+Dapp owns cursor encoding/signing with `CURSOR_SECRET`; the Metrics API
+receives validated `position.seg` boundaries and returns raw rows plus
+`prices`/`rankedAssets`. The API runs from its own `.env.metrics-api` (see
+`deploy/systemd/outrun-metrics-api.service`; a container uses the worker image
+with `--entrypoint node src/metrics-api.ts`). The existing compose override
+remains a local/self-hosted-Postgres deployment and cannot be used unchanged
+with managed Postgres because it starts a local Postgres service and overrides
+the worker's `DATABASE_URL`. Production requires a separate service
+definition that does not start compose Postgres.
 
-The read-only Metrics API and remote recompute call in OutrunDapp are the
-production implementation targets. They are not yet implemented in this
-repository; the current loopback `/recompute` server and shared-Postgres read
-role remain the local/self-hosted implementation until that work lands.
+The remote recompute client (`OUTRUN_RECOMPUTE_URL`) and the candle read path
+remain production cutover gates in OutrunDapp; the read-only Metrics API is
+implemented in `src/metrics-api.ts`.
 
 The worker image entrypoint is `deploy/entrypoint.ts`. It spawns
 `src/worker.ts`, forwards SIGINT/SIGTERM, and maps exit 78 (`EX_CONFIG`,
@@ -427,7 +444,9 @@ local development. Per-table autovacuum for `verse_metrics`/`verse_totals` and
 ## 9. Observability
 
 `pnpm health` prints one JSON object to stdout. Exit codes: 0 healthy, 2
-unhealthy, 1 the probe itself failed.
+unhealthy, 1 the probe itself failed. The Metrics API's authenticated
+`GET /v1/metrics/health` executes `SELECT 1` on the read-only connection and
+returns `503 UNAVAILABLE` when that check fails.
 
 | Field | Contents |
 | --- | --- |
@@ -848,3 +867,42 @@ never shares metrics worker locks.
   validates SHA-256 hashes, row count, uniqueness, and re-verifies every row's
   EIP-712 signature before atomic single-transaction restore (`--apply`).
 
+
+## 14. Read-only Metrics API
+
+`src/metrics-api.ts` is a separate loopback HTTP service (`127.0.0.1:4181`,
+Bearer token from `METRICS_API_TOKEN`, no browser CORS) serving `/v1/metrics/*`
+to the Dapp server through Cloudflare Tunnel + Access. It connects with
+`METRICS_API_DATABASE_URL` (`outrun_ro`, default read-only transactions) and
+never loads the worker read-write `DATABASE_URL` or `RECOMPUTE_TOKEN`. The wire
+contract is `contracts/metrics-api.json` and `tests/contracts/`.
+
+- **Routes**: `GET /v1/metrics/health` (`SELECT 1`); `POST /v1/metrics/ranked`
+  (fixed query schema: chain, stage, mode, 10 sort keys, order, limit 1–100,
+  overfetch 0–16, optional `position.seg` boundary); `GET /v1/metrics/totals`
+  (`count(DISTINCT verse_id)` over locked/unlocked stages). Error envelope codes:
+  `UNAUTHORIZED`, `INVALID_REQUEST`, `NOT_FOUND`, `METHOD_NOT_ALLOWED`,
+  `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE`, `NOT_READY`, `UNAVAILABLE`,
+  `TIMEOUT`, `BUSY`, `INTERNAL_ERROR`.
+- **Gate**: every configured chain has `sync_state.backfill_done = true` and the
+  `worker` heartbeat is within `METRICS_STALE_MS` with a null note or a JSON
+  object `ok !== false`; otherwise `503 NOT_READY`.
+- **Ranking**: the SQL shapes, existence probes, empty-page default-order
+  fallback, and cross-asset three-leg merge match the Dapp direct-Postgres
+  fallback. Rows are returned raw (numeric strings, ISO timestamps, NULL);
+  `prices` are 8-decimal strings (`UUSD` par, `UETH` from the 11155111 feed,
+  `UBNB` null) from the same read used in SQL, and `rankedAssets` lists the
+  cross-asset legs that competed. An unpriced asset with rows in the partition
+  returns `outcome: "fallback"` so the caller degrades to live. Dapp adds Graph
+  cards, hydrates display values, and computes/signs cursors.
+- **Budgets**: Dapp client timeout 10 s > API request deadline 8 s; each SQL
+  statement runs with `SET LOCAL statement_timeout = min(5000, remaining)` in a
+  read-only transaction; write-after-write visibility across the probe cache is
+  bounded by `METRICS_PROBE_TTL_MS` (30 s). The read-only pool defaults to
+  `max: 6`, connection timeout 3 s, `max_in_flight: 12`, and the health route
+  bypasses the in-flight cap.
+- **Prices**: the ranking price reader caches success for
+  `METRICS_PRICE_TTL_MS` with stale-while-revalidate, retains the last valid
+  round for `METRICS_PRICE_RETENTION_MS` during RPC failures, negatively caches
+  failures for `METRICS_PRICE_FAILURE_TTL_MS`, and uses one 900 ms attempt per
+  RPC endpoint (`METRICS_PRICE_RPC_URL` overrides the chain list).

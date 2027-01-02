@@ -12,9 +12,11 @@ private and exposes only server-to-server HTTP services through Cloudflare
 Tunnel + Access:
 
 - **Read-only Metrics API:** the production data path for OutrunDapp's
-  discovery and home metrics. It owns the read-only Postgres role and the
-  opaque pagination cursor. The Vercel frontend never receives
-  `DATABASE_URL`.
+  discovery and home metrics, served on loopback `127.0.0.1:4181`
+  (`pnpm metrics-api`). It reads with the `outrun_ro` role, executes the
+  readiness gate and cross-asset price conversion, and returns raw ranking
+  rows plus prices; Dapp owns the signed pagination cursor. The Vercel frontend
+  never receives `DATABASE_URL`.
 - **`POST http://127.0.0.1:4176/recompute`:** token-guarded endpoint that
   refreshes one `(chainId, verseId)` immediately after a write. Vercel reaches
   it through a configurable authenticated Tunnel URL, not loopback.
@@ -26,9 +28,9 @@ Tunnel + Access:
 
 `verse_metrics`, `verse_totals`, `sync_state`, and `service_heartbeat` are
 derived indexes of onchain/subgraph reads. `docs/spec.md` is the authoritative
-description, including the rebuild procedure. The current Dapp repository still
-contains its local/test direct-Postgres adapter; the read-only Metrics API is
-the production target that must replace it before Vercel production cutover.
+description, including the rebuild procedure. The Dapp repository keeps its
+local/test direct-Postgres adapter; production calls the read-only Metrics API
+(`contracts/metrics-api.json`).
 
 ## Documentation
 
@@ -124,8 +126,9 @@ and reconciliation variables, production enforcement, and the separate
 ## Production
 
 Production uses managed Postgres, a metrics VPS running the metrics worker and
-read-only Metrics API, a separate Airdrop API VPS with reconciliation, and a
-private Signer Service VPS with AWS KMS. Backend HTTP services bind loopback
+read-only Metrics API (`pnpm metrics-api`, `.env.metrics-api`), a separate
+Airdrop API VPS with reconciliation, and a private Signer Service VPS with AWS
+KMS. Backend HTTP services bind loopback
 and are exposed only through Cloudflare Tunnel + Cloudflare Access service
 tokens for the Vercel frontend. The Vercel frontend never connects to
 Postgres.

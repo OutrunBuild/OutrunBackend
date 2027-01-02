@@ -20,7 +20,7 @@ const LANE_SET: ReadonlySet<string> = new Set(LANES);
 /** JSON fixtures vendored by the frontend under contracts/outrun-backend/. */
 const CONTRACT_FILES = ['recompute.json', 'heartbeat-note.json', 'schema.json'] as const;
 /** Fixtures checked for exact parity whenever mirrored into the frontend checkout. */
-const OPTIONAL_CONTRACT_FILES = ['referral-api.json'] as const;
+const OPTIONAL_CONTRACT_FILES = ['referral-api.json', 'metrics-api.json'] as const;
 
 // Money/verse identifiers. Counts, chain ids, timestamps, and token decimals
 // are not money and stay allowed.
