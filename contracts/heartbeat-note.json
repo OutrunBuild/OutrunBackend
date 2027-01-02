@@ -13,8 +13,7 @@
       "price": null,
       "rollup": null,
       "treasury": null,
-      "reconcile": null,
-      "candle": null
+      "reconcile": null
     }
   },
   "failed": {
@@ -25,8 +24,7 @@
       "price": "graph timeout",
       "rollup": null,
       "treasury": null,
-      "reconcile": null,
-      "candle": null
+      "reconcile": null
     }
   }
 }

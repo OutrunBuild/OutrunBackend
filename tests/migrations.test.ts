@@ -28,7 +28,6 @@ const EXPECTED_TABLES = [
   'hour_bucket_state',
   'verse_candle_1m',
   'verse_candle_1h',
-  'candle_sync_state',
   'airdrop_snapshot',
   'airdrop_evm_allocation',
   'airdrop_solana_allocation',
@@ -48,6 +47,9 @@ const EXPECTED_TABLES = [
   'tg_consumed_nonces',
   'tg_notify_deliveries',
   'tg_notify_cursors',
+  'candle_pool',
+  'candle_stream_state',
+  'candle_backfill_checkpoint',
 ] as const;
 
 type ExpectedColumn = readonly [string, string, boolean, string];
@@ -446,6 +448,24 @@ describe('migrations/001_init baseline', () => {
       'created_at',
     ]);
     expect(await primaryKeyOf(pool, 'referral_codes')).toEqual(['PRIMARY KEY (code)']);
+    expect(await columnsOf(pool, 'candle_stream_state')).toEqual([
+      ['chain_id', 'integer', true, ''],
+      ['finalized_block_number', 'bigint', true, ''],
+      ['finalized_block_hash', 'text', true, ''],
+      ['finalized_block_timestamp', 'bigint', true, ''],
+      ['promoted_through_ts', 'bigint', true, ''],
+      ['overlay_start_block', 'bigint', true, ''],
+      ['overlay_start_hash', 'text', true, ''],
+      ['registry_through_block', 'bigint', true, ''],
+      ['registry_through_hash', 'text', true, ''],
+      ['updated_at', 'timestamp with time zone', true, 'now()'],
+    ]);
+    expect(await primaryKeyOf(pool, 'candle_pool')).toEqual(['PRIMARY KEY (chain_id, pool_id)']);
+    expect(await primaryKeyOf(pool, 'candle_stream_state')).toEqual(['PRIMARY KEY (chain_id)']);
+    expect(await primaryKeyOf(pool, 'candle_backfill_checkpoint')).toEqual([
+      'PRIMARY KEY (chain_id)',
+    ]);
+    expect(await indexDefinition(pool, 'candle_pool_verse_idx')).toContain('(chain_id, verse_id)');
     expect(await indexDefinition(pool, 'referral_codes_created_at_idx')).toContain(
       '(created_at, code)',
     );

@@ -31,6 +31,23 @@ describe('redactUrl', () => {
     expect(redactUrl('connection refused')).toBe('connection refused');
   });
 
+  it('redacts ws and wss endpoints with the same key rules', () => {
+    expect(
+      redactUrl(
+        'connect failed wss://base-sepolia.g.alchemy.com/v2/0123456789abcdef0123456789abcdef',
+      ),
+    ).toBe('connect failed wss://base-sepolia.g.alchemy.com/v2/<redacted>');
+    expect(redactUrl('ws://user:secret@rpc.example.com/ws?token=topsecret')).toBe(
+      'ws://rpc.example.com/ws?token=<redacted>',
+    );
+  });
+
+  it('redacts explicitly registered secret values', () => {
+    expect(
+      errorMessageOf(new Error('token secret-token-value leaked'), ['secret-token-value']),
+    ).toBe('token <redacted> leaked');
+  });
+
   it('redacts an Error message through the logging helper', () => {
     const error = new Error(
       'rpc https://rpc.example.com/v2/0123456789abcdef0123456789abcdef failed',

@@ -254,6 +254,89 @@ describe.skipIf(!databaseUrl)('treasury lane: governance events', () => {
     });
   });
 
+  it('uses one combined feed request in steady state and refetches after a deployment change', async () => {
+    await pool.query('DELETE FROM service_heartbeat WHERE id = $1', [TREASURY_EVENTS_LANE_ID]);
+    let deployment = 'QmTestDeployment';
+    const calls = { head: 0, events: 0, combined: 0 };
+    const enqueued: DirtyRef[] = [];
+    const lane = createTreasuryLane({
+      pool,
+      whitelist: subsetWhitelist,
+      balances: createFakePorts().reader,
+      governors: createFakePorts().governors,
+      prices: () => ({}),
+      events: {
+        reader: {
+          async fetchTreasuryHead() {
+            calls.head += 1;
+            return { block: 1_000n, deployment };
+          },
+          async fetchTreasuryEvents(_chainId, prior) {
+            calls.events += 1;
+            return { verseIds: [], cursors: prior, events: 0 };
+          },
+          async fetchTreasuryFeed(_chainId, prior) {
+            calls.combined += 1;
+            if (deployment === 'QmTestDeployment') {
+              return {
+                head: { block: 1_000n, deployment },
+                page: {
+                  verseIds: [11n],
+                  cursors: { ...prior, deployments: prior.deployments + 1n },
+                  events: 1,
+                },
+              };
+            }
+            return {
+              head: { block: 2_000n, deployment },
+              page: { verseIds: [], cursors: prior, events: 0 },
+            };
+          },
+        },
+        chains: [CHAIN_A],
+      },
+      dirty: {
+        async enqueueOrReviveDirty(refs) {
+          enqueued.push(...refs);
+        },
+        async enqueueDirty(chainId, verseId, laneName) {
+          enqueued.push({ chainId, verseId, lane: laneName });
+        },
+      },
+      logger: silentLogger,
+    });
+
+    // First poll has no cursor: it reads the head, then starts the feeds at head.
+    await lane.pollEvents();
+    expect(calls).toEqual({ head: 1, events: 1, combined: 0 });
+
+    // Steady state: one request returns the head and all three pages.
+    await lane.pollEvents();
+    expect(calls).toEqual({ head: 1, events: 1, combined: 1 });
+    expect(enqueued).toEqual([{ chainId: CHAIN_A, verseId: 11n, lane: 'treasury' }]);
+
+    // Deployment change: the combined page is discarded, the cursor resets to
+    // the new head and the feed is fetched once from that head.
+    deployment = 'QmNewDeployment';
+    await lane.pollEvents();
+    expect(calls).toEqual({ head: 1, events: 2, combined: 2 });
+
+    const { rows } = await pool.query<{ note: string | null }>(
+      'SELECT note FROM service_heartbeat WHERE id = $1',
+      [TREASURY_EVENTS_LANE_ID],
+    );
+    expect(JSON.parse(rows[0]?.note ?? '{}')).toMatchObject({
+      cursor: {
+        [CHAIN_A]: {
+          deployment: 'QmNewDeployment',
+          deployments: '1999999999',
+          activities: '1999999999',
+          claims: '1999999999',
+        },
+      },
+    });
+  });
+
   it('keeps the cursor when the feed read fails and never enqueues', async () => {
     const lane = createTreasuryLane({
       pool,

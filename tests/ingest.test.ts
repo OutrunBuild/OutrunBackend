@@ -761,6 +761,69 @@ describe('createGraphReader / treasury event feed', () => {
     });
   });
 
+  it('fetches the head and all three feed pages in one request', async () => {
+    const combined = await startFakeGraph((_variables, query) => {
+      expect(query).toContain('TreasuryFeed');
+      return {
+        body: {
+          data: {
+            governorDeployments: [{ verseId: '9', seq: '99' }],
+            treasuryActivities: [
+              { verseId: '7', seq: '100' },
+              { verseId: null, seq: '101' },
+              { verseId: '7', seq: '102' },
+            ],
+            governanceRewardClaims: [{ verseId: '8', seq: '103' }],
+            _meta: { block: { number: 1000 }, deployment: 'QmTest' },
+          },
+        },
+      };
+    });
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(combined.url)));
+      expect(reader.fetchTreasuryFeed).toBeDefined();
+      const result = await reader.fetchTreasuryFeed!(421614, cursors(90n), 10);
+
+      expect(combined.requests).toHaveLength(1);
+      expect(combined.requests[0]?.variables).toEqual({
+        depSeq: '90',
+        actSeq: '90',
+        claimSeq: '90',
+        first: 10,
+      });
+      expect(result.head).toEqual({ block: 1000n, deployment: 'QmTest' });
+      expect(result.page.verseIds.map((id) => id.toString()).sort()).toEqual(['7', '8', '9']);
+      expect(result.page.events).toBe(5);
+      expect(result.page.cursors).toEqual({
+        deployments: 99n,
+        activities: 102n,
+        claims: 103n,
+      });
+    } finally {
+      await combined.close();
+    }
+  });
+
+  it('fails the combined feed when the meta is missing', async () => {
+    const noMeta = await startFakeGraph(() => ({
+      body: {
+        data: {
+          governorDeployments: [],
+          treasuryActivities: [],
+          governanceRewardClaims: [],
+        },
+      },
+    }));
+    try {
+      const reader = createGraphReader(loadConfig(envPointingAt(noMeta.url)));
+      await expect(reader.fetchTreasuryFeed!(421614, cursors(0n), 10)).rejects.toThrow(
+        '_meta.block.number/deployment',
+      );
+    } finally {
+      await noMeta.close();
+    }
+  });
+
   it('fails visibly when the head meta is missing', async () => {
     const noMeta = await startFakeGraph(() => ({ body: { data: {} } }));
     try {

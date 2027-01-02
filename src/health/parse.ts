@@ -1,6 +1,8 @@
 import { WHITELIST, type TreasurySymbol } from '../metrics/treasury-assets.ts';
 
 import type {
+  CandleChainHealth,
+  CandleHealth,
   IndexerState,
   ParsedLaneNote,
   ParsedTreasuryEventFeed,
@@ -30,6 +32,89 @@ export function parseWorkerLaneErrors(note: string | null): Map<string, string> 
     if (typeof value === 'string' && value.length > 0) out.set(lane, value);
   }
   return out;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export function parseCandleWorker(note: string | null, ageSeconds: number | null): CandleHealth {
+  const empty: CandleHealth = {
+    ready: null,
+    reason: null,
+    checkedAt: null,
+    ageSeconds,
+    stale: false,
+    chains: [],
+    stream: null,
+  };
+  if (note === null) return empty;
+  const stale = ageSeconds !== null && ageSeconds > 120;
+  try {
+    const parsed: unknown = JSON.parse(note);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { ...empty, ready: false, reason: 'candle heartbeat note is corrupt', stale };
+    }
+    const record = parsed as Record<string, unknown>;
+    const chains: CandleChainHealth[] = [];
+    if (Array.isArray(record.chains)) {
+      for (const entry of record.chains) {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+        const item = entry as Record<string, unknown>;
+        if (typeof item.chainId !== 'number' || !Number.isSafeInteger(item.chainId)) continue;
+        chains.push({
+          chainId: item.chainId,
+          leaseHeld: item.leaseHeld === true,
+          ready: item.ready === true,
+          reason: stringOrNull(item.reason),
+          finalizedBlockNumber: stringOrNull(item.finalizedBlockNumber),
+          finalizedBlockHash: stringOrNull(item.finalizedBlockHash),
+          finalizedBlockTimestamp: stringOrNull(item.finalizedBlockTimestamp),
+          promotedThroughTs: stringOrNull(item.promotedThroughTs) ?? '0',
+          overlayStartBlock: stringOrNull(item.overlayStartBlock) ?? '0',
+          coveredThroughBlock: stringOrNull(item.coveredThroughBlock),
+          tailBlocks: stringOrNull(item.tailBlocks) ?? '0',
+          maxTailBlocks: stringOrNull(item.maxTailBlocks),
+          tailExceeded: item.tailExceeded === true,
+          barrierBlock: stringOrNull(item.barrierBlock),
+          wsConnected: item.wsConnected === true,
+          lastReconcileAt: numberOrNull(item.lastReconcileAt),
+          lastReconcileError: stringOrNull(item.lastReconcileError),
+          lastFinalizeError: stringOrNull(item.lastFinalizeError),
+          finalizationMode: stringOrNull(item.finalizationMode),
+          tagReliable: typeof item.tagReliable === 'boolean' ? item.tagReliable : null,
+          rpcRequests: typeof item.rpcRequests === 'number' ? item.rpcRequests : 0,
+          rpcGetLogsCalls: typeof item.rpcGetLogsCalls === 'number' ? item.rpcGetLogsCalls : 0,
+        });
+      }
+    }
+    const streamRaw = record.stream;
+    const stream =
+      typeof streamRaw === 'object' && streamRaw !== null && !Array.isArray(streamRaw)
+        ? {
+            connections: safeCount((streamRaw as Record<string, unknown>).connections),
+            activeTopics: safeCount((streamRaw as Record<string, unknown>).activeTopics),
+          }
+        : null;
+    const ready = record.ready === true && !stale;
+    return {
+      ready,
+      reason: ready
+        ? null
+        : (stringOrNull(record.reason) ?? (stale ? 'candle heartbeat stale' : null)),
+      checkedAt: stringOrNull(record.checkedAt),
+      ageSeconds,
+      stale,
+      chains,
+      stream,
+    };
+  } catch {
+    return { ...empty, ready: false, reason: 'candle heartbeat note is corrupt', stale };
+  }
 }
 
 export function parseReadiness(note: string | null): IndexerState {

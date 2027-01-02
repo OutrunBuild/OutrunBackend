@@ -77,6 +77,53 @@ export function checkNumeric(root: string): string[] {
   return problems;
 }
 
+const CANDLE_STREAM_FILES = [
+  'src/candle-stream.ts',
+  'src/candles/stream-server.ts',
+  'src/candles/ipc.ts',
+] as const;
+const CANDLE_STREAM_FORBIDDEN_MODULES = new Set(['pg', 'viem']);
+const CANDLE_STREAM_FORBIDDEN_BASENAMES = new Set([
+  'db.ts',
+  'runtime.ts',
+  'store.ts',
+  'rpc.ts',
+  'engine.ts',
+  'worker.ts',
+  'history.ts',
+  'backfill.ts',
+  'cutover.ts',
+  'registry.ts',
+  'tail.ts',
+]);
+
+/** The public stream process must not import DB/RPC credential or write paths. */
+export function checkCandleStreamBoundary(root: string): string[] {
+  const problems: string[] = [];
+  for (const relative of CANDLE_STREAM_FILES) {
+    const file = join(root, relative);
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('//'))
+      .join('\n');
+    for (const match of text.matchAll(IMPORT_RE)) {
+      const specifier = match[2] ?? '';
+      const base = specifier.split('/').pop() ?? specifier;
+      if (
+        CANDLE_STREAM_FORBIDDEN_MODULES.has(specifier) ||
+        CANDLE_STREAM_FORBIDDEN_BASENAMES.has(base)
+      ) {
+        // Type-only imports are erased and cannot carry credentials.
+        if (match[1] !== undefined) continue;
+        problems.push(`${relative}: stream process imports forbidden module ${specifier}`);
+      }
+    }
+  }
+  return problems;
+}
+
 export type MigrationCheck = { problems: string[]; updated: boolean };
 
 /** SHA-256 manifest for migrations/*.sql; append-only. */
@@ -367,6 +414,7 @@ function main(): void {
     ...checkNumeric(root),
     ...checkMigrations(root, false).problems,
     ...checkLaneImports(root),
+    ...checkCandleStreamBoundary(root),
   ];
   const crossRepo = checkCrossRepo(root);
   if (crossRepo.skipped) {

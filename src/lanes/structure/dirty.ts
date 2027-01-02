@@ -3,6 +3,7 @@ import { dirtyRefKey, type DirtyRow } from '../../ingest/dirty.ts';
 import type { VerseRow } from '../../ingest/graph.ts';
 
 import { DIRTY_BATCH_ROWS } from './constants.ts';
+import { invalidateIndexerReadiness } from './readiness.ts';
 import { processVerses } from './scan.ts';
 import type { RoundContext } from './types.ts';
 import { byVerseId } from './util.ts';
@@ -80,6 +81,8 @@ async function drainDirtyBatch(
       ).verses;
     } catch (error) {
       if (ctx.deps.signal?.aborted) throw error; // the shutdown is not a failure to absorb
+      const endpoint = ctx.deps.config.subgraphUrls[chainId];
+      if (endpoint !== undefined) invalidateIndexerReadiness(endpoint);
       const message = errorMessage(error);
       ctx.log.error({ chainId, error: message }, 'dirty(structure) re-read failed');
       await ctx.deps.dirty.markDirtyFailed(group, message);

@@ -1,4 +1,8 @@
-import { requestSignal } from '../../ingest/graph.ts';
+import {
+  graphRateLimitRemainingMs,
+  recordGraphRateLimit,
+  requestSignal,
+} from '../../ingest/graph.ts';
 import { isAbortError } from '../../redact.ts';
 
 import { errorMessageOf as errorMessage } from '../../redact.ts';
@@ -24,6 +28,11 @@ export async function probeIndexerReadiness(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string | null> {
+  signal?.throwIfAborted();
+  const limitedFor = graphRateLimitRemainingMs(endpoint);
+  if (limitedFor > 0) {
+    return `probe skipped: endpoint rate limited for ${Math.ceil(limitedFor / 1000)}s`;
+  }
   let response: Response;
   try {
     response = await fetch(endpoint, {
@@ -35,6 +44,11 @@ export async function probeIndexerReadiness(
   } catch (cause) {
     if (signal?.aborted) throw cause;
     return `probe request failed: ${errorMessage(cause)}`;
+  }
+  if (response.status === 429) {
+    const retryInMs = recordGraphRateLimit(endpoint, response.headers);
+    response.body?.cancel().catch(() => {});
+    return `probe answered HTTP 429; rate limited for ${Math.ceil(retryInMs / 1000)}s`;
   }
   let body: { data?: { verses?: { lastActivityAt?: string }[] }; errors?: { message: string }[] };
   try {
@@ -59,4 +73,42 @@ export async function probeIndexerReadiness(
     }
   }
   return null;
+}
+
+const READINESS_CACHE_TTL_MS = 60 * 60_000;
+
+/** endpoint -> epoch ms through which a successful probe is reused. */
+const readinessCache = new Map<string, number>();
+
+/** Drop a cached success so the next round probes the endpoint again. */
+export function invalidateIndexerReadiness(endpoint: string): void {
+  readinessCache.delete(endpoint);
+}
+
+/** Test seam: clear all cached probe results. */
+export function resetIndexerReadinessCache(): void {
+  readinessCache.clear();
+}
+
+/**
+ * Round-start form of the probe: a successful probe is reused for one hour
+ * (the structure lane runs every five minutes, so the probe is not re-sent on
+ * every tick). A failed probe is never cached, and callers invalidate the
+ * cache when a structure query fails so a mid-run schema change is re-probed
+ * on the next round.
+ */
+export async function probeIndexerReadinessCached(
+  endpoint: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const cachedUntil = readinessCache.get(endpoint);
+  if (cachedUntil !== undefined && cachedUntil > Date.now()) return null;
+  const reason = await probeIndexerReadiness(endpoint, timeoutMs, signal);
+  if (reason === null) {
+    readinessCache.set(endpoint, Date.now() + READINESS_CACHE_TTL_MS);
+  } else {
+    readinessCache.delete(endpoint);
+  }
+  return reason;
 }

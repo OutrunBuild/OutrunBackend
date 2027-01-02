@@ -90,7 +90,13 @@ export type FakeVerse = {
 
 type RecordedRequest = { query: string; variables: Record<string, unknown> };
 
-type GraphMode = 'ok' | 'probe-error' | 'probe-zeros' | 'probe-no-debt' | 'probe-no-credit';
+type GraphMode =
+  | 'ok'
+  | 'probe-error'
+  | 'probe-zeros'
+  | 'probe-no-debt'
+  | 'probe-no-credit'
+  | 'all-error';
 
 export function fakeVerse(p: {
   chainId: number;
@@ -177,6 +183,9 @@ export class FakeGraph {
   }
 
   private respond(variables: Record<string, unknown>, query: string): unknown {
+    if (this.mode === 'all-error') {
+      return { errors: [{ message: 'fake graph unavailable' }] };
+    }
     if (query.includes('IndexerReadiness')) {
       if (this.mode === 'probe-error') {
         return { errors: [{ message: 'Cannot query field `lastActivityAt` on type `Verse`' }] };

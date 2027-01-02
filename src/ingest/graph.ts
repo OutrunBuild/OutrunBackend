@@ -99,7 +99,7 @@ export function emptyTreasuryEventCursors(seq = 0n): TreasuryEventCursors {
 }
 
 /** Graph head + deployment identity for the treasury event feed. */
-type TreasuryFeedHead = {
+export type TreasuryFeedHead = {
   /** Latest block the subgraph has indexed. */
   block: bigint;
   /** Subgraph deployment id: changes on every full reindex/graft. */
@@ -126,6 +126,17 @@ export type TreasuryEventReader = {
     limit?: number,
     signal?: AbortSignal,
   ): Promise<TreasuryEventPage>;
+  /**
+   * Steady-state form: one request returns the head deployment/block and all
+   * three feed pages for the supplied cursors. Callers must still check the
+   * deployment id before trusting the pages.
+   */
+  fetchTreasuryFeed?(
+    chainId: number,
+    cursors: TreasuryEventCursors,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<{ head: TreasuryFeedHead; page: TreasuryEventPage }>;
 };
 
 export type GraphReader = {
@@ -171,6 +182,7 @@ export type GraphReader = {
    */
   fetchTreasuryHead?: TreasuryEventReader['fetchTreasuryHead'];
   fetchTreasuryEvents?: TreasuryEventReader['fetchTreasuryEvents'];
+  fetchTreasuryFeed?: TreasuryEventReader['fetchTreasuryFeed'];
 };
 
 const VERSE_FIELDS = `
@@ -312,6 +324,31 @@ const TREASURY_HEAD_QUERY = `query TreasuryHead {
   _meta { block { number } deployment }
 }`;
 
+// Steady-state feed poll: one request returns the head plus all three feed
+// pages, each with its own exclusive seq cursor. The caller must compare the
+// returned deployment id with its stored one before trusting the pages.
+const TREASURY_FEED_QUERY = `query TreasuryFeed($depSeq: BigInt!, $actSeq: BigInt!, $claimSeq: BigInt!, $first: Int!) {
+  governorDeployments(
+    where: { seq_gt: $depSeq }
+    first: $first
+    orderBy: seq
+    orderDirection: asc
+  ) { verseId seq }
+  treasuryActivities(
+    where: { seq_gt: $actSeq, kind_in: ["income", "spend", "sync"] }
+    first: $first
+    orderBy: seq
+    orderDirection: asc
+  ) { verseId seq }
+  governanceRewardClaims(
+    where: { seq_gt: $claimSeq }
+    first: $first
+    orderBy: seq
+    orderDirection: asc
+  ) { verseId seq }
+  _meta { block { number } deployment }
+}`;
+
 type TreasuryEventPayload = {
   verseId: string | null;
   seq: string;
@@ -351,6 +388,7 @@ export type SubgraphFailure =
   | { kind: 'timeout'; chainId: number; status: number | null; timeoutMs: number }
   | { kind: 'non-json'; chainId: number; status: number }
   | { kind: 'http'; chainId: number; status: number }
+  | { kind: 'rate-limited'; chainId: number; retryInMs: number }
   | { kind: 'graphql'; chainId: number; errors: readonly { message: string }[] };
 
 /** Callers with a different error contract (runtime's governor reader) supply this. */
@@ -385,6 +423,11 @@ function graphErrorOf(failure: SubgraphFailure): Error {
         `subgraph for chain ${failure.chainId} answered HTTP ${failure.status}`,
         failure.chainId,
       );
+    case 'rate-limited':
+      return new GraphError(
+        `subgraph for chain ${failure.chainId} is rate limited; retry in ${Math.ceil(failure.retryInMs / 1000)}s`,
+        failure.chainId,
+      );
     case 'graphql':
       return new GraphError(
         `subgraph query errors on chain ${failure.chainId}: ${failure.errors.map((e) => e.message).join('; ')}`,
@@ -400,6 +443,67 @@ function graphErrorOf(failure: SubgraphFailure): Error {
 export function requestSignal(timeoutMs: number, signal: AbortSignal | undefined): AbortSignal {
   const deadline = AbortSignal.timeout(timeoutMs);
   return signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
+}
+
+const RATE_LIMIT_DEFAULT_MS = 60_000;
+const RATE_LIMIT_MAX_MS = 24 * 60 * 60_000;
+
+/** endpoint -> epoch ms until which that subgraph endpoint is not called. */
+const rateLimitedUntil = new Map<string, number>();
+
+function retryAfterHeaderMs(headers: Headers, nowMs: number): number | null {
+  const raw = headers.get('retry-after')?.trim();
+  if (raw === undefined || raw === '') return null;
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed - nowMs : null;
+}
+
+function resetHeaderMs(headers: Headers, nowMs: number): number | null {
+  const raw = headers.get('x-ratelimit-reset')?.trim();
+  if (raw === undefined || raw === '') return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const epochMs = value > 1e12 ? value : value * 1000;
+  return epochMs - nowMs;
+}
+
+/** Remaining cooldown in ms for an endpoint after a 429, or 0 when it can be called. */
+export function graphRateLimitRemainingMs(endpoint: string, nowMs = Date.now()): number {
+  const until = rateLimitedUntil.get(endpoint);
+  if (until === undefined) return 0;
+  const remaining = until - nowMs;
+  if (remaining <= 0) {
+    rateLimitedUntil.delete(endpoint);
+    return 0;
+  }
+  return remaining;
+}
+
+/**
+ * Record a 429 for one endpoint: honor Retry-After and x-ratelimit-reset
+ * (whichever is later), falling back to one minute when neither is usable.
+ * Returns the cooldown applied, in ms.
+ */
+export function recordGraphRateLimit(
+  endpoint: string,
+  headers: Headers,
+  nowMs = Date.now(),
+): number {
+  const candidates = [retryAfterHeaderMs(headers, nowMs), resetHeaderMs(headers, nowMs)].filter(
+    (value): value is number => value !== null && Number.isFinite(value) && value > 0,
+  );
+  const chosen = candidates.length > 0 ? Math.max(...candidates) : RATE_LIMIT_DEFAULT_MS;
+  const cooldown = Math.min(Math.max(chosen, 1000), RATE_LIMIT_MAX_MS);
+  const until = Math.max(rateLimitedUntil.get(endpoint) ?? 0, nowMs + cooldown);
+  rateLimitedUntil.set(endpoint, until);
+  return until - nowMs;
+}
+
+/** Test seam: clear endpoint cooldown state. */
+export function resetGraphRateLimitState(endpoint?: string): void {
+  if (endpoint === undefined) rateLimitedUntil.clear();
+  else rateLimitedUntil.delete(endpoint);
 }
 
 /**
@@ -418,6 +522,11 @@ export async function executeRaw(
   const endpoint = config.subgraphUrls[chainId];
   if (endpoint === undefined) {
     throw makeError({ kind: 'unconfigured', chainId });
+  }
+  signal?.throwIfAborted();
+  const limitedFor = graphRateLimitRemainingMs(endpoint);
+  if (limitedFor > 0) {
+    throw makeError({ kind: 'rate-limited', chainId, retryInMs: limitedFor });
   }
   let response: Response;
   try {
@@ -438,6 +547,11 @@ export async function executeRaw(
       });
     }
     throw makeError({ kind: 'transport', chainId, cause });
+  }
+  if (response.status === 429) {
+    const retryInMs = recordGraphRateLimit(endpoint, response.headers);
+    response.body?.cancel().catch(() => {});
+    throw makeError({ kind: 'rate-limited', chainId, retryInMs });
   }
   let body: GraphResponseBody;
   try {
@@ -537,7 +651,7 @@ function decodeVerse(payload: GraphVersePayload, chainId: number): VerseRow {
   };
 }
 
-async function fetchTreasuryFeedPage(
+async function fetchTreasuryFeedRootPage(
   config: Config,
   chainId: number,
   feed: TreasuryFeed,
@@ -561,12 +675,10 @@ async function fetchTreasuryFeedPage(
   return { rows, next: BigInt(rows[rows.length - 1]!.seq) };
 }
 
-async function fetchTreasuryHeadPage(
-  config: Config,
+function parseTreasuryHeadMeta(
   chainId: number,
-  signal?: AbortSignal,
-): Promise<TreasuryFeedHead> {
-  const data = await executeRaw(config, chainId, TREASURY_HEAD_QUERY, {}, graphErrorOf, signal);
+  data: Record<string, unknown> | undefined,
+): TreasuryFeedHead {
   const meta = data?._meta as
     | { block?: { number?: string | number }; deployment?: string }
     | undefined;
@@ -581,6 +693,80 @@ async function fetchTreasuryHeadPage(
     );
   }
   return { block, deployment };
+}
+
+async function fetchTreasuryHeadPage(
+  config: Config,
+  chainId: number,
+  signal?: AbortSignal,
+): Promise<TreasuryFeedHead> {
+  const data = await executeRaw(config, chainId, TREASURY_HEAD_QUERY, {}, graphErrorOf, signal);
+  return parseTreasuryHeadMeta(chainId, data);
+}
+
+function buildTreasuryEventPage(
+  rows: readonly TreasuryEventPayload[],
+  cursors: TreasuryEventCursors,
+): TreasuryEventPage {
+  const verseIds: bigint[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    // A row with no verse id cannot enqueue anything; reconcile remains its backstop.
+    if (row.verseId === null) continue;
+    const verseId = BigInt(row.verseId);
+    const key = verseId.toString();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    verseIds.push(verseId);
+  }
+  return { verseIds, cursors, events: rows.length };
+}
+
+function treasuryRowsOf(
+  data: Record<string, unknown> | undefined,
+  feed: TreasuryFeed,
+): TreasuryEventPayload[] {
+  const rows = data?.[TREASURY_FEED_ROOT[feed]];
+  return Array.isArray(rows) ? (rows as TreasuryEventPayload[]) : [];
+}
+
+function advancedTreasuryCursor(rows: readonly TreasuryEventPayload[], seq: bigint): bigint {
+  if (rows.length === 0) return seq;
+  return BigInt(rows[rows.length - 1]!.seq);
+}
+
+async function fetchTreasuryCombinedFeed(
+  config: Config,
+  chainId: number,
+  cursors: TreasuryEventCursors,
+  first: number,
+  signal?: AbortSignal,
+): Promise<{ head: TreasuryFeedHead; page: TreasuryEventPage }> {
+  const data = await executeRaw(
+    config,
+    chainId,
+    TREASURY_FEED_QUERY,
+    {
+      depSeq: cursors.deployments.toString(),
+      actSeq: cursors.activities.toString(),
+      claimSeq: cursors.claims.toString(),
+      first,
+    },
+    graphErrorOf,
+    signal,
+  );
+  const head = parseTreasuryHeadMeta(chainId, data);
+  const deployments = treasuryRowsOf(data, 'deployments');
+  const activities = treasuryRowsOf(data, 'activities');
+  const claims = treasuryRowsOf(data, 'claims');
+  return {
+    head,
+    page: buildTreasuryEventPage([...deployments, ...activities, ...claims], {
+      deployments: advancedTreasuryCursor(deployments, cursors.deployments),
+      activities: advancedTreasuryCursor(activities, cursors.activities),
+      claims: advancedTreasuryCursor(claims, cursors.claims),
+    }),
+  };
 }
 
 async function* walkChangedVerses<TPayload extends GraphVerseIdPayload, TRow>(
@@ -764,32 +950,32 @@ export function createGraphReader(config: Config): GraphReader & TreasuryEventRe
     async fetchTreasuryEvents(chainId, cursors, limit = GRAPH_PAGE_MAX, signal) {
       const first = Math.min(limit, GRAPH_PAGE_MAX);
       const [deployments, activities, claims] = await Promise.all([
-        fetchTreasuryFeedPage(config, chainId, 'deployments', cursors.deployments, first, signal),
-        fetchTreasuryFeedPage(config, chainId, 'activities', cursors.activities, first, signal),
-        fetchTreasuryFeedPage(config, chainId, 'claims', cursors.claims, first, signal),
+        fetchTreasuryFeedRootPage(
+          config,
+          chainId,
+          'deployments',
+          cursors.deployments,
+          first,
+          signal,
+        ),
+        fetchTreasuryFeedRootPage(config, chainId, 'activities', cursors.activities, first, signal),
+        fetchTreasuryFeedRootPage(config, chainId, 'claims', cursors.claims, first, signal),
       ]);
-      const rows = [...deployments.rows, ...activities.rows, ...claims.rows];
-      const verseIds: bigint[] = [];
-      const seen = new Set<string>();
-      for (const row of rows) {
-        // A row with no verse id cannot enqueue anything; reconcile remains
-        // its backstop.
-        if (row.verseId === null) continue;
-        const verseId = BigInt(row.verseId);
-        const key = verseId.toString();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        verseIds.push(verseId);
-      }
-      return {
-        verseIds,
-        cursors: {
-          deployments: deployments.next,
-          activities: activities.next,
-          claims: claims.next,
-        },
-        events: rows.length,
-      };
+      return buildTreasuryEventPage([...deployments.rows, ...activities.rows, ...claims.rows], {
+        deployments: deployments.next,
+        activities: activities.next,
+        claims: claims.next,
+      });
+    },
+
+    async fetchTreasuryFeed(chainId, cursors, limit = GRAPH_PAGE_MAX, signal) {
+      return fetchTreasuryCombinedFeed(
+        config,
+        chainId,
+        cursors,
+        Math.min(limit, GRAPH_PAGE_MAX),
+        signal,
+      );
     },
   };
 }

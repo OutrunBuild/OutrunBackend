@@ -202,6 +202,11 @@ function governorFailure(failure: SubgraphFailure): Error {
         `governor read for chain ${failure.chainId} answered HTTP ${failure.status}`,
         true,
       );
+    case 'rate-limited':
+      return new GovernorQueryError(
+        `governor read for chain ${failure.chainId} is rate limited; retry in ${Math.ceil(failure.retryInMs / 1000)}s`,
+        true,
+      );
     case 'graphql':
       return new GovernorQueryError(
         `governor query errors on chain ${failure.chainId}: ${failure.errors.map((e) => e.message).join('; ')}`,

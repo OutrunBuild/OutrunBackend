@@ -13,6 +13,7 @@ COPY --chown=node:node src ./src
 COPY --chown=node:node config ./config
 COPY --chown=node:node migrations ./migrations
 COPY --chown=node:node deploy ./deploy
+RUN mkdir -p /run/outrun && chown node:node /run/outrun
 
 USER node
 

@@ -108,6 +108,10 @@ pnpm dev                    # node --watch src/worker.ts
 | `pnpm notify-worker` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/notify-worker.ts` | Run the single-instance Telegram Notify worker and scanners. |
 | `pnpm signer-service` | `node --env-file-if-exists=.env.signer --env-file-if-exists=.env.signer.local src/signer-service.ts` | Run the independent signing service. |
 | `pnpm airdrop-reconcile` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/airdrop-reconcile.ts` | Run finalized-only airdrop reconciliation (`--once` for one pass). |
+| `pnpm candle-worker` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/candle-worker.ts` (private History API `127.0.0.1:4182`, per-chain lease; optional standby) |
+| `pnpm candle-stream` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/candle-stream.ts` (public SSE `127.0.0.1:4183`, IPC only, no DB/RPC creds) |
+| `pnpm backfill:candles` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/backfill-candles.ts` (`--dry-run`, `--confirm-budget`; resumable per-window checkpoint) |
+| `pnpm cutover:candles` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/cutover-candles.ts` (atomic tail repair + `candle_stream_state` init) |
 | `pnpm backfill`  | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/backfill.ts`                | Backfill from onchain reads. |
 | `pnpm health`    | `node --env-file-if-exists=.env --env-file-if-exists=.env.local src/health.ts`                  | Health snapshot (JSON; exit 0/2/1). |
 | `pnpm health:alert` | `node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/health-alert.ts`     | Health probe + healthchecks.io ping / webhook / Telegram; `--dry-run`. |
@@ -165,3 +169,20 @@ signing, managed Postgres, shared rate limiting, Cloudflare Tunnel + Access for
 the Vercel server-to-server calls, and private service-to-service networking.
 See `docs/spec.md` §12 and
 `../Operation/sop/2026-12-28-season1-claim-deployment-and-resources.md`.
+
+## Candle RPC stream
+
+Candles are outside the metrics worker: `pnpm candle-worker` owns the per-chain
+Postgres advisory lease, RPC log subscription/reconciliation, in-memory
+unfinalized tail, finalized `verse_candle_1m`/`verse_candle_1h` writes, and
+the private History API on `127.0.0.1:4182`. `pnpm candle-stream` is a
+separate loopback SSE process on `127.0.0.1:4183` that receives snapshots/bars/
+resets over bounded local IPC and holds no database or RPC credentials. Set
+`RPC_URL_<chainId>`/`WS_RPC_URL_<chainId>` (PAYG/dedicated RPC whose
+`eth_getLogs` range covers the chain's finality tail), `CANDLE_API_TOKEN`,
+`CANDLE_IPC_TOKEN`, and `CANDLE_STREAM_ALLOWED_ORIGINS`; the Dapp calls the
+History API server-side only and connects browsers to the public SSE origin.
+Use `pnpm backfill:candles --dry-run` then `--confirm-budget` for history and
+`pnpm cutover:candles` to repair and initialize `candle_stream_state`. The
+metrics worker does not mount the old Graph candle lane. Full boundaries are
+in `docs/spec.md` §16 and `docs/runbook.md`.

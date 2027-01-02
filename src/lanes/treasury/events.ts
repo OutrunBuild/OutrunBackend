@@ -1,12 +1,13 @@
 // Governance-event feed: map every income / spend / sync / reward payout since
 // the persisted per-feed cursor to its verse and enqueue dirty(treasury).
 import type { DirtyRef } from '../../ingest/dirty.ts';
-import { emptyTreasuryEventCursors } from '../../ingest/graph.ts';
+import { emptyTreasuryEventCursors, type TreasuryFeedHead } from '../../ingest/graph.ts';
 
 import { readEventCursor, writeEventCursor } from './notes.ts';
 import { errorMessageOf as errorMessage } from '../../redact.ts';
 import type {
   TreasuryEventCursor,
+  TreasuryEventEntry,
   TreasuryEventPollResult,
   TreasuryLaneConfig,
   TreasuryLaneDeps,
@@ -41,34 +42,65 @@ export async function pollEvents(
 
   const refs: DirtyRef[] = [];
   const errorChains = new Set<number>();
+  const freshEntry = (head: TreasuryFeedHead): TreasuryEventEntry => {
+    // A new subgraph deployment (full reindex/graft) starts at the current
+    // head block: older snapshots belong to backfill, and trusting a cursor
+    // from another deployment would skip the re-indexed rows' older events.
+    const start = head.block * 1_000_000n - 1n;
+    return {
+      deployment: head.deployment,
+      cursors: emptyTreasuryEventCursors(start < 0n ? 0n : start),
+    };
+  };
   for (const chainId of [...feed.chains].sort((a, b) => a - b)) {
     deps.signal?.throwIfAborted();
     try {
-      const head = await feed.reader.fetchTreasuryHead(chainId, deps.signal);
-      let entry = cursor.get(chainId);
-      if (entry === undefined || entry.deployment !== head.deployment) {
-        // A fresh cursor (first poll) or a new subgraph deployment id
-        // (full reindex/graft) starts at the current head block. Older
-        // snapshots belong to backfill; trusting a cursor from another
-        // deployment would skip the re-indexed rows' older events.
-        const start = head.block * 1_000_000n - 1n;
-        if (entry !== undefined) {
+      const existing = cursor.get(chainId);
+      let head: TreasuryFeedHead;
+      let page: Awaited<ReturnType<typeof feed.reader.fetchTreasuryEvents>>;
+      if (existing !== undefined && feed.reader.fetchTreasuryFeed !== undefined) {
+        // Steady state: one request returns the head and all three pages.
+        const combined = await feed.reader.fetchTreasuryFeed(
+          chainId,
+          existing.cursors,
+          feed.pageSize,
+          deps.signal,
+        );
+        head = combined.head;
+        if (head.deployment === existing.deployment) {
+          page = combined.page;
+        } else {
           config.log.warn(
-            { chainId, from: entry.deployment, to: head.deployment },
+            { chainId, from: existing.deployment, to: head.deployment },
             'treasury event feed deployment changed; cursor reset to the head block',
           );
+          const entry = freshEntry(head);
+          page = await feed.reader.fetchTreasuryEvents(
+            chainId,
+            entry.cursors,
+            feed.pageSize,
+            deps.signal,
+          );
         }
-        entry = {
-          deployment: head.deployment,
-          cursors: emptyTreasuryEventCursors(start < 0n ? 0n : start),
-        };
+      } else {
+        head = await feed.reader.fetchTreasuryHead(chainId, deps.signal);
+        let entry = existing;
+        if (entry === undefined || entry.deployment !== head.deployment) {
+          if (entry !== undefined) {
+            config.log.warn(
+              { chainId, from: entry.deployment, to: head.deployment },
+              'treasury event feed deployment changed; cursor reset to the head block',
+            );
+          }
+          entry = freshEntry(head);
+        }
+        page = await feed.reader.fetchTreasuryEvents(
+          chainId,
+          entry.cursors,
+          feed.pageSize,
+          deps.signal,
+        );
       }
-      const page = await feed.reader.fetchTreasuryEvents(
-        chainId,
-        entry.cursors,
-        feed.pageSize,
-        deps.signal,
-      );
       for (const verseId of page.verseIds) {
         refs.push({ chainId, verseId, lane: 'treasury' });
       }

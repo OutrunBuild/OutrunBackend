@@ -1,6 +1,7 @@
 import { DIRTY_MAX_ATTEMPTS, type DirtyLane } from '../ingest/dirty.ts';
 
 import {
+  parseCandleWorker,
   parseLaneNote,
   parseReconcile,
   parseReadiness,
@@ -9,6 +10,7 @@ import {
   parseWorkerLaneErrors,
 } from './parse.ts';
 import {
+  CANDLE_WORKER_HEARTBEAT_ID,
   INDEXER_READINESS_ID,
   LANE_HEARTBEATS,
   RECONCILE_LANE_ID,
@@ -125,6 +127,11 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
 
   const readinessRow = heartbeats.rows.find((row) => row.id === INDEXER_READINESS_ID);
   const indexer = parseReadiness(readinessRow?.note ?? null);
+  const candleRow = heartbeats.rows.find((row) => row.id === CANDLE_WORKER_HEARTBEAT_ID);
+  const candle = parseCandleWorker(
+    candleRow?.note ?? null,
+    candleRow === undefined ? null : Number(candleRow.age_seconds),
+  );
 
   const reconcileRow = heartbeats.rows.find((row) => row.id === RECONCILE_LANE_ID);
   const reconcile = parseReconcile(reconcileRow?.note ?? null, reconcileRow?.beat_at ?? null);
@@ -294,6 +301,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
   return {
     ok:
       indexer.ready === true &&
+      candle.ready !== false &&
       !heartbeat.stale &&
       laggingChains.length === 0 &&
       // A lane that keeps failing or stops completing rounds is not "ok" even
@@ -302,6 +310,7 @@ export async function health(deps: HealthDeps): Promise<HealthReport> {
     generatedAt: generatedAt.toISOString(),
     heartbeat,
     indexer,
+    candle,
     lanes,
     reconcile,
     dirty,

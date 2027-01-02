@@ -1,13 +1,13 @@
-import type { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+import type { Client, Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 
-import { chunked } from '../../chunk.ts';
-import { queryWithRetry } from '../../db.ts';
-import type { Pacer } from '../../pacing.ts';
+import { chunked } from '../chunk.ts';
+import { queryWithRetry } from '../db.ts';
+import type { Pacer } from '../pacing.ts';
 
 import { CANDLE_BATCH_ROWS } from './constants.ts';
-import type { CandleBucketRow, CandleSyncCursor } from './types.ts';
+import type { CandleBucketRow } from './types.ts';
 
-export type CandleDb = Pool | PoolClient;
+export type CandleDb = Pool | PoolClient | Client;
 
 function isPool(db: CandleDb): db is Pool {
   return 'connect' in db && typeof db.connect === 'function' && !('release' in db);
@@ -20,91 +20,6 @@ function query<Row extends QueryResultRow = QueryResultRow>(
 ): Promise<QueryResult<Row>> {
   if (isPool(db)) return queryWithRetry<Row>(db, sql, params);
   return db.query<Row>(sql, params as unknown[]);
-}
-
-export async function readCandleSyncState(
-  db: CandleDb,
-  chainId: number,
-): Promise<CandleSyncCursor | null> {
-  const { rows } = await query<{
-    last_block_number: string;
-    last_log_index: number;
-    last_swap_ts: string;
-  }>(
-    db,
-    `SELECT last_block_number::text AS last_block_number,
-            last_log_index,
-            last_swap_ts::text AS last_swap_ts
-     FROM candle_sync_state
-     WHERE chain_id = $1`,
-    [chainId],
-  );
-  const row = rows[0];
-  if (row === undefined) return null;
-  return {
-    lastBlockNumber: BigInt(row.last_block_number),
-    lastLogIndex: row.last_log_index,
-    lastSwapTs: BigInt(row.last_swap_ts),
-  };
-}
-
-export async function readCandleSyncStateBatch(
-  db: CandleDb,
-  chainIds: readonly number[],
-): Promise<Map<number, CandleSyncCursor>> {
-  const cursors = new Map<number, CandleSyncCursor>();
-  if (chainIds.length === 0) return cursors;
-  const { rows } = await query<{
-    chain_id: number;
-    last_block_number: string;
-    last_log_index: number;
-    last_swap_ts: string;
-  }>(
-    db,
-    `SELECT chain_id,
-            last_block_number::text AS last_block_number,
-            last_log_index,
-            last_swap_ts::text AS last_swap_ts
-     FROM candle_sync_state
-     WHERE chain_id = ANY($1::int[])`,
-    [[...chainIds]],
-  );
-  for (const row of rows) {
-    cursors.set(row.chain_id, {
-      lastBlockNumber: BigInt(row.last_block_number),
-      lastLogIndex: row.last_log_index,
-      lastSwapTs: BigInt(row.last_swap_ts),
-    });
-  }
-  return cursors;
-}
-
-export async function advanceCandleSyncState(
-  db: CandleDb,
-  chainId: number,
-  cursor: CandleSyncCursor,
-): Promise<void> {
-  await query(
-    db,
-    `INSERT INTO candle_sync_state (chain_id, last_block_number, last_log_index, last_swap_ts, updated_at)
-     VALUES ($1, $2::bigint, $3, $4::bigint, now())
-     ON CONFLICT (chain_id) DO UPDATE
-     SET last_block_number = GREATEST(candle_sync_state.last_block_number, EXCLUDED.last_block_number),
-         last_log_index = CASE
-           WHEN EXCLUDED.last_block_number > candle_sync_state.last_block_number THEN EXCLUDED.last_log_index
-           WHEN EXCLUDED.last_block_number = candle_sync_state.last_block_number THEN GREATEST(candle_sync_state.last_log_index, EXCLUDED.last_log_index)
-           ELSE candle_sync_state.last_log_index
-         END,
-         last_swap_ts = GREATEST(candle_sync_state.last_swap_ts, EXCLUDED.last_swap_ts),
-         updated_at = now()
-     WHERE EXCLUDED.last_block_number > candle_sync_state.last_block_number
-        OR (
-          EXCLUDED.last_block_number = candle_sync_state.last_block_number
-          AND EXCLUDED.last_log_index > candle_sync_state.last_log_index
-        )
-        OR EXCLUDED.last_swap_ts > candle_sync_state.last_swap_ts`,
-    [chainId, cursor.lastBlockNumber.toString(), cursor.lastLogIndex, cursor.lastSwapTs.toString()],
-  );
 }
 
 /** Verse id -> prior close price map. */
@@ -151,60 +66,6 @@ export async function readPreviousClosePrices(
     }
   }
   return out;
-}
-
-/**
- * Delete any stale 1m buckets in `[fromBucketStartSec, throughBucketStartSec]` that no longer
- * exist after re-aggregating a complete minute-aligned reorg window, returning the affected
- * hour targets so `verse_candle_1h` is refreshed or pruned in the same transaction.
- */
-export async function reconcileMinuteWindow(
-  db: CandleDb,
-  chainId: number,
-  fromBucketStartSec: bigint,
-  throughBucketStartSec: bigint,
-  activeBuckets: readonly CandleBucketRow[],
-): Promise<HourRollupTarget[]> {
-  if (throughBucketStartSec < fromBucketStartSec) return [];
-  const { rows } =
-    activeBuckets.length === 0
-      ? await query<{ verse_id: string; hour_start: string }>(
-          db,
-          `DELETE FROM verse_candle_1m
-           WHERE chain_id = $1
-             AND bucket_start >= TIMESTAMPTZ 'epoch' + $2::bigint * INTERVAL '1 second'
-             AND bucket_start <= TIMESTAMPTZ 'epoch' + $3::bigint * INTERVAL '1 second'
-           RETURNING verse_id::text AS verse_id,
-                     (EXTRACT(EPOCH FROM date_trunc('hour', bucket_start))::bigint)::text AS hour_start`,
-          [chainId, fromBucketStartSec.toString(), throughBucketStartSec.toString()],
-        )
-      : await query<{ verse_id: string; hour_start: string }>(
-          db,
-          `DELETE FROM verse_candle_1m c
-           WHERE c.chain_id = $1
-             AND c.bucket_start >= TIMESTAMPTZ 'epoch' + $2::bigint * INTERVAL '1 second'
-             AND c.bucket_start <= TIMESTAMPTZ 'epoch' + $3::bigint * INTERVAL '1 second'
-             AND NOT EXISTS (
-               SELECT 1
-               FROM UNNEST($4::numeric[], $5::bigint[]) AS keep(verse_id, bucket_sec)
-               WHERE keep.verse_id = c.verse_id
-                 AND TIMESTAMPTZ 'epoch' + keep.bucket_sec * INTERVAL '1 second' = c.bucket_start
-             )
-           RETURNING c.verse_id::text AS verse_id,
-                     (EXTRACT(EPOCH FROM date_trunc('hour', c.bucket_start))::bigint)::text AS hour_start`,
-          [
-            chainId,
-            fromBucketStartSec.toString(),
-            throughBucketStartSec.toString(),
-            activeBuckets.map((b) => b.verseId.toString()),
-            activeBuckets.map((b) => b.bucketStart.toString()),
-          ],
-        );
-  return rows.map((row) => ({
-    chainId,
-    verseId: row.verse_id,
-    hourStart: BigInt(row.hour_start),
-  }));
 }
 
 export async function upsertMinuteCandles(
@@ -386,19 +247,4 @@ export async function rollupHourCandles(
     if (pacer !== undefined && billed > 0) await pacer.pace(billed, signal);
   }
   return written;
-}
-
-export async function pruneExpiredMinuteCandles(
-  pool: Pool,
-  cutoffUnixSeconds: bigint,
-  signal?: AbortSignal,
-): Promise<number> {
-  signal?.throwIfAborted();
-  const res = await query(
-    pool,
-    `DELETE FROM verse_candle_1m
-     WHERE bucket_start < TIMESTAMPTZ 'epoch' + $1::bigint * INTERVAL '1 second'`,
-    [cutoffUnixSeconds.toString()],
-  );
-  return res.rowCount ?? 0;
 }

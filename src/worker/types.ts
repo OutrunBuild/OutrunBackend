@@ -5,14 +5,13 @@ import type { Config } from '../config.ts';
 import type { DirtyStore } from '../ingest/dirty.ts';
 import type { GraphReader, TreasuryEventReader } from '../ingest/graph.ts';
 import type { WatermarkStore } from '../ingest/watermark.ts';
-import type { CandleGraphReader } from '../lanes/candle.ts';
 import type { PriceGraphReader } from '../lanes/price.ts';
 import type { StructureLanePorts } from '../lanes/structure.ts';
 import type { TreasuryBalanceReader, TreasuryGovernorReader } from '../lanes/treasury.ts';
 import type { TreasuryPriceSnapshot } from '../metrics/treasury-assets.ts';
 import type { UsdSnapshotReader } from '../prices/usd-snapshot.ts';
 
-export type LaneName = 'structure' | 'price' | 'rollup' | 'treasury' | 'reconcile' | 'candle';
+export type LaneName = 'structure' | 'price' | 'rollup' | 'treasury' | 'reconcile';
 
 export type LaneStatus = {
   running: boolean;
@@ -42,8 +41,6 @@ export type WorkerDeps = {
     ports: StructureLanePorts;
   };
   priceReader: PriceGraphReader;
-  /** Optional candle subgraph reader override (tests inject fakes; production uses createCandleGraphReader). */
-  candleReader?: CandleGraphReader;
   /**
    * Cached Chainlink USD snapshot. The price lane refreshes it before its round;
    * the treasury lane only reads `treasury.prices`, so that pass stays zero-RPC.
